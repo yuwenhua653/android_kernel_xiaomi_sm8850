@@ -981,6 +981,12 @@ static int sc8581_get_int_stat(struct sc8581_device *bq, int channel,
 	int ret = 0;
 	u8 val = 0;
 
+	if (channel == CP_SWITCHING_STAT) {
+		ret = cp_read_byte(bq->client, SC8581_REG_0A, &val);
+		if (!ret)
+			*enable = !!(val & SC8581_CP_SWITCHING_STAT_MASK);
+		return ret;
+	}
 	ret = cp_read_byte(bq->client, SC8581_REG_10, &val);
 	if (ret)
 		return ret;

@@ -9,6 +9,7 @@
 #define USBPD_UVDM_SS_LEN 8
 #define USBPD_UVDM_AUTH_FIRST 4
 #define USBPD_UVDM_AUTH_WORDS 4
+#define USBPD_UVDM_REQUEST_KEEP_PDO 0xfe
 
 enum mca_pd_dr_request {
 	XM_REQUEST_PD_DR_UNKNOWN = 0,

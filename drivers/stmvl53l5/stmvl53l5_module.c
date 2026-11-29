@@ -88,6 +88,10 @@ static int tof_power_down(struct stmvl53l5_module_t *m)
 		else if (!first)
 			first = ret;
 	}
+	if (!m->powered) {
+		m->stdev.host_dev.device_booted = false;
+		m->stdev.host_dev.power_state = STMVL53L5_POWER_STATE_OFF;
+	}
 	return first;
 }
 
@@ -130,7 +134,11 @@ static int tof_identify(struct stmvl53l5_module_t *m)
 
 static int tof_load(struct stmvl53l5_module_t *m)
 {
+	bool cold = !m->powered;
 	int ret = tof_power_up(m);
+
+	if (cold && !ret)
+		m->stdev.host_dev.power_state = STMVL53L5_POWER_STATE_HP_IDLE;
 
 	m->firmware_loaded = false;
 	if (!ret)
@@ -143,6 +151,7 @@ static int tof_load(struct stmvl53l5_module_t *m)
 		tof_power_down(m);
 	else
 		m->firmware_loaded = true;
+	m->load_error = ret;
 	return ret;
 }
 
@@ -152,7 +161,7 @@ static void tof_worker(struct work_struct *work)
 	int ret;
 
 	mutex_lock(&m->lock);
-	if (!m->stopping && !m->firmware_loaded) {
+	if (!m->stopping && !m->suspended && !m->firmware_loaded) {
 		ret = tof_load(m);
 		if (ret)
 			dev_err(&m->device->dev, "firmware initialization failed: %d\n", ret);
@@ -173,12 +182,17 @@ static int tof_open(struct inode *inode, struct file *file)
 	mutex_lock(&m->lock);
 	if (m->stopping)
 		ret = -ENODEV;
+	else if (m->suspended)
+		ret = -EHOSTDOWN;
 	else {
 		kref_get(&m->ref);
+		m->open_count++;
 		file->private_data = m;
-		/* First-stage loading can precede the ODM firmware mount. */
+		/* The first data ioctl can immediately follow open. Keep the fd
+		 * usable for revision queries and explicit firmware recovery on error.
+		 */
 		if (!m->firmware_loaded)
-			schedule_work(&m->load_work);
+			tof_load(m);
 	}
 	mutex_unlock(&m->lock);
 	return ret;
@@ -188,6 +202,9 @@ static int tof_release(struct inode *inode, struct file *file)
 {
 	struct stmvl53l5_module_t *m = file->private_data;
 
+	mutex_lock(&m->lock);
+	m->open_count--;
+	mutex_unlock(&m->lock);
 	kref_put(&m->ref, tof_free);
 	return 0;
 }
@@ -199,7 +216,7 @@ static int tof_transfer(struct stmvl53l5_module_t *m, void __user *arg, bool wri
 	int ret;
 
 	if (!m->firmware_loaded)
-		return STMVL53L5_FIRMWARE_NOT_LOADED_ERROR;
+		return m->load_error ?: STMVL53L5_FIRMWARE_NOT_LOADED_ERROR;
 #ifdef CONFIG_COMPAT
 	if (in_compat_syscall()) {
 		struct { u16 len, index; compat_uptr_t buf; } io32;
@@ -260,7 +277,7 @@ static long tof_command(struct stmvl53l5_module_t *m, unsigned int cmd, void __u
 		return copy_to_user(arg, &boot, sizeof(boot)) ? -EFAULT : 0;
 	case STMVL53L5_IOCTL_POWER:
 		if (!m->firmware_loaded)
-			return STMVL53L5_FIRMWARE_NOT_LOADED_ERROR;
+			return m->load_error ?: STMVL53L5_FIRMWARE_NOT_LOADED_ERROR;
 		if (copy_from_user(&power, arg, sizeof(power)))
 			return -EFAULT;
 		power.previous = m->stdev.host_dev.power_state;
@@ -300,7 +317,12 @@ static long tof_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 	    _IOC_TYPE(cmd) == STMVL53L5_IOCTL_CHAR && _IOC_SIZE(cmd) == sizeof(u32))
 		cmd = _IOC(_IOC_DIR(cmd), _IOC_TYPE(cmd), _IOC_NR(cmd), sizeof(void *));
 	mutex_lock(&m->lock);
-	ret = m->stopping ? -ENODEV : tof_command(m, cmd, (void __user *)arg);
+	if (m->stopping)
+		ret = -ENODEV;
+	else if (m->suspended)
+		ret = -EHOSTDOWN;
+	else
+		ret = tof_command(m, cmd, (void __user *)arg);
 	if (ret && !m->last_driver_error)
 		m->last_driver_error = ret;
 	mutex_unlock(&m->lock);
@@ -390,6 +412,31 @@ static void tof_remove(struct spi_device *spi)
 	kref_put(&m->ref, tof_free);
 }
 
+static int tof_suspend(struct device *dev)
+{
+	struct stmvl53l5_module_t *m = dev_get_drvdata(dev);
+	int ret = 0;
+
+	cancel_work_sync(&m->load_work);
+	guard(mutex)(&m->lock);
+	if (!m->open_count)
+		ret = tof_power_down(m);
+	if (!ret)
+		m->suspended = true;
+	return ret;
+}
+
+static int tof_resume(struct device *dev)
+{
+	struct stmvl53l5_module_t *m = dev_get_drvdata(dev);
+
+	guard(mutex)(&m->lock);
+	m->suspended = false;
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(tof_pm, tof_suspend, tof_resume);
+
 static const struct of_device_id tof_of_match[] = {
 	{ .compatible = "st,stmvl53l5" }, {}
 };
@@ -399,7 +446,11 @@ static const struct spi_device_id tof_ids[] = {
 };
 MODULE_DEVICE_TABLE(spi, tof_ids);
 static struct spi_driver tof_driver = {
-	.driver = { .name = STMVL53L5_DRV_NAME, .of_match_table = tof_of_match },
+	.driver = {
+		.name = STMVL53L5_DRV_NAME,
+		.pm = pm_sleep_ptr(&tof_pm),
+		.of_match_table = tof_of_match,
+	},
 	.id_table = tof_ids,
 	.probe = tof_probe,
 	.remove = tof_remove,

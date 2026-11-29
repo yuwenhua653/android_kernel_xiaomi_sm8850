@@ -1050,6 +1050,21 @@ config XIAOMI_MCA_ADSP_PD
 	help
 	  Build the MCA GLINK transport and the USB PD protocol provider.
 
+config XIAOMI_MCA_PD_AUTH
+	tristate "Xiaomi MCA USB PD adapter authentication interface"
+	depends on XIAOMI_MCA_ADSP_PD && SYSFS
+	default MYRON_MCA_SERVICES
+	help
+	  Expose the adapter challenge and response interface to the vendor verifier.
+
+config XIAOMI_MCA_QCOM_SYSFS
+	tristate "Xiaomi MCA Qualcomm battery class"
+	depends on XIAOMI_MCA_CLASSES && SYSFS
+	default MYRON_MCA_COMPLETE_SERVICES
+	help
+	  Provide the adapter type used by the vendor verifier. Additional
+	  policy attributes require the complete MCA services.
+
 config XIAOMI_MCA_CHARGE_INTERFACE
 	tristate "Xiaomi MCA charge control interface"
 	depends on XIAOMI_MCA_CORE && TREE_SRCU
@@ -1067,14 +1082,14 @@ config XIAOMI_MCA_STRATEGY_CLASS
 	  not enable charging policy or board-specific protection monitors.
 
 config XIAOMI_MCA_NEZHA_FG_PSY
-	tristate "Nezha read-only MCA fuel gauge bridge"
+	tristate "Nezha MCA fuel gauge bridge"
 	depends on TARGET_PRODUCT_NEZHA && OF && XIAOMI_MCA_STRATEGY_CLASS
 	depends on BATTERY_BQ27XXX_I2C
 	depends on MYRON_MCA_COMPLETE_SERVICES = n
 	help
 	  Expose the existing BQ27Z561 power supply to MCA strategy consumers.
-	  This supplies telemetry only; it does not enable charging policy,
-	  authentication, fast-charge writes or firmware updates.
+	  Supply battery telemetry and the OS4 verifier interface for a single
+	  pack. Gate gauge fast-mode writes on the verdict and board rating.
 
 config XIAOMI_MCA_NEZHA_SUBPMIC
 	tristate "Nezha OS4 sub-PMIC basic charging provider"

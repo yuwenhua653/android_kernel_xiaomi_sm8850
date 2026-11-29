@@ -61,7 +61,6 @@ enum adsp_pd_prop {
 	PD_PROP_GEAR_SHIFT = 0x21029,
 };
 
-#define ADSP_VDM_REQ_KEEP_PDO 0xfe
 #define ADSP_VDM_REQ_INIT 200
 #define ADSP_VDM_REQ_NAK 0xff
 #define ADSP_GLINK_DOWN_CODE 0x2e
@@ -74,7 +73,9 @@ enum nezha_pd_read_prop {
 	NEZHA_PD_USB_VENDOR_ID = 0x21010,
 	NEZHA_PD_PRODUCT_VDO = 0x21011,
 	NEZHA_PD_ADAPTER_SVID = 0x21012,
+	NEZHA_PD_VERIFIED = 0x21013,
 	NEZHA_PD_PDOS = 0x21014,
+	NEZHA_PD_VDM_STATE = 0x21015,
 	NEZHA_PD_PPS_MAX_CUR = 0x21016,
 	NEZHA_PD_PPS_APDO_MAX = 0x21017,
 	NEZHA_PD_TYPEC_MODE = 0x21018,
@@ -100,6 +101,11 @@ struct adsp_pd_protocol {
 	int verify_process;
 	int support_keep_pdo;
 	spinlock_t state_lock;
+	struct mutex auth_lock;
+	bool auth_requested;
+	bool auth_reply_read;
+	bool verdict_needs_clear;
+	bool stopping;
 	unsigned int state_epoch;
 };
 
@@ -349,11 +355,24 @@ static int adsp_pd_protocol_set_verify_process(int verify_process, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
 	int val = verify_process;
+	unsigned int epoch;
+	unsigned long flags;
+	int ret;
 
-	WRITE_ONCE(pd->verify_process, verify_process);
-	mca_log_err("verify_process: %d\n", verify_process);
-	return adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &val,
-					 sizeof(val));
+	guard(mutex)(&pd->auth_lock);
+	if (pd->stopping)
+		return -ESHUTDOWN;
+	epoch = READ_ONCE(pd->state_epoch);
+	ret = adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &val, sizeof(val));
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&pd->state_lock, flags);
+	if (epoch == pd->state_epoch)
+		WRITE_ONCE(pd->verify_process, verify_process);
+	else
+		ret = -ENOTCONN;
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	return ret;
 }
 
 static int adsp_pd_protocol_get_verify_process(int *verify_process, void *data)
@@ -362,20 +381,38 @@ static int adsp_pd_protocol_get_verify_process(int *verify_process, void *data)
 					sizeof(*verify_process));
 }
 
-static int adsp_pd_protocol_set_pd_verifed(int pd_verifed, void *data)
+static int adsp_pd_set_verdict_locked(int pd_verifed, struct adsp_pd_protocol *pd)
 {
-	struct adsp_pd_protocol *pd = data;
 	int val = pd_verifed;
 	int keep_pdo = 0;
 	int rc;
 	unsigned long flags;
 	unsigned int epoch;
 
+	if (pd->stopping)
+		return -ESHUTDOWN;
 	spin_lock_irqsave(&pd->state_lock, flags);
 	epoch = pd->state_epoch;
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && pd_verifed && !pd->auth_reply_read) {
+		spin_unlock_irqrestore(&pd->state_lock, flags);
+		return -EACCES;
+	}
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		if (pd_verifed)
+			WRITE_ONCE(pd->verdict_needs_clear, true);
+		else {
+			WRITE_ONCE(pd->pd_verifed, 0);
+			WRITE_ONCE(pd->support_keep_pdo, 0);
+		}
+	}
+	if (!pd_verifed) {
+		pd->auth_requested = false;
+		pd->auth_reply_read = false;
+	}
 	spin_unlock_irqrestore(&pd->state_lock, flags);
 	mca_log_err("set pd_verifed: %d\n", pd_verifed);
-	rc = adsp_pd_write_prop(PD_PROP_PD_VERIFIED, &val, sizeof(val));
+	rc = adsp_pd_write_prop(IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+				NEZHA_PD_VERIFIED : PD_PROP_PD_VERIFIED, &val, sizeof(val));
 	if (rc)
 		return rc;
 	spin_lock_irqsave(&pd->state_lock, flags);
@@ -383,9 +420,13 @@ static int adsp_pd_protocol_set_pd_verifed(int pd_verifed, void *data)
 		spin_unlock_irqrestore(&pd->state_lock, flags);
 		return -ENOTCONN;
 	}
+	if (!pd_verifed)
+		WRITE_ONCE(pd->verdict_needs_clear, false);
 	WRITE_ONCE(pd->pd_verifed, pd_verifed);
 	WRITE_ONCE(pd->support_keep_pdo, 0);
 	spin_unlock_irqrestore(&pd->state_lock, flags);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && !pd_verifed)
+		return 0;
 	/* Stock reads this capability after the verified-state write. */
 	rc = adsp_pd_read_prop(PD_PROP_SUPPORT_KEEP_PDO, &keep_pdo,
 			       sizeof(keep_pdo));
@@ -397,6 +438,14 @@ static int adsp_pd_protocol_set_pd_verifed(int pd_verifed, void *data)
 	WRITE_ONCE(pd->support_keep_pdo, rc ? 0 : keep_pdo);
 	spin_unlock_irqrestore(&pd->state_lock, flags);
 	return rc;
+}
+
+static int adsp_pd_protocol_set_pd_verifed(int verified, void *data)
+{
+	struct adsp_pd_protocol *pd = data;
+
+	guard(mutex)(&pd->auth_lock);
+	return adsp_pd_set_verdict_locked(verified, pd);
 }
 
 static int adsp_pd_protocol_get_support_keep_pdo(int *support, void *data)
@@ -551,7 +600,7 @@ static int adsp_pd_protocol_request_vdm_cmd(enum uvdm_state cmd,
 			prop = PD_PROP_DATA_ROLE;
 		else if (cmd == ADSP_VDM_REQ_NAK)
 			prop = PD_PROP_VDM_NAK;
-		else if (cmd == ADSP_VDM_REQ_KEEP_PDO)
+		else if (cmd == USBPD_UVDM_REQUEST_KEEP_PDO)
 			prop = PD_PROP_SUPPORT_KEEP_PDO;
 		else {
 			pr_info("cmd:%d is not support\n", cmd);
@@ -572,7 +621,8 @@ static int adsp_pd_protocol_get_vdm_cmd(int *cmd,
 	if (!vdm_data)
 		return -1;
 
-	ret = adsp_pd_read_prop(PD_PROP_VDM_STATE, cmd, sizeof(*cmd));
+	ret = adsp_pd_read_profile_prop(PD_PROP_VDM_STATE, NEZHA_PD_VDM_STATE,
+					cmd, sizeof(*cmd));
 	if (ret != 0)
 		return ret;
 
@@ -725,8 +775,85 @@ static const struct protocol_pd_identity_ops nezha_identity_ops = {
 	.get_product_vdo = nezha_pd_get_product_vdo,
 };
 
+/* Keep the daemon's verdict tied to the challenge answered on this cable. The
+ * disconnect notifier can invalidate the session while GLINK is sleeping.
+ */
+static int nezha_pd_request_vdm(enum uvdm_state cmd, unsigned int *data,
+			       unsigned int len, void *priv)
+{
+	struct adsp_pd_protocol *pd = priv;
+	bool new_challenge = cmd == USBPD_UVDM_SESSION_SEED || cmd == USBPD_UVDM_AUTHENTICATION;
+	unsigned int epoch;
+	unsigned long flags;
+	int ret;
+
+	if (!data || !len || len > 40)
+		return -EINVAL;
+	if ((new_challenge || cmd == USBPD_UVDM_REVERSE_AUTHEN) && len != 4 * sizeof(u32))
+		return -EINVAL;
+
+	guard(mutex)(&pd->auth_lock);
+	if (pd->stopping)
+		return -ESHUTDOWN;
+	if (new_challenge && READ_ONCE(pd->verdict_needs_clear)) {
+		ret = adsp_pd_set_verdict_locked(0, pd);
+		if (ret)
+			return ret;
+	}
+	spin_lock_irqsave(&pd->state_lock, flags);
+	epoch = pd->state_epoch;
+	if (new_challenge) {
+		pd->auth_requested = false;
+		pd->auth_reply_read = false;
+	}
+	if (cmd == USBPD_UVDM_VERIFIED && memchr_inv(data, 0, len) && !pd->auth_reply_read) {
+		spin_unlock_irqrestore(&pd->state_lock, flags);
+		return -EACCES;
+	}
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	ret = adsp_pd_protocol_request_vdm_cmd(cmd, data, len, pd);
+	spin_lock_irqsave(&pd->state_lock, flags);
+	if (epoch != pd->state_epoch)
+		ret = -ENOTCONN;
+	else if (!ret && cmd == USBPD_UVDM_AUTHENTICATION)
+		pd->auth_requested = true;
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	return ret;
+}
+
+static int nezha_pd_get_vdm(int *cmd, struct usbpd_vdm_data *reply, void *priv)
+{
+	struct adsp_pd_protocol *pd = priv;
+	unsigned int epoch;
+	unsigned long flags;
+	int ret;
+
+	guard(mutex)(&pd->auth_lock);
+	if (pd->stopping)
+		return -ESHUTDOWN;
+	epoch = READ_ONCE(pd->state_epoch);
+	ret = adsp_pd_protocol_get_vdm_cmd(cmd, reply, pd);
+	spin_lock_irqsave(&pd->state_lock, flags);
+	if (epoch != pd->state_epoch)
+		ret = -ENOTCONN;
+	else if (!ret && *cmd == USBPD_UVDM_AUTHENTICATION) {
+		if (pd->auth_requested)
+			pd->auth_reply_read = true;
+		else
+			ret = -ENODATA;
+	}
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	return ret;
+}
+
 /* Only expose operations with verified firmware IDs and payload formats. */
 static struct protocol_class_pd_ops nezha_pd_ops = {
+	.protocol_pd_request_vdm_cmd = nezha_pd_request_vdm,
+	.protocol_pd_get_vdm_cmd = nezha_pd_get_vdm,
+	.protocol_pd_set_verify_process = adsp_pd_protocol_set_verify_process,
+	.protocol_pd_get_verify_process = adsp_pd_protocol_get_verify_process,
+	.protocol_pd_set_pd_verifed = adsp_pd_protocol_set_pd_verifed,
+	.protocol_pd_get_pd_verifed = adsp_pd_protocol_get_pd_verifed,
 	.protocol_pd_get_adapter_id = adsp_pd_protocol_get_adapter_id,
 	.protocol_pd_get_adapter_svid = adsp_pd_protocol_get_adapter_svid,
 	.protocol_pd_get_typec_mode = adsp_pd_protocol_get_typec_mode,
@@ -749,39 +876,39 @@ static struct protocol_class_pd_ops nezha_pd_ops = {
 	.protocol_pd_get_pd_type = adsp_pd_protocol_get_pd_type,
 };
 
-static int adsp_pd_protocol_event_cb(struct notifier_block *nb,
-				     unsigned long action, void *data)
+static void adsp_pd_disconnect(void *priv)
 {
-	struct adsp_pd_protocol *pd =
-		container_of(nb, struct adsp_pd_protocol, event_nb);
+	struct adsp_pd_protocol *pd = priv;
 	unsigned long flags;
 
-	if (action != MCA_EVENT_USB_DISCONNECT)
-		return 0;
-
 	spin_lock_irqsave(&pd->state_lock, flags);
-	pd->state_epoch++;
+	WRITE_ONCE(pd->state_epoch, pd->state_epoch + 1);
+	WRITE_ONCE(pd->verdict_needs_clear, false);
+	pd->auth_requested = false;
+	pd->auth_reply_read = false;
 	WRITE_ONCE(pd->pd_verifed, 0);
 	WRITE_ONCE(pd->verify_process, 0);
 	WRITE_ONCE(pd->support_keep_pdo, 0);
 	spin_unlock_irqrestore(&pd->state_lock, flags);
+}
+
+static struct mca_adsp_glink_ops nezha_pd_link_ops = {
+	.glink_state_down = adsp_pd_disconnect,
+};
+
+static int adsp_pd_protocol_event_cb(struct notifier_block *nb, unsigned long action, void *data)
+{
+	if (action == MCA_EVENT_USB_DISCONNECT)
+		adsp_pd_disconnect(container_of(nb, struct adsp_pd_protocol, event_nb));
 	return 0;
 }
 
-static int adsp_pd_protocol_abnormal_cb(struct notifier_block *nb,
-					unsigned long action, void *data)
+static int adsp_pd_protocol_abnormal_cb(struct notifier_block *nb, unsigned long action, void *data)
 {
-	struct adsp_pd_protocol *pd =
-		container_of(nb, struct adsp_pd_protocol, abnormal_nb);
-	unsigned long flags;
+	struct adsp_pd_protocol *pd = container_of(nb, struct adsp_pd_protocol, abnormal_nb);
 
-	if (action == ADSP_GLINK_DOWN_CODE) {
-		spin_lock_irqsave(&pd->state_lock, flags);
-		pd->state_epoch++;
-		WRITE_ONCE(pd->pd_verifed, 0);
-		WRITE_ONCE(pd->support_keep_pdo, 0);
-		spin_unlock_irqrestore(&pd->state_lock, flags);
-	}
+	if (action == (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ? 0x34 : ADSP_GLINK_DOWN_CODE))
+		adsp_pd_disconnect(pd);
 	return 0;
 }
 
@@ -797,6 +924,7 @@ static int adsp_pd_protocol_probe(struct platform_device *pdev)
 
 	pd->dev = &pdev->dev;
 	spin_lock_init(&pd->state_lock);
+	mutex_init(&pd->auth_lock);
 	platform_set_drvdata(pdev, pd);
 	pd->event_nb.notifier_call = adsp_pd_protocol_event_cb;
 	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT,
@@ -809,6 +937,11 @@ static int adsp_pd_protocol_probe(struct platform_device *pdev)
 	if (rc)
 		goto unregister_event;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		rc = mca_adsp_glink_resister_ops(&nezha_pd_link_ops, pd);
+		if (rc)
+			goto unregister_abnormal;
+	}
 	/* Publish callbacks only after both event listeners are ready. */
 	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
 		rc = protocol_class_pd_register_identity_ops(0, &nezha_pd_ops, pd,
@@ -816,7 +949,7 @@ static int adsp_pd_protocol_probe(struct platform_device *pdev)
 	else
 		rc = protocol_class_pd_register_ops(0, &g_adsp_pd_ops, pd);
 	if (rc)
-		goto unregister_abnormal;
+		goto unregister_link;
 
 	spin_lock_irqsave(&adsp_pd_status_lock, flags);
 	adsp_pd_status.registered = 1;
@@ -824,6 +957,9 @@ static int adsp_pd_protocol_probe(struct platform_device *pdev)
 	mca_log_err("probe ok\n");
 	return 0;
 
+unregister_link:
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		mca_adsp_glink_unregister_ops(&nezha_pd_link_ops, pd);
 unregister_abnormal:
 	mca_event_block_notify_unregister(MCA_EVENT_CHARGE_STATUS,
 					  &pd->abnormal_nb);
@@ -833,14 +969,42 @@ unregister_event:
 	return rc;
 }
 
+static void adsp_pd_protocol_shutdown(struct platform_device *pdev)
+{
+	struct adsp_pd_protocol *pd = platform_get_drvdata(pdev);
+	unsigned long flags;
+	bool active;
+	int zero = 0;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return;
+	guard(mutex)(&pd->auth_lock);
+	if (pd->stopping)
+		return;
+	pd->stopping = true;
+	spin_lock_irqsave(&pd->state_lock, flags);
+	active = pd->auth_requested || pd->verify_process || pd->verdict_needs_clear;
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	if (active) {
+		if (adsp_pd_write_prop(NEZHA_PD_VERIFIED, &zero, sizeof(zero)))
+			dev_warn(pd->dev, "could not withdraw adapter verification\n");
+		if (adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &zero, sizeof(zero)))
+			dev_warn(pd->dev, "could not end adapter verification\n");
+	}
+	adsp_pd_disconnect(pd);
+}
+
 static void adsp_pd_protocol_remove(struct platform_device *pdev)
 {
 	struct adsp_pd_protocol *pd = platform_get_drvdata(pdev);
 	unsigned long flags;
 
+	adsp_pd_protocol_shutdown(pdev);
 	/* The class waits for in-flight SRCU callbacks before freeing pd. */
 	protocol_class_pd_unregister_ops(0, IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
 					 &nezha_pd_ops : &g_adsp_pd_ops, pd);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		mca_adsp_glink_unregister_ops(&nezha_pd_link_ops, pd);
 	mca_event_block_notify_unregister(MCA_EVENT_CHARGE_STATUS,
 					  &pd->abnormal_nb);
 	mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT,
@@ -848,10 +1012,6 @@ static void adsp_pd_protocol_remove(struct platform_device *pdev)
 	spin_lock_irqsave(&adsp_pd_status_lock, flags);
 	adsp_pd_status.registered = 0;
 	spin_unlock_irqrestore(&adsp_pd_status_lock, flags);
-}
-
-static void adsp_pd_protocol_shutdown(struct platform_device *pdev)
-{
 }
 
 static const struct of_device_id adsp_pd_protocol_match_table[] = {

@@ -74,6 +74,10 @@ struct bq27xxx_device_info {
 void bq27xxx_battery_update(struct bq27xxx_device_info *di);
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di);
 void bq27xxx_battery_teardown(struct bq27xxx_device_info *di);
+#define BQ27Z561_DIGEST_SIZE 32
+int bq27z561_nezha_challenge(struct power_supply *psy, const u8 *challenge, u8 *digest);
+int bq27z561_nezha_pack_power(struct power_supply *psy, int *watts);
+int bq27z561_nezha_fastcharge(struct power_supply *psy, bool enable);
 extern const struct dev_pm_ops bq27xxx_battery_battery_pm_ops;
 
 #endif

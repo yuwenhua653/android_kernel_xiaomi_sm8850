@@ -1,0 +1,271 @@
+{
+  "date": "2026-11-29",
+  "device": "Xiaomi 17 Ultra (China nezha), OS4.0.7.0.XPACNXM",
+  "branch": "nazha",
+  "parent_kernel": "b042993e4c8675c6f54759597fc8f55ebbb8e5e5",
+  "modules": "06d0e21c238e4e98dec57fb37d9c47834f55f534",
+  "devicetrees": "a0c942d185ba5c456beda16f84265b7a7b24ea06",
+  "factory_ota": "https://bigota.d.miui.com/OS4.0.7.0.XPACNXM/nezha-ota_full-OS4.0.7.0.XPACNXM-user-17.0-5d0985edfa.zip",
+  "factory_partition_sha256": {
+    "vendor_boot": "68a80b12e8210e0683fb0f275e0df2134db591113c9d6d91acbd34f54f4409cf",
+    "dtbo": "1b78a4cc5fe5ee46fcf1ea3af0ee5a1287c0b4a2ef78a30f4b62f745d31505ac",
+    "vendor_dlkm": "094b779c61c8b1736025230e545838001b0d4037ff2473dcbc413af128738cb4"
+  },
+  "factory_inputs_sha256": {
+    "vendor/bin/batterysecret": "ad10104e790e334fea055fd477f55d5c511a8e3ebb8dc5cf696f106174fc1e5f",
+    "vendor/etc/selinux/vendor_sepolicy.cil": "7fbcf15bc0dba5ee30f533562c2d121c6f7c239edf815b0f8bb807d9fbaec60f",
+    "odm/firmware/stmvl53l8.bin": "dfd20156b12bc3ee1c358bfc415e59e14e671a78497e016766b63bcb0366fd41",
+    "vendor_dlkm/lib/modules/bq27z561.ko": "15ac782aec66b9d3dafc22c090850d8524981f45a5a1ff4fc5b4be607099c52c",
+    "vendor_dlkm/lib/modules/mca_strategy_fg_comp.ko": "8569259d48ee24a2e54405959dcb993616f12b1db60b1ea91131c49eb51c1b0d",
+    "vendor_dlkm/lib/modules/sc96281_charger.ko": "116aa08e0e4dca4074d1ebc199debfcd01679fe1aa546f6c749a8e26431287e2",
+    "vendor_dlkm/lib/modules/sc8581.ko": "b64634fa7f19a45224030146124e5b3b7105ed5a6495c298ad451aa1558010b9",
+    "vendor_dlkm/lib/modules/mca_qcom_subpmic_proxy.ko": "e841347157f247d743fe43b011f3e9cb99290da2120abb8787613ee3fee37a5b",
+    "vendor_dlkm/lib/modules/mca_qcom_sysfs.ko": "2d28d45987f39f2135c15efea16ee80b139e60c57a514aeef14d017ac863fa25",
+    "vendor_dlkm/lib/modules/qcom_adsp_pd_protocol.ko": "fb1c4ff4d1d432cebe6d86a679f802108c15b9d3c56c9ed53809da275d301ca9",
+    "vendor_dlkm/lib/modules/mca_pd_auth.ko": "c1aedcf164250c264c605074540e9e8ba2d90b8616999d5ae4c6a1414b7643f4",
+    "vendor_dlkm/lib/modules/stmvl53l5.ko": "615cffa04fd19cb9084fde0235b9fd5a5b844a7fd3f236590632658558798fe7"
+  },
+  "production_profile": {
+    "fragments": [
+      "gki_defconfig",
+      "vendor/canoe_GKI.config",
+      "vendor/nezha_GKI.config"
+    ],
+    "host_compiler": "Debian LLVM 19.1.7, arm64",
+    "host_config": "C Android Binder, CONFIG_DEBUG_INFO_BTF=n; strict modpost and module symbol versioning. Device config fragments unchanged for Binder and BTF.",
+    "kernel_release": "6.12.118-gb042993e4c86-dirty",
+    "image_sha256": "5777298fc1042a86478b929801363f34041f0139ed850a51a7defb006f0dff22",
+    "module_symvers_sha256": "7401ea5db6355949bc5345e08010e3a2b8c3f87d3df42d114227429bafbe3a6d",
+    "new_vendor_dlkm_entries": [
+      "mca_qcom_sysfs.ko",
+      "mca_pd_auth.ko"
+    ],
+    "external_module_groups": [
+      "qcom/opensource/mm-drivers/msm_ext_display",
+      "qcom/opensource/mm-drivers/sync_fence",
+      "qcom/opensource/mm-drivers/hfi_core",
+      "qcom/opensource/mm-drivers/hw_fence",
+      "qcom/opensource/securemsm-kernel",
+      "qcom/opensource/synx-kernel",
+      "qcom/opensource/display-drivers",
+      "xiaomi/nezha-touch",
+      "qcom/opensource/datarmnet-ext/mem",
+      "qcom/opensource/dataipa",
+      "qcom/opensource/datarmnet",
+      "qcom/opensource/datarmnet-ext/shs",
+      "qcom/opensource/datarmnet-ext/perf",
+      "qcom/opensource/datarmnet-ext/offload",
+      "qcom/opensource/datarmnet-ext/perf_tether",
+      "qcom/opensource/datarmnet-ext/wlan",
+      "qcom/opensource/datarmnet-ext/aps",
+      "qcom/opensource/datarmnet-ext/sch",
+      "qcom/opensource/data-kernel/drivers/smem-mailbox",
+      "qcom/opensource/mmrm-driver",
+      "qcom/opensource/video-driver",
+      "qcom/opensource/spu-kernel",
+      "qcom/opensource/graphics-kernel",
+      "nxp/opensource/driver",
+      "st/opensource/driver",
+      "qcom/opensource/dsp-kernel",
+      "qcom/opensource/audio-kernel",
+      "qcom/opensource/wlan/platform",
+      "qcom/opensource/bt-kernel",
+      "qcom/opensource/eva-kernel",
+      "qcom/opensource/camera-kernel",
+      "qcom/opensource/wlan/qcacld-3.0"
+    ],
+    "ELF_audit": {
+      "scope": "build outputs only; not image/signature/runtime validation",
+      "modules": 481,
+      "kernel_modules": 393,
+      "external_directories": 32,
+      "crc_checks": 27320,
+      "modules_with_btf": 0,
+      "vermagic": [
+        "6.12.118-gb042993e4c86-dirty SMP preempt mod_unload modversions aarch64"
+      ],
+      "load_lists": {
+        "modules.list.ramdisk_deps": {
+          "entries": 2,
+          "missing": []
+        },
+        "modules.list.system_dlkm": {
+          "entries": 101,
+          "missing": []
+        },
+        "modules.load.recovery": {
+          "entries": 280,
+          "missing": []
+        },
+        "modules.load.system_dlkm": {
+          "entries": 80,
+          "missing": []
+        },
+        "modules.load.vendor_boot": {
+          "entries": 129,
+          "missing": []
+        },
+        "modules.load.vendor_dlkm": {
+          "entries": 235,
+          "missing": []
+        }
+      },
+      "explicit_host_exceptions": [
+        "modules.list.system_dlkm:rust_binder.ko",
+        "modules.load.system_dlkm:rust_binder.ko"
+      ],
+      "errors": []
+    },
+    "complete_mca_enabled": false
+  },
+  "opt_in_complete_MCA_compile": {
+    "scope": "Separate test configuration. In-tree modules and Image only. No board policy enablement or runtime test.",
+    "enabled_as_modules": [
+      "MYRON_MCA_BASE",
+      "MYRON_MCA_INTERFACE",
+      "MYRON_MCA_PLATFORM",
+      "MYRON_MCA_SERVICES",
+      "MYRON_MCA_COMPLETE_SERVICES"
+    ],
+    "image_sha256": "215b993bba311df49c58fb75d80db46c824c035c0fa428d90b5a832dbd2355e6",
+    "ELF_audit": {
+      "scope": "build outputs only; not image/signature/runtime validation",
+      "modules": 412,
+      "kernel_modules": 412,
+      "external_directories": 0,
+      "crc_checks": 19903,
+      "modules_with_btf": 0,
+      "vermagic": [
+        "6.12.118-gb042993e4c86-dirty SMP preempt mod_unload modversions aarch64"
+      ],
+      "load_lists": {},
+      "explicit_host_exceptions": [],
+      "errors": []
+    }
+  },
+  "board_validation": {
+    "source_bases": [
+      "canoe-tp-v2",
+      "canoe-tp",
+      "canoe-v2",
+      "canoe",
+      "canoep-sg-v2",
+      "canoep-sg",
+      "canoep-tp-v2",
+      "canoep-tp",
+      "canoep-v2",
+      "canoep",
+      "whale",
+      "whalep"
+    ],
+    "source_board_dtbo_sha256": {
+      "nezha-sg-whale-board-overlay.dtbo": "0a0fed135173848ec76e207c69e3903ec865e48ceb8328fd313d1f6d4efd7f02",
+      "nezha-canoe-board-overlay.dtbo": "645ea7f4c7e9f8ce5708878709662facde7722c9f223be757a4902bf809176f3"
+    },
+    "unmatched_factory_ids": [
+      "canoep-tp-v2",
+      "canoep-tp"
+    ],
+    "merged_variants": 20,
+    "platform_groups": 12,
+    "platform_properties_compared": 161448,
+    "method": "For every matching SoC ID, compare stock-base + stock-board with both stock-base + source-board and source-base + source-board. Android libufdt applies the overlays. Overlay-exported labels used by the checker are resolved through the input fixups to nodes present in each result.",
+    "overlay_engine": "LineageOS/android_system_libufdt@70c20864187df19f3e7d358ca8436f77d61a3f39",
+    "charging_checks": [
+      "ti,bq27z561 at 0x55, source gauge phandle and stock single-pack 90 W adapt_power",
+      "stock strategy-fg device name, PD authentication and Qualcomm battery class present",
+      "SC96281 GPIO/pinctrl, FOD constants and three factory JEITA profiles"
+    ]
+  },
+  "protocol_checks": {
+    "fuel_gauge": [
+      "OS4 batterysecret 0x547c–0x5490 writes 64 hex ASCII bytes plus NUL; 0x54ac–0x54bc rewinds and reads 64 bytes.",
+      "BQ27Z561 writes 36-byte MAC challenge at 0x3e, then reads a 32-byte response at 0x40. ManufacturerName response requires valid length, command and checksum; B selects 90 W.",
+      "FFC on/off MAC 0x003e/0x003f, two data bytes and checksum/length commit at 0x60. Enable failure attempts immediate disable. Unconfirmed hardware state remains unknown."
+    ],
+    "adapter": [
+      "Vendor batterysecret uses /sys/class/qcom-battery/real_type and /sys/class/xm_power/typec/strategy_pd_auth. Stock USB uevents use POWER_SUPPLY_NAME=usb.",
+      "OS4 state 0x21015, authentication exchange 0x21007 (16-byte reply), verdict 0x21013, keep PDO 0x2100b, verify process 0x21002. A fresh firmware response and userspace decision are required.",
+      "USB disconnect, GLINK loss or shutdown invalidate the adapter session. No fixed or programmable high-voltage selection callback was enabled by this change."
+    ],
+    "wireless": [
+      "Receiver OS4 UUID-ready bit 4 and FC-done bit 5, raw adapter byte at 0x1d8. Stock 9..13 fixed ratio, 14..16 require actual forward pump mode without full policy.",
+      "Special calibration UUIDs 09010305 and 09010a01; variable-mode fallback requires a wireless-only input and an active SC8585 pump.",
+      "mca_qcom_subpmic_proxy.ko 0x1458/0x14b4 use 0x1003, four bytes in mA. wireless/input_current_limit converts valid readback to uA.",
+      "Sample report uses battery/charge_now in uAh and requires offline USB and a present, online receiver at every sample."
+    ],
+    "camera": [
+      "Actual 50172-byte stock L8 firmware passes source parser.",
+      "First open serializes with the pending firmware worker. Idle suspend releases all three regulator votes. Held files and recovery ioctls are covered."
+    ],
+    "factory_selinux_paths": [
+      "/devices/platform/soc/soc:strategy-fg",
+      "/devices/platform/soc/soc:mca_strategy_pd_auth",
+      "/class/qcom-battery"
+    ]
+  },
+  "host_test_count": 54,
+  "host_tests_passed": [
+    "tools/test-mca-bmd-lifetime.py",
+    "tools/test-mca-charge-interface.py",
+    "tools/test-mca-dtpt-route.py",
+    "tools/test-mca-jeita-lifetime.py",
+    "tools/test-mca-limit-fanout.py",
+    "tools/test-mca-log-lifetime.py",
+    "tools/test-mca-owned-voter.py",
+    "tools/test-mca-parallel-buck.py",
+    "tools/test-mca-protection-errors.py",
+    "tools/test-mca-provider-batch.py",
+    "tools/test-mca-qc-battery-selection.py",
+    "tools/test-mca-sic-power.py",
+    "tools/test-mca-smartchg-lifetime.py",
+    "tools/test-mca-smartchg-policy.py",
+    "tools/test-mca-smartchg-registry.py",
+    "tools/test-mca-strategy-build.py",
+    "tools/test-mca-strategy-lifetime.py",
+    "tools/test-mca-thermal-errors.py",
+    "tools/test-mca-thermal-lifetime.py",
+    "tools/test-mca-usb-ownership.py",
+    "tools/test-mca-voter-errors.py",
+    "tools/test-mca-wired-stop.py",
+    "tools/test-nezha-jeita-events.py",
+    "tools/test-nezha-jeita-parser.py",
+    "tools/test-nezha-thermal-format.py",
+    "tools/test-mca-wired-controls.py",
+    "tools/test-mca-wired-concurrency.py",
+    "tools/test-mca-wired-quiesce.py",
+    "tools/test-mca-wired-mode-samples.py",
+    "tools/test-mca-qc-start.py",
+    "tools/test-mca-wireless-queues.py",
+    "tools/test-mca-wireless-lifetime.py",
+    "tools/test-mca-wireless-controls.py",
+    "tools/test-mca-wireless-concurrency.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-actuator-voltage.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-camera-command-paths.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-camera-release.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-csi.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-ois-abi.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-ois-sem1218s.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-parklens.py",
+    "qcom/opensource/camera-kernel/tools/test-nezha-zoom.py",
+    "tools/test-nezha-subpmic-wire.py",
+    "tools/test-nezha-glink-session.py",
+    "tools/test-nezha-jeita-cell.py",
+    "tools/test-nezha-wireless-provider.py",
+    "tools/test-sc96281-fod.py",
+    "tools/test-nezha-spi.py",
+    "tools/test-nezha-jeita-weak.py",
+    "tools/test-nezha-fg-psy.py",
+    "tools/test-nezha-haptics.py",
+    "tools/test-nezha-tof-lifecycle.py",
+    "tools/test-nezha-wireless-session.py",
+    "tools/test-nezha-pd-auth.py"
+  ],
+  "physical_validation_pending": [
+    "Complete signed OS4/AOSP partition set, first boot and module signatures.",
+    "Stock verifier verdicts for a real battery and charger; measured wired power, charging limits, unplug and thermal exit.",
+    "Positive net battery charge with the Pixel Stand and the Xiaomi magnetic power bank, and attached/detached suspend.",
+    "Camera HAL first preview, lens switching, ToF ranging, focus, torch and resume.",
+    "Telephony/data, infrared emission and overnight standby. UWB SKU and transport remain unconfirmed."
+  ]
+}

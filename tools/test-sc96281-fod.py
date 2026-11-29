@@ -24,7 +24,19 @@ typedef uint8_t u8;typedef uint32_t u32;
 #define DEFAULT_FOD_PARAM_LEN 16
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define READ_ONCE(x) (x)
+#define ADAPTER_SDP 1
+#define ADAPTER_PD 6
 #define SC96281_MCA_FORWARD_2_1 2
+#define SC96281_MCA_FORWARD_4_1 4
+#define SC96281_OS4_FIRST_FIXED_ADAPTER 9
+#define SC96281_OS4_FIRST_VARIABLE_ADAPTER 14
+#define SC96281_OS4_LAST_VARIABLE_ADAPTER 16
+enum {CP_ROLE_MASTER=0, VWPC_PRESENT_STAT=1, VUSB_PRESENT_STAT=2, CP_SWITCHING_STAT=3};
+enum {CP_MODE_FORWARD_4_1, CP_MODE_FORWARD_2_1};
+static bool cp_stat[4];
+static int failed_stat,ratio,ratio_error;
+static int platform_class_cp_get_int_stat(int role,int field,bool *out){assert(role==0);if(field==failed_stat)return -EIO;*out=cp_stat[field];return 0;}
+static int platform_class_cp_get_mode(int role,int *out){assert(role==0);if(ratio_error)return ratio_error;*out=ratio;return 0;}
 static int nezha=1;
 #define IS_ENABLED(x) (nezha)
 struct device_node {int unused;};
@@ -62,7 +74,7 @@ static int kstrtou8(const char *s,int base,u8 *v){u32 n;if(kstrtou32(s,base,&n)|
 #define STRATEGY_STATUS_TYPE_MODE 2
 #define guard(x) __attribute__((cleanup(mock_unlock))) int *scope = mock_lock
 #define dev_err_ratelimited(...) ((void)0)
-struct sc96281 {int fod_lock;bool ready,fod_valid,fod_fault;int enable_gpio,workqueue,pg_detect_work;struct {bool power_good_flag;u8 uuid[4];}proc_data;fod_params_t fod_params[35],fod_params_2_1[35],fod_params_default;int fod_params_size,fod_params_2_1_size;u8 fod_case;};
+struct sc96281 {void *psy;int fod_lock;bool ready,fod_valid,fod_fault;int enable_gpio,workqueue,pg_detect_work;struct {bool power_good_flag;u8 uuid[4],wire_adapter;}proc_data;fod_params_t fod_params[35],fod_params_2_1[35],fod_params_default;int fod_params_size,fod_params_2_1_size;u8 fod_case;};
 static void mutex_lock(int *m){assert(!*m);*m=1;}
 static void mutex_unlock(int *m){assert(*m);*m=0;}
 static int *mock_lock(int *m){mutex_lock(m);return m;}
@@ -84,7 +96,7 @@ int main(void) {
  assert(sc96281_myron_parse_table(&node,"fod_params_default",&c.fod_params_default,1)==1);
  assert(sc96281_fod_case(1,1)==0 && sc96281_fod_case(1,0)==1 && sc96281_fod_case(0,1)==2 && sc96281_fod_case(0,0)==2);
  for(int pass=0;pass<2;pass++) {
-  mode=pass?2:0;fod_params_t *rows=pass?c.fod_params_2_1:c.fod_params;int count=pass?2:32;
+  mode=pass?2:4;fod_params_t *rows=pass?c.fod_params_2_1:c.fod_params;int count=pass?2:32;
   for(int i=0;i<count;i++)for(int category=0;category<3;category++) {
    c.fod_case=category;uuid(&c,rows[i].uuid);assert(sc96281_set_fod_params(0,&c)==0);
    const void *wanted=category==0?rows[i].params:category==1?rows[i].params_mag:rows[i].params_mag_thick;
@@ -97,6 +109,20 @@ int main(void) {
  assert(sc96281_set_fod_params(0,&c)==-ENOTCONN);
  rx_sleep=0;c.fod_fault=false;mode_ret=0;
  write_ret=-EREMOTEIO;assert(sc96281_set_fod_params(0,&c)==-EREMOTEIO);assert(rx_sleep&&!c.fod_valid&&c.fod_fault);write_ret=0;rx_sleep=0;c.fod_fault=false;
+ int selected;mode=0;assert(sc96281_fod_mode(&c,&selected)==-ENODATA);
+ c.psy=&c;mode_ret=-ENODEV;c.proc_data.wire_adapter=1;
+ assert(!sc96281_fod_mode(&c,&selected)&&selected==4);
+ for(int raw=9;raw<14;raw++){c.proc_data.wire_adapter=raw;assert(!sc96281_fod_mode(&c,&selected)&&selected==2);}
+ c.proc_data.wire_adapter=14;assert(sc96281_fod_mode(&c,&selected)==-ENODATA);
+ cp_stat[VWPC_PRESENT_STAT]=true;assert(sc96281_fod_mode(&c,&selected)==-ENODATA);
+ cp_stat[CP_SWITCHING_STAT]=true;assert(!sc96281_fod_mode(&c,&selected)&&selected==4);
+ ratio=CP_MODE_FORWARD_2_1;assert(!sc96281_fod_mode(&c,&selected)&&selected==2);
+ cp_stat[VUSB_PRESENT_STAT]=true;assert(sc96281_fod_mode(&c,&selected)==-ENODATA);
+ cp_stat[VUSB_PRESENT_STAT]=false;
+ for(int field=1;field<=3;field++){failed_stat=field;assert(sc96281_fod_mode(&c,&selected)==-EIO);}
+ failed_stat=0;ratio=3;assert(sc96281_fod_mode(&c,&selected)==-ENODATA);
+ ratio=0;ratio_error=-EREMOTEIO;assert(sc96281_fod_mode(&c,&selected)==-EREMOTEIO);
+ c.psy=NULL;assert(sc96281_fod_mode(&c,&selected)==-ENODEV);
  assert(sc96281_myron_parse_table(&node,"fod_params",c.fod_params,31)==-EINVAL);
  bad_prop="fod_params";assert(sc96281_myron_parse_table(&node,"fod_params",c.fod_params,35)==-EINVAL);bad_prop=NULL;
  fail_read=1;assert(sc96281_myron_parse_table(&node,"fod_params",c.fod_params,35)==-EIO);fail_read=0;

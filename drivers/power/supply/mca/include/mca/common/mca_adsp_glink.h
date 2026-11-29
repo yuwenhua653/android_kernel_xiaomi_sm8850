@@ -5,6 +5,7 @@
 
 enum mca_adsp_prop_id {
 	ADSP_PROP_ID_DC_INPUT_CURR_LIMIT = 0,
+	ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT = 0x1003,
 };
 
 struct mca_adsp_glink_ops {

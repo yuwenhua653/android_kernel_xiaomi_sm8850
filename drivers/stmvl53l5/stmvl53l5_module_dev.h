@@ -296,6 +296,9 @@ struct stmvl53l5_module_t {
 	const char *firmware_name;
 	int last_driver_error;
 	bool firmware_loaded;
+	bool suspended;
+	unsigned int open_count;
+	int load_error;
 	bool stopping;
 	u32 transfer_speed_hz;
 };

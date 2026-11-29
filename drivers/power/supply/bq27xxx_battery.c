@@ -2207,6 +2207,129 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 	mod_delayed_work(system_wq, &di->work, HZ / 2);
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+/* The consumer holds a managed device link to the I2C supplier. Keep the
+ * complete manufacturer-access transaction under the gauge's polling lock.
+ */
+static struct bq27xxx_device_info *bq27z561_nezha_supplier(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
+		return ERR_PTR(-ENODEV);
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27Z561 || !of_property_read_bool(di->dev->of_node,
+							    "xiaomi,report-cell-manufacturer"))
+		return ERR_PTR(-ENODEV);
+	if (!di->bus.write || !di->bus.write_bulk || !di->bus.read_bulk)
+		return ERR_PTR(-EOPNOTSUPP);
+	return di;
+}
+
+static u8 bq27z561_checksum(const u8 *bytes, size_t len)
+{
+	u8 sum = 0;
+
+	while (len--)
+		sum += *bytes++;
+	return ~sum;
+}
+
+int bq27z561_nezha_challenge(struct power_supply *psy, const u8 *challenge, u8 *digest)
+{
+	struct bq27xxx_device_info *di = bq27z561_nezha_supplier(psy);
+	u8 frame[BQ27Z561_DIGEST_SIZE + 4] = {};
+	int ret;
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	if (!challenge || !digest)
+		return -EINVAL;
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	memcpy(frame + 2, challenge, BQ27Z561_DIGEST_SIZE);
+	frame[sizeof(frame) - 2] = bq27z561_checksum(challenge, BQ27Z561_DIGEST_SIZE);
+	frame[sizeof(frame) - 1] = sizeof(frame);
+	ret = di->bus.write_bulk(di, 0x3e, frame, sizeof(frame));
+	if (!ret) {
+		msleep(400);
+		ret = di->bus.read_bulk(di, 0x40, frame, BQ27Z561_DIGEST_SIZE);
+		if (!ret)
+			memcpy(digest, frame, BQ27Z561_DIGEST_SIZE);
+	}
+	memzero_explicit(frame, sizeof(frame));
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bq27z561_nezha_challenge);
+
+static int bq27z561_manufacturer_locked(struct bq27xxx_device_info *di, u8 *frame)
+{
+	int ret;
+
+	ret = di->bus.write(di, 0x3e, 0x004c, false);
+	if (ret)
+		return ret;
+	usleep_range(4000, 4100);
+	ret = di->bus.read_bulk(di, 0x3e, frame, 36);
+	if (ret)
+		return ret;
+	/* The fifth payload byte is the pack's supported power code. */
+	if (frame[0] != 0x4c || frame[1] || frame[35] < 9 || frame[35] > 36)
+		return -EPROTO;
+	return frame[34] == bq27z561_checksum(frame, frame[35] - 2) ? 0 : -EBADMSG;
+}
+
+int bq27z561_nezha_pack_power(struct power_supply *psy, int *watts)
+{
+	static const u8 ratings[] = { 10, 15, 18, 25, 33, 35, 40, 55, 60, 67,
+				      80, 90, 100, 120, 140, 160, 180, 200, 220, 240 };
+	struct bq27xxx_device_info *di = bq27z561_nezha_supplier(psy);
+	u8 frame[36], code;
+	int ret;
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	if (!watts)
+		return -EINVAL;
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	ret = bq27z561_manufacturer_locked(di, frame);
+	if (ret)
+		return ret;
+	code = frame[6];
+	if (code >= '0' && code <= '9')
+		*watts = ratings[code - '0'];
+	else if (code >= 'A' && code <= 'J')
+		*watts = ratings[10 + code - 'A'];
+	else
+		return -ENODATA;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bq27z561_nezha_pack_power);
+
+/* Both branches of the Nezha OS4 gauge driver send two data bytes. */
+int bq27z561_nezha_fastcharge(struct power_supply *psy, bool enable)
+{
+	struct bq27xxx_device_info *di = bq27z561_nezha_supplier(psy);
+	u8 mac[] = { enable ? 0x3e : 0x3f, 0, enable, 0 };
+	u8 finish[] = { bq27z561_checksum(mac, sizeof(mac)), sizeof(mac) + 2 };
+	int ret;
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	ret = di->bus.write_bulk(di, 0x3e, mac, sizeof(mac));
+	if (ret)
+		return ret;
+	return di->bus.write_bulk(di, 0x60, finish, sizeof(finish));
+}
+EXPORT_SYMBOL_GPL(bq27z561_nezha_fastcharge);
+#endif
+
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 {
 	struct power_supply_desc *psy_desc;

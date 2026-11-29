@@ -731,6 +731,7 @@ struct sc96281_chg_proc_data {
 	uint8_t fc_flag;
 	int tx_speed;
 	uint16_t adapter_type;
+	u8 wire_adapter;
 	uint8_t uuid[4];
 	uint8_t epp_tx_id_h;
 	uint8_t epp_tx_id_l;

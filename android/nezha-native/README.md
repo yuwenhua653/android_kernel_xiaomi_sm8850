@@ -12,6 +12,29 @@ Target: nezha, China OS4.0.7.0.XPACNXM. All three Git branches are named
 `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` (4 KiB).
 Its module ABI must be checked separately for any retained stock driver.
 
+## Daily-use changes verified on 2026-11-29
+
+The production configuration includes the OS4 single-pack fuel gauge and USB PD
+interfaces used by the China vendor image's `/vendor/bin/batterysecret`.
+Battery authentication requires the gauge response, the userspace verdict and
+the board's 90 W pack match. The PD verifier reads the adapter type, exchanges
+VDMs with the ADSP and publishes its decision for the current cable session.
+The complete MCA charging policy remains disabled pending device qualification.
+
+The SC96281 decodes OS4 adapter and event fields and exposes the reported
+wireless input limit in µA. Use wireless ADB with the USB cable unplugged for a
+ten-minute capture on either pad. The CSV contains receiver output and the change
+in the battery gauge's remaining charge. A USB connection, a pad dropout at a
+sample, or a missing charge reading makes the session inconclusive.
+
+```sh
+python3 tools/check-nezha-wireless-session.py --minutes 10 > nezha-wireless.csv
+```
+
+ToF first-open, suspend and firmware retry have host lifecycle coverage. See
+[the current validation record](nezha-os407-daily-validation.json) for the
+tested revisions, build settings, stock file hashes and physical checks.
+
 Use the three sibling project paths in manifest.xml. Include
 `kernel/xiaomi/sm8850/android/nezha-native/BoardConfigKernel.mk` in the
 nezha device BoardConfig for a source build. This fragment builds the native external module groups in dependency order.

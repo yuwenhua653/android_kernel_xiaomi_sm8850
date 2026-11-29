@@ -102,7 +102,7 @@ static int bq27xxx_battery_i2c_write(struct bq27xxx_device_info *di, u8 reg,
 	if (ret < 0)
 		return ret;
 	if (ret != 1)
-		return -EINVAL;
+		return -EIO;
 	return 0;
 }
 
@@ -134,7 +134,7 @@ static int bq27xxx_battery_i2c_bulk_read(struct bq27xxx_device_info *di, u8 reg,
 	if (ret < 0)
 		return ret;
 	if (ret != len)
-		return -EINVAL;
+		return -EIO;
 	return 0;
 }
 
@@ -143,12 +143,14 @@ static int bq27xxx_battery_i2c_bulk_write(struct bq27xxx_device_info *di,
 {
 	struct i2c_client *client = to_i2c_client(di->dev);
 	struct i2c_msg msg;
-	u8 buf[33];
+	u8 buf[1 + 2 + BQ27Z561_DIGEST_SIZE + 2];
 	int ret;
 
 	if (!client->adapter)
 		return -ENODEV;
 
+	if (len < 0 || len > sizeof(buf) - 1)
+		return -EMSGSIZE;
 	buf[0] = reg;
 	memcpy(&buf[1], data, len);
 
@@ -161,7 +163,7 @@ static int bq27xxx_battery_i2c_bulk_write(struct bq27xxx_device_info *di,
 	if (ret < 0)
 		return ret;
 	if (ret != 1)
-		return -EINVAL;
+		return -EIO;
 	return 0;
 }
 

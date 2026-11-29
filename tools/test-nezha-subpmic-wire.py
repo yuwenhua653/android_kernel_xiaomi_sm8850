@@ -9,6 +9,8 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 src = (root / "drivers/power/supply/mca/mca_qcom_subpmic_proxy/mca_nezha_subpmic.c").read_text()
 props = src[src.index("enum nezha_subpmic_property"):src.index("static struct platform_class_buckchg_ops")]
+glink = (root / "drivers/power/supply/mca/include/mca/common/mca_adsp_glink.h").read_text()
+props = glink[glink.index("enum mca_adsp_prop_id"):glink.index("struct mca_adsp_glink_ops")] + props
 events = src[src.index("enum nezha_notice"):src.index("static struct mca_adsp_glink_ops")]
 pre = r"""
 #include <assert.h>

@@ -21,7 +21,6 @@
 enum nezha_subpmic_property {
 	NEZHA_TOO_HOT_LIMIT = 0x0007,
 	NEZHA_OVP_THRESHOLD = 0x0008,
-	NEZHA_WLS_INPUT_CURRENT = 0x1003,
 	NEZHA_WLS_SUSPEND = 0x1004,
 	NEZHA_WLS_CURRENT = 0x1007,
 	NEZHA_WLS_VDD = 0x100c,
@@ -189,7 +188,7 @@ static int name(void *data, bool *enabled) \
 NEZHA_WRITE_OP(nezha_set_too_hot_limit, NEZHA_TOO_HOT_LIMIT)
 NEZHA_READ_OP(nezha_get_ovp_vth, NEZHA_OVP_THRESHOLD)
 NEZHA_WRITE_OP(nezha_set_ovp_vth, NEZHA_OVP_THRESHOLD)
-NEZHA_WRITE_OP(nezha_set_wls_input_curr_lmt, NEZHA_WLS_INPUT_CURRENT)
+NEZHA_WRITE_OP(nezha_set_wls_input_curr_lmt, ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT)
 NEZHA_WRITE_BOOL(nezha_set_wls_hiz, NEZHA_WLS_SUSPEND)
 NEZHA_READ_OP(nezha_get_wls_curr, NEZHA_WLS_CURRENT)
 NEZHA_WRITE_BOOL(nezha_set_wls_vdd_flag, NEZHA_WLS_VDD)

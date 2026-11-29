@@ -69,6 +69,8 @@ mca_protocol_class.ko
 mca_adsp_glink.ko
 mca_qcom_panel.ko
 qcom_adsp_pd_protocol.ko
+mca_qcom_sysfs.ko
+mca_pd_auth.ko
 mca_protocol_pd_class.ko
 mca_qcom_subpmic_proxy.ko
 mca_platform_wireless_class.ko

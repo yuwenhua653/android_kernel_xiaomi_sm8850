@@ -70,6 +70,13 @@
 #include <mca/strategy/strategy_wireless_class.h>
 /* WLS_FORWARD_CHARGER_MODE in the reviewed MCA strategy header. */
 #define SC96281_MCA_FORWARD_2_1 2
+#define SC96281_MCA_FORWARD_4_1 4
+/* China OS4 firmware ABI at 0x1d4/0x1d8. Keep MCA's shared enum unchanged. */
+#define SC96281_OS4_UUID_READY BIT(4)
+#define SC96281_OS4_FC_DONE BIT(5)
+#define SC96281_OS4_FIRST_FIXED_ADAPTER 9
+#define SC96281_OS4_FIRST_VARIABLE_ADAPTER 14
+#define SC96281_OS4_LAST_VARIABLE_ADAPTER 16
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "sc96281"
@@ -1452,6 +1459,17 @@ static int sc96281_get_tx_adapter(int *adapter, void *data)
 	return 0;
 }
 
+static int sc96281_adapter_from_wire(u8 type)
+{
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return type ?: ADAPTER_AUTH_FAILED;
+	if (type >= SC96281_OS4_FIRST_FIXED_ADAPTER && type <= SC96281_OS4_LAST_VARIABLE_ADAPTER)
+		return ADAPTER_XIAOMI_QC3 + type - SC96281_OS4_FIRST_FIXED_ADAPTER;
+	if (type >= ADAPTER_SDP && type <= ADAPTER_PD)
+		return type;
+	return ADAPTER_AUTH_FAILED;
+}
+
 static int sc96281_get_tx_adapter_by_i2c(int *adapter, void *data)
 {
 	struct sc96281 *chip = data;
@@ -1464,8 +1482,12 @@ static int sc96281_get_tx_adapter_by_i2c(int *adapter, void *data)
 	ret = sc96281_read_block(chip, 0x01D8, &type, sizeof(type));
 	if (ret)
 		return ret;
-	chip->proc_data.adapter_type = type;
-	*adapter = type;
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && chip->proc_data.wire_adapter != type)
+		chip->fod_valid = false;
+	chip->proc_data.wire_adapter = type;
+	chip->proc_data.adapter_type = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+		sc96281_adapter_from_wire(type) : type;
+	*adapter = chip->proc_data.adapter_type;
 	return 0;
 }
 
@@ -1532,9 +1554,14 @@ static int sc96281_get_rx_rtx_mode(int *mode, void *data)
 
 static int sc96281_set_input_current_limit(int value, void *data)
 {
-	mca_log_info("%d\n", value);
-	return mca_adsp_glink_write_prop(ADSP_PROP_ID_DC_INPUT_CURR_LIMIT,
-					 &value, sizeof(value));
+	int prop = ADSP_PROP_ID_DC_INPUT_CURR_LIMIT;
+
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		if (value < 0)
+			return -EINVAL;
+		prop = ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT;
+	}
+	return mca_adsp_glink_write_prop(prop, &value, sizeof(value));
 }
 
 static int sc96281_get_rx_int_flag(int *int_flag, void *data)
@@ -1581,30 +1608,47 @@ static void sc96281_fod_failure_locked(struct sc96281 *chip, int error)
 
 static int sc96281_read_auth_locked(struct sc96281 *chip, int *value)
 {
-	u32 flags, uuid;
-	u8 adapter;
+	const bool os4 = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA);
+	const u32 uuid_ready = os4 ? SC96281_OS4_UUID_READY : PROJECT_FLAG_UUID;
+	u32 flags, uuid = 0;
+	u8 adapter = 0;
 	int ret;
 
 	ret = read_cust(chip, cust_rx.mi_ctx.fun_flag, &flags);
 	if (ret)
 		goto fail;
-	if (flags & PROJECT_FLAG_ADAPTER_TYPE) {
+	if (os4 || (flags & PROJECT_FLAG_ADAPTER_TYPE)) {
 		ret = read_cust(chip, cust_rx.mi_ctx.adapter_type, &adapter);
 		if (ret)
 			goto fail;
 	}
-	if (flags & PROJECT_FLAG_UUID) {
+	if (flags & uuid_ready) {
 		ret = read_cust(chip, cust_rx.mi_ctx.tx_uuid, &uuid);
 		if (ret)
 			goto fail;
 	}
-	if (flags & PROJECT_FLAG_ADAPTER_TYPE)
-		chip->proc_data.adapter_type = adapter != ADAPTER_NONE ? adapter : ADAPTER_AUTH_FAILED;
-	if (flags & PROJECT_FLAG_UUID) {
-		put_unaligned_be32(uuid, chip->proc_data.uuid);
-		chip->fod_valid = false;
+	if (os4 || (flags & PROJECT_FLAG_ADAPTER_TYPE)) {
+		if (os4 && chip->proc_data.wire_adapter != adapter)
+			chip->fod_valid = false;
+		chip->proc_data.wire_adapter = adapter;
+		chip->proc_data.adapter_type = sc96281_adapter_from_wire(adapter);
 	}
-	*value = flags;
+	if ((flags & uuid_ready) || os4) {
+		if (!os4 || get_unaligned_be32(chip->proc_data.uuid) != uuid)
+			chip->fod_valid = false;
+		put_unaligned_be32(uuid, chip->proc_data.uuid);
+	}
+	if (os4) {
+		/* Consumers compare authentication stages, not arbitrary flag bits. */
+		if (chip->proc_data.adapter_type == ADAPTER_AUTH_FAILED)
+			*value = 0;
+		else if ((flags & uuid_ready) && uuid)
+			*value = 4; /* AUTH_STATUS_UUID_OK */
+		else
+			*value = 2; /* AUTH_STATUS_USB_TYPE_OK */
+	} else {
+		*value = flags;
+	}
 	return 0;
 fail:
 	sc96281_fod_failure_locked(chip, ret);
@@ -1684,6 +1728,63 @@ static const fod_params_t *sc96281_find_fod(const fod_params_t *rows,
 	return NULL;
 }
 
+/* The autonomous receiver has no MCA policy voter. Fixed-ratio adapter
+ * families are identified by the receiver. For a variable-ratio pad, query
+ * the switching pump only when the wireless input is its sole supply.
+ */
+static int sc96281_fod_mode(struct sc96281 *chip, int *mode)
+{
+	bool wireless, usb, switching;
+	int ratio, ret;
+	u8 adapter = chip->proc_data.wire_adapter;
+
+	ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					   STRATEGY_STATUS_TYPE_MODE, mode);
+	if (!ret && IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+	    *mode != SC96281_MCA_FORWARD_2_1 && *mode != SC96281_MCA_FORWARD_4_1)
+		return -ENODATA;
+	if (ret != -ENODEV || !IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !chip->psy)
+		return ret;
+	if (adapter >= ADAPTER_SDP && adapter <= ADAPTER_PD) {
+		*mode = SC96281_MCA_FORWARD_4_1; /* Normal table for a standard adapter. */
+		return 0;
+	}
+	if (adapter >= SC96281_OS4_FIRST_FIXED_ADAPTER &&
+	    adapter < SC96281_OS4_FIRST_VARIABLE_ADAPTER) {
+		*mode = SC96281_MCA_FORWARD_2_1;
+		return 0;
+	}
+	if (adapter < SC96281_OS4_FIRST_VARIABLE_ADAPTER ||
+	    adapter > SC96281_OS4_LAST_VARIABLE_ADAPTER)
+		return -ENODATA;
+	ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, VWPC_PRESENT_STAT, &wireless);
+	if (ret)
+		return ret;
+	ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, VUSB_PRESENT_STAT, &usb);
+	if (ret)
+		return ret;
+	if (!wireless || usb)
+		return -ENODATA;
+	ret = platform_class_cp_get_mode(CP_ROLE_MASTER, &ratio);
+	if (ret)
+		return ret;
+	ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, CP_SWITCHING_STAT, &switching);
+	if (ret)
+		return ret;
+	if (!switching)
+		return -ENODATA;
+	switch (ratio) {
+	case CP_MODE_FORWARD_2_1:
+		*mode = SC96281_MCA_FORWARD_2_1;
+		return 0;
+	case CP_MODE_FORWARD_4_1:
+		*mode = SC96281_MCA_FORWARD_4_1;
+		return 0;
+	default:
+		return -ENODATA;
+	}
+}
+
 static int sc96281_program_fod(int value, void *data)
 {
 	struct sc96281 *chip = data;
@@ -1701,8 +1802,7 @@ static int sc96281_program_fod(int value, void *data)
 	two_to_one = sc96281_find_fod(chip->fod_params_2_1,
 		chip->fod_params_2_1_size, uuid);
 	if (two_to_one) {
-		ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
-				STRATEGY_STATUS_TYPE_MODE, &mode);
+		ret = sc96281_fod_mode(chip, &mode);
 		if (ret)
 			return ret;
 		if (mode == SC96281_MCA_FORWARD_2_1)
@@ -1766,7 +1866,8 @@ static int sc96281_get_rx_fastcharge_status(uint8_t *fc_flag, void *data)
 	if (ret)
 		return ret;
 
-	*fc_flag = (fastchg_result & PROJECT_FLAG_FAST_CHARGE);
+	*fc_flag = fastchg_result & (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+				     SC96281_OS4_FC_DONE : PROJECT_FLAG_FAST_CHARGE);
 
 	chip->proc_data.fc_flag = *fc_flag;
 
@@ -2470,7 +2571,8 @@ static int sc96281_process_factory_cmd(uint8_t cmd, void *data)
 		send_data[index++] = TX_ACTION_NO_REPLY;
 		send_data[index++] = TRANS_DATA_LENGTH_2BYTE;
 		send_data[index++] = FACTORY_TEST_CMD_ADAPTER_TYPE;
-		send_data[index++] = chip->proc_data.adapter_type;
+		send_data[index++] = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+			chip->proc_data.wire_adapter : chip->proc_data.adapter_type;
 		mca_log_err("sc96281_factory_test --usb_type--%d\n",
 			    chip->proc_data.adapter_type);
 		break;
@@ -2718,6 +2820,7 @@ static enum power_supply_property sc96281_supply_props[] = {
 	POWER_SUPPLY_PROP_ONLINE,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 
 static int sc96281_supply_get(struct power_supply *psy, enum power_supply_property prop,
@@ -2727,7 +2830,7 @@ static int sc96281_supply_get(struct power_supply *psy, enum power_supply_proper
 	u16 sample;
 	u32 mode;
 	bool present;
-	int ret;
+	int ma, ret;
 
 	guard(mutex)(&chip->fod_lock);
 	present = READ_ONCE(chip->ready) && !chip->tx_requested &&
@@ -2762,6 +2865,17 @@ static int sc96281_supply_get(struct power_supply *psy, enum power_supply_proper
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = sc96281_rx_get_iout(chip, &sample);
 		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		ret = mca_adsp_glink_read_prop(ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT,
+					       &ma, sizeof(ma));
+		if (ret)
+			return ret;
+		if (ma < 0)
+			return -ENODATA;
+		if (ma > INT_MAX / 1000)
+			return -ERANGE;
+		val->intval = ma * 1000;
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -2813,6 +2927,7 @@ static void sc96281_pg_det_work(struct work_struct *work)
 		chip->fod_valid = false;
 		memset(chip->proc_data.uuid, 0, sizeof(chip->proc_data.uuid));
 		chip->proc_data.adapter_type = ADAPTER_NONE;
+		chip->proc_data.wire_adapter = 0;
 		chip->proc_data.vout_setted = 0;
 		WRITE_ONCE(chip->proc_data.parallel_charge, false);
 		WRITE_ONCE(chip->proc_data.is_car_tx, false);
