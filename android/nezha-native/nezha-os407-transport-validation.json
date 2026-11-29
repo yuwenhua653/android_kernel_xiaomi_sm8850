@@ -19,7 +19,10 @@
     "vendor_dlkm/lib/modules/qcom_adsp_pd_protocol.ko": "fb1c4ff4d1d432cebe6d86a679f802108c15b9d3c56c9ed53809da275d301ca9",
     "vendor_dlkm/lib/modules/mca_business_charger_comp.ko": "69c785f8691fe5258bbf6ca34aefce388c9e8a09af9e4f2f410b5e93c7bb69c0",
     "vendor_dlkm/lib/modules/sc96281_charger.ko": "116aa08e0e4dca4074d1ebc199debfcd01679fe1aa546f6c749a8e26431287e2",
-    "vendor_dlkm/lib/modules/stmvl53l5.ko": "615cffa04fd19cb9084fde0235b9fd5a5b844a7fd3f236590632658558798fe7"
+    "vendor_dlkm/lib/modules/stmvl53l5.ko": "615cffa04fd19cb9084fde0235b9fd5a5b844a7fd3f236590632658558798fe7",
+    "odm/lib64/android.hardware.uwb@impl-qti.so": "410043affa1b039a2fb9cdcb5e4acaa31fabd42862976f6f4761a1d79fb42df5",
+    "vendor/etc/selinux/vendor_file_contexts": "a690f674120766472307de7e4f6c89b115c293c71a7a333345c90d3711a3653a",
+    "vendor/etc/ueventd.rc": "67df65352c98b568eba45bb9d85c2c4c1e7728c1b200b1ffbcd803052c184604"
   },
   "normal_board_build": {
     "targets": [
@@ -113,7 +116,8 @@
         "modules.load.system_dlkm:rust_binder.ko"
       ],
       "errors": []
-    }
+    },
+    "spi_cnss_proto_sha256": "091049599e7a85514615a1a0f55d8bd07b4c8d776e699800a76c45bd5fb3a1c7"
   },
   "opt_in_full_MCA_build": {
     "targets": [
@@ -141,7 +145,7 @@
   "UWB": {
     "transport": "SE17 SPI, 32 MHz, CS0, TLMM85, compatible qcom,spi-cnss",
     "built_module": "spi_cnss_proto.ko",
-    "module_sha256": "091049599e7a85514615a1a0f55d8bd07b4c8d776e699800a76c45bd5fb3a1c7",
+    "module_sha256": "29ea3329414759c0da468622fb0f36a8311c5804a2a0471a4ab6ebe7dd54cf3d",
     "vendor_dlkm_entries": 1,
     "stock_module_list_contains": true,
     "module_aliases": [
@@ -156,7 +160,11 @@
       "/dev/spiuwb",
       "/dev/spibt"
     ],
-    "stock_hal": "vendor.uwb-qti, on-demand android.hardware.uwb.IUwb/default. The service links android.hardware.uwb@impl-qti.so."
+    "stock_hal": "vendor.uwb-qti, on-demand android.hardware.uwb.IUwb/default. The service links android.hardware.uwb@impl-qti.so.",
+    "stock_hal_transport": "SpiTransport::InitTransport at 0x5cc88 loads /dev/spiuwb (0x1a8c2) and calls Open at 0x5cca0. The separate test-mode branch selects /dev/spiuwbtest.",
+    "stock_access": "vendor ueventd assigns /dev/spiuwb to uwb:uwb with mode 0660. The file context is vendor_spiuwb_device. The vendor SELinux policy grants hal_uwb open, read, write and ioctl access to that character device.",
+    "stock_transport_ops": "SpiTransport::Open, Read, WriteSafely and GetRxState call open, read, write and poll. DataHandler::OpenPowerDriver opens /dev/btpower at 0x46758. PowerManager::Ioctl submits 0xbfe1 (UWB_CMD_PWR_CTRL) at 0x43f24, handled by btpower.ko.",
+    "native_load_split": "qcom_ipc_logging.ko is in vendor_boot; spi_cnss_proto.ko occurs once in the vendor_dlkm load list."
   },
   "charging": {
     "pd": "Firmware properties 0x20001 and 0x2000c qualify an attached PD port. Read seven 16-byte capabilities at 0x21014. Fixed mV at 0x2101b and programmable voltage/current steps at 0x2101a. Only 5 V may be requested while verifying or without capability data. The session epoch is checked on both sides of a write.",
@@ -590,11 +598,89 @@
     "sanitizers": "Source-path C models use ASan and UBSan as configured by each script. LeakSanitizer disabled in this host. Includes real factory JEITA/FOD inputs and ToF firmware where required."
   },
   "pending_physical_qualification": [
-    "A signed OS4/AOSP product partition set with the Android Rust Binder, BTF, module signing, module load and cold boot.",
+    "Signed OS4/AOSP product partition assembly, module loading and cold boot. Stock-format ARM64 kernel and module compilation with Rust Binder and BTF have passed.",
     "Battery and adapter verdicts, real PD negotiation, charging current, hot cutoff and fallback before enabling the complete charging policy.",
     "Battery net gain over a wireless-only session on the Pixel Stand and Xiaomi magnetic power bank, including USB handover and suspend.",
     "Camera HAL startup, lens switch, autofocus/ToF ranging, torch and resume.",
     "UWB service startup, transport I/O and physical peer ranging on the test SKU, including reboot and suspend.",
     "Phone and data calls, infrared transmission and overnight idle."
-  ]
+  ],
+  "final_native_build": {
+    "kernel_source": "708d4ccb8e8883f3cafea464db1c48ab5f64fe42",
+    "modules": "43b49f3df1950f1cd264ead6ff9cd9397604ea7a",
+    "devicetrees": "d5619873a3c8818255ce9b73150d015b8a43df16",
+    "fragments": [
+      "gki_defconfig",
+      "vendor/canoe_GKI.config",
+      "vendor/nezha_GKI.config"
+    ],
+    "config_overrides": [],
+    "targets": [
+      "Image",
+      "modules",
+      "dtbs",
+      "32 native external module groups"
+    ],
+    "compiler": "Debian LLVM 19.1.7, Rust 1.85.1 (LLVM 19.1.7), bindgen 0.71.1, pahole 1.30",
+    "verified_config": [
+      "CONFIG_RUST=y",
+      "CONFIG_ANDROID_BINDER_IPC_RUST=m",
+      "CONFIG_TARGET_PRODUCT_NEZHA=y",
+      "CONFIG_DEBUG_INFO_BTF=y",
+      "CONFIG_DEBUG_INFO_BTF_MODULES=y"
+    ],
+    "kernel_release": "6.12.118-g708d4ccb8e88",
+    "config_sha256": "00be0ad5b5f6f6304a4f532424efd06a4d5c8f6b0002265bbf51bc945ce396aa",
+    "image_sha256": "839cbdd795863c401f7b2766c949e4fa24078f8a1543a365aa65d6fbdac07bca",
+    "module_symvers_sha256": "a79451be1d5f35257aa9a22cac9d1fc72306d6e0e7d9b863b85d344b823e8b57",
+    "spi_cnss_proto_sha256": "29ea3329414759c0da468622fb0f36a8311c5804a2a0471a4ab6ebe7dd54cf3d",
+    "rust_binder_sha256": "2e268d7eec3b787bc108d313898a6419918c8d09d02f2a91a10b99cd0924319c",
+    "ELF_audit": {
+      "scope": "build outputs only; not image/signature/runtime validation",
+      "modules": 483,
+      "kernel_modules": 394,
+      "external_directories": 32,
+      "crc_checks": 27686,
+      "modules_with_btf": 483,
+      "extended_crc_checks": 27686,
+      "vermagic": [
+        "6.12.118-g708d4ccb8e88 SMP preempt mod_unload modversions aarch64"
+      ],
+      "load_lists": {
+        "modules.list.ramdisk_deps": {
+          "entries": 2,
+          "missing": []
+        },
+        "modules.list.system_dlkm": {
+          "entries": 101,
+          "missing": []
+        },
+        "modules.load.recovery": {
+          "entries": 280,
+          "missing": []
+        },
+        "modules.load.system_dlkm": {
+          "entries": 80,
+          "missing": []
+        },
+        "modules.load.vendor_boot": {
+          "entries": 129,
+          "missing": []
+        },
+        "modules.load.vendor_dlkm": {
+          "entries": 236,
+          "missing": []
+        }
+      },
+      "explicit_host_exceptions": [],
+      "errors": []
+    },
+    "physical_scope": "Raw Kbuild outputs. Android partition assembly, release signing, boot, negotiated charging power, UWB ranging and camera HAL require separate validation.",
+    "rust_binder_modversions": {
+      "imported_symbols": 251,
+      "basic_table_entries": 191,
+      "extended_only_symbols": 60,
+      "longest_name_bytes": 109
+    }
+  }
 }

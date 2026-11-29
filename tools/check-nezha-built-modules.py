@@ -17,6 +17,50 @@ def norm(name):
     return Path(name).name.removesuffix('.ko').replace('-', '_')
 
 
+def imported_versions(elf, basic_required, extended_required):
+    """Read both modpost formats. Long Rust symbols only fit in the extended table."""
+    basic = elf.get_section_by_name('__versions')
+    names = elf.get_section_by_name('__version_ext_names')
+    crcs = elf.get_section_by_name('__version_ext_crcs')
+    basic_versions = {}
+    extended_versions = {}
+    if basic_required and basic is None:
+        raise ValueError('missing basic modversions')
+    if basic is not None:
+        raw = basic.data()
+        if len(raw) % 64:
+            raise ValueError('invalid basic modversion size')
+        for crc, name in struct.iter_unpack('<Q56s', raw):
+            symbol, sep, _ = name.partition(b'\0')
+            if not sep or not symbol or symbol in basic_versions:
+                raise ValueError('invalid or duplicate basic symbol')
+            basic_versions[symbol] = crc
+    if (names is None) != (crcs is None) or (extended_required and names is None):
+        raise ValueError('missing extended modversion section')
+    if names is not None:
+        strings = names.data()
+        values = crcs.data()
+        if len(values) % 4:
+            raise ValueError('invalid extended CRC size')
+        start = 0
+        for (crc,) in struct.iter_unpack('<I', values):
+            end = strings.find(b'\0', start)
+            symbol = strings[start:end]
+            if end < start or not symbol or symbol in extended_versions:
+                raise ValueError('invalid or duplicate extended symbol')
+            extended_versions[symbol] = crc
+            start = end + 1
+        if any(strings[start:]):
+            raise ValueError('extended names exceed CRC count')
+        if basic is not None:
+            # ARM64 modpost omits names of 56 bytes or more from the basic table.
+            representable = {name: crc for name, crc in extended_versions.items() if len(name) < 56}
+            if representable != basic_versions:
+                raise ValueError('basic and extended modversions disagree')
+    table = extended_versions if names is not None else basic_versions
+    return {name.decode('ascii'): crc for name, crc in table.items()}, len(extended_versions)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--out', type=Path, required=True)
@@ -29,7 +73,11 @@ def main():
     roots = [args.out.resolve()] + [p.resolve() for p in args.external]
     paths = []
     config = roots[0] / '.config'
-    btf_expected = config.is_file() and 'CONFIG_DEBUG_INFO_BTF_MODULES=y' in config.read_text().splitlines()
+    options = set(config.read_text().splitlines()) if config.is_file() else set()
+    btf_expected = 'CONFIG_DEBUG_INFO_BTF_MODULES=y' in options
+    extended = 'CONFIG_EXTENDED_MODVERSIONS=y' in options
+    basic = 'CONFIG_BASIC_MODVERSIONS=y' in options or not extended
+    extended_checks = 0
     btf_modules = 0
     for root in roots:
         for line in (root / 'Module.symvers').read_text().splitlines():
@@ -68,16 +116,14 @@ def main():
                 btf_modules += 1
             elif btf_expected:
                 errors.append('missing configured module BTF: ' + str(path))
-            versions = elf.get_section_by_name('__versions')
-            if not versions or versions.data_size % 64:
-                errors.append('missing/invalid modversions: ' + path.name)
+            try:
+                versions, count = imported_versions(elf, basic, extended)
+            except ValueError as error:
+                errors.append(f'{path.name}: {error}')
                 continue
-            version_data = versions.data()
-            for offset in range(0, len(version_data), 64):
-                data = version_data[offset:offset + 64]
-                crc = struct.unpack_from('<Q', data)[0]
-                symbol = data[8:].split(b'\0', 1)[0].decode()
-                checks += 1
+            extended_checks += count
+            checks += len(versions)
+            for symbol, crc in versions.items():
                 if symbols.get(symbol) != crc:
                     errors.append(f'{path.name}: CRC/export mismatch for {symbol}')
     if len(vermagics) != 1 or '' in vermagics:
@@ -103,6 +149,7 @@ def main():
     result = {'scope': 'build outputs only; not image/signature/runtime validation',
               'modules': len(built), 'kernel_modules': len((args.out / 'modules.order').read_text().splitlines()),
               'external_directories': len(args.external), 'crc_checks': checks, 'modules_with_btf': btf_modules,
+              'extended_crc_checks': extended_checks,
               'vermagic': sorted(vermagics), 'load_lists': lists,
               'explicit_host_exceptions': exceptions, 'errors': errors}
     if args.json:

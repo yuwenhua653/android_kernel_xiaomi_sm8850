@@ -39,8 +39,13 @@ load list includes `spi_cnss_proto.ko`. The stock ODM declares an on-demand
 a device. ToF now rejects unsupported silicon even on a warm boot and reports
 a failed ROM acknowledgement before downloading firmware.
 
-The [current validation record](nezha-os407-transport-validation.json) lists the
-pinned revisions, host build profile, final-tree comparisons and pending phone tests.
+The unmodified Nezha fragments built the ARM64 Image, Rust Binder, 12 base
+DTBs and both board overlays at kernel commit `708d4ccb8e88`.
+All 483 modules carry BTF. The six packaging and load lists resolve, and
+the basic and extended ARM64 modversion tables agree for short symbol names.
+The ELF audit verified 27,686 imported symbol CRCs, including long Rust names.
+The [validation record](nezha-os407-transport-validation.json) includes the
+revision pins, output hashes, factory comparisons and pending phone tests.
 
 Use the three sibling project paths in manifest.xml. Include
 `kernel/xiaomi/sm8850/android/nezha-native/BoardConfigKernel.mk` in the
