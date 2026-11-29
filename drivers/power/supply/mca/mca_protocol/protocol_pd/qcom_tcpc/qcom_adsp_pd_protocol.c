@@ -8,6 +8,7 @@
 #include <linux/spinlock.h>
 #include <linux/moduleparam.h>
 #include <linux/mm.h>
+#include <linux/usb/pd.h>
 
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_event.h>
@@ -69,7 +70,8 @@ enum adsp_pd_prop {
 #define ADSP_PD_TYPE_PD_PPS 0x0c
 
 /* OS4.0.7 / Nezha inserts USB VID and Product VDO before adapter SVID. */
-enum nezha_pd_read_prop {
+enum nezha_pd_prop {
+	NEZHA_USB_ONLINE = 0x20001,
 	NEZHA_PD_USB_VENDOR_ID = 0x21010,
 	NEZHA_PD_PRODUCT_VDO = 0x21011,
 	NEZHA_PD_ADAPTER_SVID = 0x21012,
@@ -80,6 +82,8 @@ enum nezha_pd_read_prop {
 	NEZHA_PD_PPS_APDO_MAX = 0x21017,
 	NEZHA_PD_TYPEC_MODE = 0x21018,
 	NEZHA_PD_CC_ORIENT = 0x21019,
+	NEZHA_PD_SELECT_PPS = 0x2101a,
+	NEZHA_PD_SELECT_FIXED = 0x2101b,
 	NEZHA_PD_PPS_STATUS = 0x2101c,
 	NEZHA_PD_HAS_DP = 0x21021,
 	NEZHA_PD_CID_STATUS = 0x21022,
@@ -846,8 +850,93 @@ static int nezha_pd_get_vdm(int *cmd, struct usbpd_vdm_data *reply, void *priv)
 	return ret;
 }
 
+/* A Nezha source capability is four signed integers in mV/mA. Fixed and
+ * augmented contracts use separate ADSP commands. The 5 V reset must also
+ * work while authentication is in progress or a capability read has failed.
+ */
+static int nezha_pd_request_contract(struct adsp_pd_protocol *pd, bool pps,
+				     unsigned int mv, unsigned int ma)
+{
+	struct pd_pdo caps[PROTOCOL_PD_MAX_PDO_NUMS] = {};
+	unsigned int epoch, i;
+	u32 online, type, request;
+	int ret;
+
+	if (!mv || (pps && (mv / RDO_PROG_VOLT_MV_STEP > RDO_PROG_VOLT_MASK ||
+			    ma / RDO_PROG_CURR_MA_STEP > RDO_PROG_CURR_MASK ||
+			    ma < RDO_PROG_CURR_MA_STEP)))
+		return -EINVAL;
+	guard(mutex)(&pd->auth_lock);
+	if (pd->stopping)
+		return -ESHUTDOWN;
+	epoch = READ_ONCE(pd->state_epoch);
+	ret = adsp_pd_read_prop(NEZHA_USB_ONLINE, &online, sizeof(online));
+	if (ret)
+		return ret;
+	if (online != 1)
+		return -ENOTCONN;
+	ret = adsp_pd_read_prop(PD_PROP_USB_REAL_TYPE, &type, sizeof(type));
+	if (ret)
+		return ret;
+	if (type != ADSP_REAL_TYPE_PD)
+		return -ENOTCONN;
+
+	request = mv;
+	if (pps || mv != VSAFE5V) {
+		if (READ_ONCE(pd->verify_process))
+			return -EBUSY;
+		ret = adsp_pd_protocol_get_pdos(caps, ARRAY_SIZE(caps), pd);
+		if (ret)
+			return ret;
+		if (pps) {
+			mv -= mv % RDO_PROG_VOLT_MV_STEP;
+			ma -= ma % RDO_PROG_CURR_MA_STEP;
+			request = (mv / RDO_PROG_VOLT_MV_STEP) << 16 |
+				  (ma / RDO_PROG_CURR_MA_STEP);
+		}
+		for (i = 0; i < ARRAY_SIZE(caps); i++) {
+			const struct pd_pdo *cap = &caps[i];
+
+			if (!protocol_pd_usable_pdo(cap) || mv < cap->min_volt || mv > cap->max_volt)
+				continue;
+			if (pps && cap->pdo_type == PDO_TYPE_APDO && ma <= cap->max_current)
+				break;
+			if (!pps && cap->pdo_type == PDO_TYPE_FIXED)
+				break;
+		}
+		if (i == ARRAY_SIZE(caps))
+			return -ERANGE;
+	}
+	if (epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
+	ret = adsp_pd_write_prop(pps ? NEZHA_PD_SELECT_PPS : NEZHA_PD_SELECT_FIXED,
+				 &request, sizeof(request));
+	return epoch == READ_ONCE(pd->state_epoch) ? ret : -ENOTCONN;
+}
+
+static int nezha_pd_select_pps(unsigned int mv, unsigned int ma, void *priv)
+{
+	unsigned long flags;
+	int ret = nezha_pd_request_contract(priv, true, mv, ma);
+
+	spin_lock_irqsave(&adsp_pd_status_lock, flags);
+	adsp_pd_status.select_mv = mv;
+	adsp_pd_status.select_ma = ma;
+	adsp_pd_status.select_errno = ret;
+	spin_unlock_irqrestore(&adsp_pd_status_lock, flags);
+	return ret;
+}
+
+static int nezha_pd_select_fixed(unsigned int mv, void *priv)
+{
+	return nezha_pd_request_contract(priv, false, mv, 0);
+}
+
 /* Only expose operations with verified firmware IDs and payload formats. */
 static struct protocol_class_pd_ops nezha_pd_ops = {
+	.protocol_pd_pps_pdo_select = nezha_pd_select_pps,
+	.protocol_pd_fixed_pdo_set_vol = nezha_pd_select_fixed,
+	.protocol_pd_get_support_keep_pdo = adsp_pd_protocol_get_support_keep_pdo,
 	.protocol_pd_request_vdm_cmd = nezha_pd_request_vdm,
 	.protocol_pd_get_vdm_cmd = nezha_pd_get_vdm,
 	.protocol_pd_set_verify_process = adsp_pd_protocol_set_verify_process,

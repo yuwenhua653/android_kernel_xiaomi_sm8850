@@ -106,7 +106,7 @@ static void *cp_remove(void *arg){assert(!platform_class_cp_unregister_ops(0,&cp
 #define clamp(x,lo,hi) ((x)<(lo)?(lo):(x)>(hi)?(hi):(x))
 enum power_supply_property {POWER_SUPPLY_PROP_PRESENT,POWER_SUPPLY_PROP_ONLINE,POWER_SUPPLY_PROP_VOLTAGE_NOW,POWER_SUPPLY_PROP_CURRENT_NOW,POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT};
 union power_supply_propval {int intval;};
-struct sc96281 {bool ready,tx_requested,fod_valid,fod_fault;int workqueue,pg_detect_work;int enable_gpio,power_good_gpio;pthread_mutex_t fod_lock,data_transfer_lock;
+struct sc96281 {bool ready,tx_requested,fod_valid,fod_fault,usb_blocked,rx_disabled,ldo_off;int workqueue,pg_detect_work;int enable_gpio,power_good_gpio;pthread_mutex_t fod_lock,data_transfer_lock;
     struct {bool power_good_flag,parallel_charge;int vout_setted,adapter_type,fc_flag; uint8_t uuid[4],wire_adapter;}proc_data;};
 struct power_supply {struct sc96281 *chip;};
 #define power_supply_get_drvdata(p) ((p)->chip)
@@ -209,7 +209,11 @@ int main(void){
  adc_error=0;mode_error=-EREMOTEIO;assert(sc96281_supply_get(&supply,POWER_SUPPLY_PROP_ONLINE,&val)==-EREMOTEIO);
  mode_error=0;hw_mode=WORK_MODE_RX|WORK_MODE_SLEEP;assert(!sc96281_supply_get(&supply,POWER_SUPPLY_PROP_ONLINE,&val)&&val.intval==0);
  hw_mode=WORK_MODE_RX;c.tx_requested=true;assert(!sc96281_supply_get(&supply,POWER_SUPPLY_PROP_PRESENT,&val)&&!val.intval);
- c.tx_requested=false;voltage=0;assert(!sc96281_supply_get(&supply,POWER_SUPPLY_PROP_ONLINE,&val)&&!val.intval);
+ c.tx_requested=false;c.ldo_off=true;
+ assert(!sc96281_supply_get(&supply,POWER_SUPPLY_PROP_ONLINE,&val)&&!val.intval);
+ c.ldo_off=false;c.usb_blocked=true;
+ assert(!sc96281_supply_get(&supply,POWER_SUPPLY_PROP_ONLINE,&val)&&!val.intval);
+ c.usb_blocked=false;voltage=0;assert(!sc96281_supply_get(&supply,POWER_SUPPLY_PROP_ONLINE,&val)&&!val.intval);
  c.fod_valid=false;assert(sc96281_set_vout(9000,&c)==-EAGAIN&&!writes);
  assert(sc96281_supply_get(&supply,POWER_SUPPLY_PROP_CURRENT_NOW,&val)==-ENODATA);
  c.fod_valid=true;cep_error=-EIO;assert(sc96281_set_vout(9000,&c)==-EIO&&!writes);

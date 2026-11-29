@@ -78,7 +78,7 @@ static int strategy_wireless_input_suspend(struct mca_votable *votable,
 					   const char *effective_client)
 {
 	struct strategy_wireless_dev *info = data;
-	int ret;
+	int ret, aux = 0;
 
 	if (!info || !READ_ONCE(info->ready) || READ_ONCE(info->stopping))
 		return -1;
@@ -86,12 +86,12 @@ static int strategy_wireless_input_suspend(struct mca_votable *votable,
 	ret = platform_class_buckchg_ops_set_wls_hiz(MAIN_BUCK_CHARGER,
 						     effective_result);
 	if (info->support_multi_buck)
-		ret |= platform_class_buckchg_ops_set_wls_hiz(AUX_BUCK_CHARGER,
+		aux = platform_class_buckchg_ops_set_wls_hiz(AUX_BUCK_CHARGER,
 							      effective_result);
 
-	mca_log_info("set wls hiz %d ret %d\n", effective_result, ret);
+	mca_log_info("set wls hiz %d main %d aux %d\n", effective_result, ret, aux);
 
-	return ret;
+	return ret ?: aux;
 }
 
 static int strategy_wireless_set_rx_vout(struct strategy_wireless_dev *info,
@@ -131,18 +131,13 @@ static int strategy_wireless_if_set_input_suspend(const char *user, char *value,
 	struct strategy_wireless_dev *info = data;
 
 	if (!user || !value || !data)
-		return -1;
+		return -EINVAL;
 
-	if (kstrtoint(value, 0, &temp_value))
-		return -1;
+	if (kstrtoint(value, 0, &temp_value) || temp_value < 0 || temp_value > 1)
+		return -EINVAL;
 
 	mca_log_err("set_wls_input_suspend: %d\n", temp_value);
-	if (temp_value)
-		(void)mca_vote(info->wls_input_suspend_voter, user, true, 1);
-	else
-		(void)mca_vote(info->wls_input_suspend_voter, user, true, 0);
-
-	return 0;
+	return mca_vote(info->wls_input_suspend_voter, user, true, temp_value);
 }
 
 static int strategy_wireless_if_get_chg_cur(char *buf, void *data)
@@ -172,19 +167,13 @@ static int strategy_wireless_if_set_chg_cur(const char *user, char *value,
 	struct strategy_wireless_dev *info = data;
 
 	if (!user || !value || !data)
-		return -1;
+		return -EINVAL;
 
-	if (kstrtoint(value, 0, &temp_value))
-		return -1;
+	if (kstrtoint(value, 0, &temp_value) || temp_value < 0)
+		return -EINVAL;
 
 	mca_log_err("set_wls_charge_current_limit: %d\n", temp_value);
-	if (temp_value)
-		(void)mca_vote(info->charge_limit_voter, user, true,
-			       temp_value);
-	else
-		(void)mca_vote(info->charge_limit_voter, user, false, 0);
-
-	return 0;
+	return mca_vote(info->charge_limit_voter, user, !!temp_value, temp_value);
 }
 
 static const struct mca_charge_if_ops g_strategy_wireless_if_ops = {

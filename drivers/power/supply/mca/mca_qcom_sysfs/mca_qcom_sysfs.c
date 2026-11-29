@@ -630,7 +630,7 @@ static int mca_qcom_sysfs_probe(struct platform_device *pdev)
 	info->class.name = "qcom-battery";
 	info->class.class_groups = mca_qcom_type_groups;
 #if IS_ENABLED(CONFIG_MYRON_MCA_COMPLETE_SERVICES)
-	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || nezha_business_owns_supplies())
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || nezha_has_business_charger())
 		info->class.class_groups = mca_qcom_sysfs_groups;
 #endif
 	platform_set_drvdata(pdev, info);

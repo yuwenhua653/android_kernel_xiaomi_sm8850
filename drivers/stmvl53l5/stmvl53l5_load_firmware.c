@@ -751,9 +751,9 @@ static int _check_rom_firmware_boot(
 	status = stmvl53l5_wait_mcu_boot(p_dev, STMVL53L5_BOOT_STATE_HIGH,
 					 0, 0);
 
-	(void)_stmvl53l5_write_byte(p_dev, 0x000E, 0x01);
-
-	return status;
+	if (status)
+		return status;
+	return _stmvl53l5_write_byte(p_dev, 0x000E, 0x01);
 }
 
 int stmvl53l5_check_rom_firmware_boot(struct stmvl53l5_dev_t *p_dev)
@@ -780,30 +780,14 @@ int stmvl53l5_check_rom_firmware_boot(struct stmvl53l5_dev_t *p_dev)
 	if (status < STMVL53L5_ERROR_NONE)
 		goto exit_change_page;
 
-	status = _stmvl53l5_check_device_booted(p_dev);
-	if (status < STMVL53L5_ERROR_NONE)
-		goto exit_change_page;
-
-	if (p_dev->host_dev.device_booted == true)
-		goto exit_change_page;
-
-	if ((p_dev->host_dev.device_id == 0xF0) &&
-	    (p_dev->host_dev.revision_id == 0x02 ||
-	     p_dev->host_dev.revision_id == 0x0C)) {
-		stmvl53l5_trace_print(STMVL53L5_TRACE_LEVEL_INFO,
-			    "device id 0x%x revision id 0x%x\n",
-			    p_dev->host_dev.device_id,
-			    p_dev->host_dev.revision_id);
-		status = _check_rom_firmware_boot(p_dev);
-		if (status < STMVL53L5_ERROR_NONE)
-			goto exit_change_page;
-	} else {
-		stmvl53l5_trace_print(STMVL53L5_TRACE_LEVEL_ERRORS,
-			    "Unsupported device type\n");
-
+	if (p_dev->host_dev.device_id != 0xf0 ||
+	    (p_dev->host_dev.revision_id != 0x02 && p_dev->host_dev.revision_id != 0x0c)) {
 		status = STMVL53L5_UNKNOWN_SILICON_REVISION;
 		goto exit_change_page;
 	}
+	status = _stmvl53l5_check_device_booted(p_dev);
+	if (!status && !p_dev->host_dev.device_booted)
+		status = _check_rom_firmware_boot(p_dev);
 
 exit_change_page:
 

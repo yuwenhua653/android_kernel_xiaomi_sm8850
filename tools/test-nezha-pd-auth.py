@@ -77,20 +77,34 @@ static unsigned type_index;static int type_error;
 static int protocol_class_get_adapter_type(int which,unsigned *v){assert(which==5);*v=type_index;return type_error;}
 """
 ids = pd[pd.index("enum adsp_pd_prop"):pd.index("#define ADSP_VDM_REQ_INIT")]
-ids += pd[pd.index("enum nezha_pd_read_prop"):pd.index("struct adsp_pd_protocol {")]
+ids += pd[pd.index("enum nezha_pd_prop"):pd.index("struct adsp_pd_protocol {")]
 ids += header[header.index("enum uvdm_state"):header.index("struct pd_pdo {")]
+pd_spec = (root.parents[3] / "include/linux/usb/pd.h").read_text()
+ids += pd_spec[pd_spec.index("enum pd_pdo_type {"):pd_spec.index("};", pd_spec.index("enum pd_pdo_type {")) + 2] + "\n"
+for macro in ("RDO_PROG_VOLT_MV_STEP", "RDO_PROG_VOLT_MASK", "RDO_PROG_CURR_MA_STEP",
+              "RDO_PROG_CURR_MASK", "VSAFE5V"):
+    ids += re.search(r"^#define " + macro + r"\s+[^\n]+", pd_spec, re.M).group() + "\n"
+ids += header[header.index("struct pd_pdo {"):header.index("struct usbpd_vdm_data {")]
 transport = r'''
+#define PROTOCOL_PD_MAX_PDO_NUMS 7
+#define ADSP_REAL_TYPE_PD 11
+static struct pd_pdo advertised[7];
+static int cable=1, real_type=11, reads, writes, adsp_pd_status_lock;
+static struct { int pdo_count, pdo_errno; unsigned select_mv, select_ma; int select_errno; } adsp_pd_status;
 static int state, fail, lose_link, last_prop, last_len;
 static u8 last[40];
 static int adsp_pd_write_prop(int prop,void *buf,size_t size){
-    last_prop=prop;last_len=size;memcpy(last,buf,size);
+    writes++;last_prop=prop;last_len=size;memcpy(last,buf,size);
     if(lose_link==prop)adsp_pd_disconnect(&pd);
     return fail==prop?-EIO:0;
 }
 static int adsp_pd_read_prop(int prop,void *buf,size_t size){
     if(lose_link==prop)adsp_pd_disconnect(&pd);
     if(fail==prop)return -EIO;
-    if(prop==0x21015){assert(size==4);memcpy(buf,&state,4);}
+    if(prop==0x20001){assert(size==4);memcpy(buf,&cable,4);}
+    else if(prop==0x2000c){assert(size==4);memcpy(buf,&real_type,4);}
+    else if(prop==0x21014){assert(size==sizeof(advertised));reads++;memcpy(buf,advertised,size);}
+    else if(prop==0x21015){assert(size==4);memcpy(buf,&state,4);}
     else if(prop==0x21007){unsigned v[]={0x01020304,0x11121314,0x21222324,0x31323334};assert(size==16);memcpy(buf,v,16);}
     else {assert(size==4);*(unsigned*)buf=1;}
     return 0;
@@ -100,7 +114,8 @@ static int adsp_pd_read_profile_prop(int old,int board,void *buf,size_t size){re
 provider = "".join(body(pd, name) for name in (
     "adsp_pd_vdm_bswap4", "adsp_pd_protocol_request_vdm_cmd", "adsp_pd_protocol_get_vdm_cmd",
     "adsp_pd_protocol_set_verify_process", "adsp_pd_set_verdict_locked", "adsp_pd_protocol_set_pd_verifed",
-    "nezha_pd_request_vdm", "nezha_pd_get_vdm"))
+    "nezha_pd_request_vdm", "nezha_pd_get_vdm", "adsp_pd_protocol_get_pdos",
+    "nezha_pd_request_contract", "nezha_pd_select_pps", "nezha_pd_select_fixed"))
 glue = r'''
 static int protocol_class_pd_request_vdm_cmd(int port,int cmd,unsigned *v,unsigned n){
     assert(!port);return nezha_pd_request_vdm(cmd,v,n,&pd);}
@@ -109,7 +124,41 @@ static int protocol_class_pd_get_vdm_cmd(int port,int *cmd,struct usbpd_vdm_data
 '''
 test = r'''
 #define send(s) strategy_pd_auth_set_vdm_cmd((s),strlen(s),0)
+static void test_contracts(void)
+{
+    unsigned encoded;
+    advertised[0]=(struct pd_pdo){9000,9000,2000,0};
+    advertised[6]=(struct pd_pdo){3300,11000,3000,3};
+    assert(!nezha_pd_select_fixed(9000,&pd) && last_prop==0x2101b && last_len==4);
+    memcpy(&encoded,last,4);assert(encoded==9000);
+    assert(!nezha_pd_select_pps(9039,1549,&pd) && last_prop==0x2101a && last_len==4);
+    memcpy(&encoded,last,4);assert(encoded==((451u<<16)|30));
+    assert(!adsp_pd_status.select_errno && adsp_pd_status.select_mv==9039);
+    int before=writes;
+    assert(nezha_pd_select_pps(10000,3050,&pd)==-ERANGE);
+    assert(nezha_pd_select_pps(12000,1500,&pd)==-ERANGE);
+    assert(nezha_pd_select_pps(9000,49,&pd)==-EINVAL);
+    assert(nezha_pd_select_pps(9000,6400,&pd)==-EINVAL);
+    assert(nezha_pd_select_fixed(12000,&pd)==-ERANGE && before==writes);
+    advertised[6].min_volt=-1;assert(nezha_pd_select_pps(9000,1000,&pd)==-ERANGE);
+    advertised[6]=(struct pd_pdo){3300,11000,1000,0};
+    assert(nezha_pd_select_pps(9000,500,&pd)==-ERANGE);
+    assert(nezha_pd_select_fixed(11000,&pd)==-ERANGE && before==writes);
+    pd.verify_process=1;int cap_reads=reads;
+    assert(nezha_pd_select_fixed(9000,&pd)==-EBUSY && reads==cap_reads);
+    fail=0x21014;assert(!nezha_pd_select_fixed(5000,&pd) && reads==cap_reads);
+    pd.verify_process=0;assert(nezha_pd_select_fixed(9000,&pd)==-EIO);
+    fail=0;before=writes;lose_link=0x21014;
+    assert(nezha_pd_select_fixed(9000,&pd)==-ENOTCONN && writes==before);
+    lose_link=0x2101b;assert(nezha_pd_select_fixed(9000,&pd)==-ENOTCONN && writes==before+1);
+    lose_link=0;fail=0x2101b;assert(nezha_pd_select_fixed(5000,&pd)==-EIO);
+    before=writes;fail=0;cable=0;assert(nezha_pd_select_fixed(5000,&pd)==-ENOTCONN);
+    cable=1;real_type=3;assert(nezha_pd_select_fixed(5000,&pd)==-ENOTCONN && writes==before);
+    real_type=11;pd.stopping=true;assert(nezha_pd_select_fixed(5000,&pd)==-ESHUTDOWN);
+    pd.stopping=false;
+}
 int main(void){
+    test_contracts();
     char text[PAGE_SIZE];const char *challenge="5,00010203101112132021222330313233";
     for (type_index=10;type_index<=12;type_index++){
         assert(real_type_show(NULL,NULL,text)>0&&!strcmp(text,type_index==10?"PD\n":"PD_PPS\n"));}
@@ -140,7 +189,7 @@ int main(void){
     assert(!send(challenge)&&strategy_pd_auth_get_vdm_cmd(text,0)>0);
     assert(!send("4,00000000000000000000000000000000")&&!pd.auth_reply_read);
     pd.stopping=true;assert(send(challenge)==-ESHUTDOWN&&strategy_pd_auth_get_vdm_cmd(text,0)==-ESHUTDOWN);
-    puts("PASS OS4 PD verifier framing, firmware properties, real-response admission, link loss and teardown");
+    puts("PASS OS4 fixed/PPS capabilities, request encoding, 5 V reset, verifier framing, firmware properties, real-response admission, link loss and teardown");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:

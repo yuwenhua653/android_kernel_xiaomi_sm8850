@@ -4,22 +4,32 @@
 
 #include <linux/of.h>
 
-/* A populated policy device owns both Android supply names. A build can
- * contain the policy module while the board still uses standalone providers.
- */
-static inline bool nezha_business_owns_supplies(void)
+static inline bool nezha_has_supply_owner(const char *compatible)
 {
 	struct device_node *node;
 
-	if (!IS_ENABLED(CONFIG_MYRON_MCA_COMPLETE_SERVICES))
-		return false;
-	for_each_compatible_node(node, NULL, "mca,business_charger") {
+	for_each_compatible_node(node, NULL, compatible) {
 		if (of_device_is_available(node)) {
 			of_node_put(node);
 			return true;
 		}
 	}
 	return false;
+}
+
+/* The battery and charger business drivers have separate build options and
+ * own different supply names. Only yield a name to an enabled board device.
+ */
+static inline bool nezha_has_business_charger(void)
+{
+	return IS_ENABLED(CONFIG_MYRON_MCA_COMPLETE_SERVICES) &&
+		nezha_has_supply_owner("mca,business_charger");
+}
+
+static inline bool nezha_business_owns_battery(void)
+{
+	return IS_ENABLED(CONFIG_MYRON_MCA_SERVICES) &&
+		nezha_has_supply_owner("mca,business_battery");
 }
 
 #endif

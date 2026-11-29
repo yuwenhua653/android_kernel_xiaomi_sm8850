@@ -10,7 +10,6 @@
 #include <mca/strategy/strategy_class.h>
 #include <mca/common/mca_adsp_glink.h>
 #include <mca/common/mca_event.h>
-#include <mca/common/mca_nezha_psy.h>
 #include <mca/platform/platform_bc12_class.h>
 #include <mca/platform/platform_buckchg_class.h>
 #include <mca/protocol/protocol_pd_class.h>
@@ -591,11 +590,10 @@ static int nezha_subpmic_probe(struct platform_device *pdev)
 	cfg.supplied_to = supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(supplied_to);
 	sc->dev = &pdev->dev;
-	if (!nezha_business_owns_supplies()) {
-		sc->usb = devm_power_supply_register(sc->dev, &nezha_usb_desc, &cfg);
-		if (IS_ERR(sc->usb))
-			return dev_err_probe(sc->dev, PTR_ERR(sc->usb), "register USB supply\n");
-	}
+	/* The Nezha business charger takes a reference to this supply. */
+	sc->usb = devm_power_supply_register(sc->dev, &nezha_usb_desc, &cfg);
+	if (IS_ERR(sc->usb))
+		return dev_err_probe(sc->dev, PTR_ERR(sc->usb), "register USB supply\n");
 	mutex_init(&sc->eu_lock);
 	sc->events = alloc_ordered_workqueue("nezha-subpmic", 0);
 	if (!sc->events)

@@ -766,6 +766,15 @@ struct sc96281 {
 	bool fod_valid;
 	bool fod_fault;
 	bool tx_requested;
+	bool usb_blocked;
+	bool rx_disabled;
+	bool usb_settling;
+	unsigned long usb_release_at;
+	bool ldo_off;
+	unsigned int usb_retries;
+	unsigned int rx_start_retries;
+	struct notifier_block usb_nb;
+	struct delayed_work usb_work;
 	unsigned int irq_retries;
 	struct mutex stop_lock;
 	struct workqueue_struct *workqueue;

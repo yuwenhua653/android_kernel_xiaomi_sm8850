@@ -1576,9 +1576,7 @@ static int strategy_buckchg_get_status(int status, void *value, void *data)
 
 	switch (status) {
 	case STRATEGY_STATUS_TYPE_ONLINE:
-		platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER,
-						      cur_val);
-		break;
+		return platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, cur_val);
 	case STRATEGY_STATUS_TYPE_CHARGING:
 		*cur_val = info->strategy_init_done;
 		break;

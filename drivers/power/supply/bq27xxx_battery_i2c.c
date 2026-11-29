@@ -14,6 +14,7 @@
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
+#include "mca/include/mca/common/mca_nezha_psy.h"
 
 static DEFINE_IDA(battery_id);
 
@@ -192,7 +193,12 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	if (device_property_read_string(&client->dev, "label", &name)) {
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && id->driver_data == BQ27Z561 &&
+	    device_property_read_bool(&client->dev, "xiaomi,report-cell-manufacturer") &&
+	    nezha_business_owns_battery()) {
+		/* The MCA gauge bridge follows the phandle under either policy. */
+		name = "bms";
+	} else if (device_property_read_string(&client->dev, "label", &name)) {
 		name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld",
 				      id->name, num);
 		if (!name)

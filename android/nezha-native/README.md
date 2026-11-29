@@ -19,7 +19,9 @@ interfaces used by the China vendor image's `/vendor/bin/batterysecret`.
 Battery authentication requires the gauge response, the userspace verdict and
 the board's 90 W pack match. The PD verifier reads the adapter type, exchanges
 VDMs with the ADSP and publishes its decision for the current cable session.
-The complete MCA charging policy remains disabled pending device qualification.
+The Nezha provider now checks the attached adapter’s advertised capabilities
+before sending OS4 fixed or PPS requests. During verification it allows a return to 5 V.
+The complete MCA policy remains disabled pending device qualification.
 
 The SC96281 decodes OS4 adapter and event fields and exposes the reported
 wireless input limit in µA. Use wireless ADB with the USB cable unplugged for a
@@ -31,9 +33,14 @@ sample, or a missing charge reading makes the session inconclusive.
 python3 tools/check-nezha-wireless-session.py --minutes 10 > nezha-wireless.csv
 ```
 
-ToF first-open, suspend and firmware retry have host lifecycle coverage. See
-[the current validation record](nezha-os407-daily-validation.json) for the
-tested revisions, build settings, stock file hashes and physical checks.
+On both China board overlays, SE17 binds the SPI transport for UWB. The vendor
+load list includes `spi_cnss_proto.ko`. The stock ODM declares an on-demand
+`android.hardware.uwb.IUwb/default` service. A peer ranging session still requires
+a device. ToF now rejects unsupported silicon even on a warm boot and reports
+a failed ROM acknowledgement before downloading firmware.
+
+The [current validation record](nezha-os407-transport-validation.json) lists the
+pinned revisions, host build profile, final-tree comparisons and pending phone tests.
 
 Use the three sibling project paths in manifest.xml. Include
 `kernel/xiaomi/sm8850/android/nezha-native/BoardConfigKernel.mk` in the
@@ -298,7 +305,7 @@ there is no additional manual overlay or OTA extraction step for the build.
 This covers the six listed Canoe variants. The factory SG/Whale entry does not
 provide these connectivity nodes either; other boards are outside this change.
 Bluetooth SoundWire board audio wiring is now included. The shared
-`bt_uwb_en` reset state remains necessary for Bluetooth even with UWB deferred.
+`bt_uwb_en` reset state serves Bluetooth. Nezha also builds the SE17 SPI UWB transport.
 
 After merging each selected base and its overlays, run the DT presence audit:
 

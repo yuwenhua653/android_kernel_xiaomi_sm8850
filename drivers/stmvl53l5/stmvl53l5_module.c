@@ -134,8 +134,21 @@ static int tof_identify(struct stmvl53l5_module_t *m)
 
 static int tof_load(struct stmvl53l5_module_t *m)
 {
-	bool cold = !m->powered;
-	int ret = tof_power_up(m);
+	bool cold;
+	int ret;
+
+	/* A failed rail release leaves an incomplete supply sequence. Start
+	 * the next firmware transaction from a known cold state.
+	 */
+	if (m->powered && m->powered != BIT(ARRAY_SIZE(supply_names)) - 1) {
+		ret = tof_power_down(m);
+		if (ret) {
+			m->load_error = ret;
+			return ret;
+		}
+	}
+	cold = !m->powered;
+	ret = tof_power_up(m);
 
 	if (cold && !ret)
 		m->stdev.host_dev.power_state = STMVL53L5_POWER_STATE_HP_IDLE;

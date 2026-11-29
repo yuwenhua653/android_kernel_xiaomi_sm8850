@@ -2,6 +2,7 @@
 #define _MCA_PROTOCOL_PROTOCOL_PD_CLASS_H_
 
 #include <linux/types.h>
+#include <linux/usb/pd.h>
 #include <mca/protocol/protocol_class.h>
 
 #define PROTOCOL_PD_MAX_PDO_NUMS	7
@@ -42,6 +43,17 @@ struct pd_pdo {
 	/* Stock provider record discriminator: 0=fixed, 3=augmented. */
 	int pdo_type;
 };
+
+/* Source capability format returned by the OS4 charger firmware. */
+static inline bool protocol_pd_usable_pdo(const struct pd_pdo *pdo)
+{
+	if (pdo->min_volt <= 0 || pdo->max_current <= 0)
+		return false;
+	if (pdo->pdo_type == PDO_TYPE_FIXED)
+		return pdo->min_volt == pdo->max_volt;
+	return pdo->pdo_type == PDO_TYPE_APDO && pdo->max_volt > pdo->min_volt &&
+		pdo->max_volt <= 22000 && pdo->max_current >= 500;
+}
 
 struct usbpd_vdm_data {
 	int ta_version;

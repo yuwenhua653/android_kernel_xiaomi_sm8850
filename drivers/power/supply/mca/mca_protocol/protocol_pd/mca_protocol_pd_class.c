@@ -97,7 +97,7 @@ int protocol_class_pd_set_pps_pdo_select(unsigned int port_num, int volt, int cu
 	struct protocol_class_pd_ops_data *temp_data;
 	int idx, ret = -1;
 
-	if (port_num >= TYPEC_PORT_MAX)
+	if (port_num >= TYPEC_PORT_MAX || volt <= 0 || curr <= 0)
 		return -EINVAL;
 	idx = srcu_read_lock(&g_pd_provider_srcu);
 	temp_data = srcu_dereference(g_protocol_pd_data[port_num], &g_pd_provider_srcu);
@@ -130,7 +130,7 @@ int protocol_class_pd_set_fixed_volt(unsigned int port_num, int volt)
 	struct protocol_class_pd_ops_data *temp_data;
 	int idx, ret = -1;
 
-	if (port_num >= TYPEC_PORT_MAX)
+	if (port_num >= TYPEC_PORT_MAX || volt <= 0)
 		return -EINVAL;
 	idx = srcu_read_lock(&g_pd_provider_srcu);
 	temp_data = srcu_dereference(g_protocol_pd_data[port_num], &g_pd_provider_srcu);
@@ -665,13 +665,12 @@ int protocol_class_pd_get_pdos(unsigned int port_num, struct pd_pdo *pdos, int c
 	 * rejected output slots so stale caller data cannot become a capability. */
 	memset(pdos, 0, sizeof(*pdos) * count);
 	for (i = 0; i < count; i++) {
-		if (raw[i].pdo_type == 0) {
+		if (!protocol_pd_usable_pdo(&raw[i]))
+			continue;
+		if (raw[i].pdo_type == PDO_TYPE_FIXED) {
 			pdos[i] = raw[i];
 			continue;
 		}
-		if (raw[i].pdo_type != 3 || raw[i].max_current < 500 ||
-		    raw[i].max_volt > 22000)
-			continue;
 		if (raw[i].max_current > 1700 &&
 		    (s64)raw[i].max_volt * raw[i].max_current <= 22000000 &&
 		    entry->ops->protocol_pd_get_pd_verifed)

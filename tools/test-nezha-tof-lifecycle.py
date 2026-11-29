@@ -6,10 +6,12 @@ import os
 import subprocess
 import tempfile
 
-source = (Path(__file__).resolve().parents[1] / "drivers/stmvl53l5/stmvl53l5_module.c").read_text()
+driver = Path(__file__).resolve().parents[1] / "drivers/stmvl53l5"
+source = (driver / "stmvl53l5_module.c").read_text()
+firmware = (driver / "stmvl53l5_load_firmware.c").read_text()
 
 
-def body(declaration):
+def body(declaration, source=source):
     start = source.index(declaration)
     return source[start:source.index("\n}", start) + 2]
 
@@ -41,7 +43,15 @@ struct work_struct { int unused; };
 struct miscdevice { int unused; };
 struct kref { int n; };
 struct inode {}; struct file { void *private_data; };
-struct sensor { struct { int power_state; bool device_booted; } host_dev; };
+struct sensor { struct { int power_state; bool device_booted; unsigned char device_id,revision_id; } host_dev; };
+#define stmvl53l5_dev_t sensor
+#define LOG_FUNCTION_START(x) ((void)0)
+#define LOG_FUNCTION_END(x) ((void)0)
+#define STMVL53L5_ISNULL(p) (!(p))
+#define STMVL53L5_ERROR_NONE 0
+#define STMVL53L5_ERROR_INVALID_PARAMS (-EINVAL)
+#define STMVL53L5_UNKNOWN_SILICON_REVISION (-ENODEV)
+enum {GO2_PAGE=0,DEFAULT_PAGE=2,STMVL53L5_BOOT_STATE_HIGH=1};
 struct stmvl53l5_comms_struct_t { unsigned short len,reg_index; unsigned char *buf; };
 struct device { void *data; };
 struct spi_device { struct device dev; };
@@ -55,8 +65,18 @@ static const char *const supply_names[3]={"3.3","1.8","1.2"};
 static int rails[3], fail_off=-1,fail_on=-1, fw_error, transfers, downloads;
 static int regulator_enable(int *r){if(r-rails==fail_on)return -EIO; assert(!*r);*r=1;return 0;}
 static int regulator_disable(int *r){if(r-rails==fail_off)return -EIO;assert(*r);*r=0;return 0;}
-static int stmvl53l5_check_rom_firmware_boot(struct sensor *s){
- assert(rails[0]&&rails[1]&&rails[2]);s->host_dev.device_booted=true;return 0;}
+static int device_id=0xf0,revision=0xc,already_booted=1,wait_error,ack_error,page_error;
+static int ack_count,boot_checks,hardware_checks;
+static int stmvl53l5_set_page(struct sensor *s,int page){
+ return page==DEFAULT_PAGE?page_error:0;}
+static int _stmvl53l5_read_byte(struct sensor *s,unsigned reg,unsigned char *v){
+ assert(rails[0]&&rails[1]&&rails[2]);hardware_checks++;*v=reg?revision:device_id;return 0;}
+static int _stmvl53l5_check_device_booted(struct sensor *s){
+ boot_checks++;s->host_dev.device_booted=already_booted;return 0;}
+static int stmvl53l5_wait_mcu_boot(struct sensor *s,int goal,int a,int b){
+ assert(goal==STMVL53L5_BOOT_STATE_HIGH);if(!wait_error)s->host_dev.device_booted=true;return wait_error;}
+static int _stmvl53l5_write_byte(struct sensor *s,unsigned reg,unsigned value){
+ assert(reg==0x0e&&value==1);ack_count++;return ack_error;}
 static int stmvl53l5_load_fw_stm(struct sensor *s){downloads++;return fw_error;}
 static int stmvl53l5_set_power_mode(struct sensor *s,int state){s->host_dev.power_state=state;return 0;}
 static void mutex_lock(int *l){assert(!*l);*l=1;}
@@ -82,6 +102,16 @@ int main(void){
  spi.dev.data=&m;for(int i=0;i<3;i++)m.supply[i]=&rails[i];
  struct file a={.private_data=&m.misc},b={.private_data=&m.misc};
  unsigned char sample=0;struct stmvl53l5_comms_struct_t io={1,1,&sample};
+ assert(!tof_power_up(&m));
+ device_id=0xff;assert(stmvl53l5_check_rom_firmware_boot(&m.stdev)==-ENODEV && !boot_checks);
+ device_id=0xf0;revision=3;assert(stmvl53l5_check_rom_firmware_boot(&m.stdev)==-ENODEV && !boot_checks);
+ revision=2;assert(!stmvl53l5_check_rom_firmware_boot(&m.stdev) && boot_checks==1 && !ack_count);
+ already_booted=0;revision=0xc;wait_error=-ETIMEDOUT;
+ assert(stmvl53l5_check_rom_firmware_boot(&m.stdev)==-ETIMEDOUT && !ack_count);
+ wait_error=0;ack_error=-EIO;page_error=-EBUSY;
+ assert(stmvl53l5_check_rom_firmware_boot(&m.stdev)==-EIO && ack_count==1);
+ ack_error=0;assert(stmvl53l5_check_rom_firmware_boot(&m.stdev)==-EBUSY && ack_count==2);
+ page_error=0;already_booted=1;assert(!tof_power_down(&m));
  fw_error=-ENOENT;tof_worker(&m.load_work);assert(m.load_error==-ENOENT&&!m.powered&&!m.firmware_loaded);
  assert(!tof_open(NULL,&a));assert(tof_transfer(&m,&io,false)==-ENOENT&&!transfers);tof_release(NULL,&a);
  a.private_data=&m.misc;fw_error=0;
@@ -92,10 +122,13 @@ int main(void){
  assert(!tof_resume(&spi.dev));tof_release(NULL,&a);tof_release(NULL,&b);
  assert(!m.open_count&&m.ref.n==1);fail_off=1;
  assert(tof_suspend(&spi.dev)==-EIO&&!m.suspended&&m.powered==2);
- fail_off=-1;assert(!tof_suspend(&spi.dev)&&m.suspended&&!m.powered&&!m.stdev.host_dev.device_booted);
- tof_worker(&m.load_work);assert(downloads==3&&!m.powered);assert(!tof_resume(&spi.dev)&&!m.powered);
+ int prev_reads=hardware_checks;
+ assert(tof_load(&m)==-EIO && m.powered==2 && hardware_checks==prev_reads && downloads==3);
+ fail_off=-1;assert(!tof_load(&m) && m.powered==7 && m.firmware_loaded && downloads==4);
+ assert(!tof_suspend(&spi.dev)&&m.suspended&&!m.powered&&!m.stdev.host_dev.device_booted);
+ tof_worker(&m.load_work);assert(downloads==4&&!m.powered);assert(!tof_resume(&spi.dev)&&!m.powered);
  a.private_data=&m.misc;fail_on=1;assert(!tof_open(NULL,&a)&&m.load_error==-EIO&&!m.powered);
- tof_release(NULL,&a);a.private_data=&m.misc;fail_on=-1;assert(!tof_open(NULL,&a)&&downloads==4);
+ tof_release(NULL,&a);a.private_data=&m.misc;fail_on=-1;assert(!tof_open(NULL,&a)&&downloads==5);
  assert(!tof_transfer(&m,&io,false)&&transfers==2);tof_release(NULL,&a);
  m.stopping=true;a.private_data=&m.misc;assert(tof_open(NULL,&a)==-ENODEV&&m.ref.n==1);
  puts("PASS ToF first transfer, late firmware, multiple opens, idle suspend, rail errors and reopen");
@@ -104,9 +137,11 @@ int main(void){
 functions = [body("static " + name) for name in (
     "int tof_power_down(", "int tof_power_up(", "int tof_load(", "void tof_worker(",
     "int tof_open(", "int tof_release(", "int tof_transfer(", "int tof_suspend(", "int tof_resume(")]
+rom = [body("static int _check_rom_firmware_boot(", firmware),
+       body("int stmvl53l5_check_rom_firmware_boot(", firmware)]
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory)
-    (path / "check.c").write_text("\n".join([model, *functions, test]))
+    (path / "check.c").write_text("\n".join([model, *rom, *functions, test]))
     subprocess.run([os.environ.get("CC", "cc"), "-std=gnu11", "-fsanitize=address,undefined",
                     str(path / "check.c"), "-o", str(path / "check")], check=True)
     subprocess.run([str(path / "check")], check=True)

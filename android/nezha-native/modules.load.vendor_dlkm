@@ -189,6 +189,7 @@ hdmi_dlkm.ko
 btpower.ko
 btfmcodec.ko
 bt_fm_swr.ko
+spi_cnss_proto.ko
 camera.ko
 smem-mailbox.ko
 gsim.ko

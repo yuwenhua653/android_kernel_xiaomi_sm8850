@@ -1286,6 +1286,8 @@ static int sc96281_enable_reverse_chg(bool enable, void *data)
 	if (!READ_ONCE(chip->ready))
 		return -ESHUTDOWN;
 	/* A failed start command may still have reached the transmitter. */
+	if (enable && chip->psy && (chip->usb_blocked || chip->fod_fault))
+		return -EBUSY;
 	if (enable)
 		chip->tx_requested = true;
 	ret = sc96281_tx_enable(chip, enable);
@@ -1497,7 +1499,10 @@ static int sc96281_drive_rx(struct sc96281 *chip, bool enable)
 
 	if (ret)
 		return ret;
-	return gpio_get_value_cansleep(chip->enable_gpio) == !enable ? 0 : -EIO;
+	ret = gpio_get_value_cansleep(chip->enable_gpio);
+	if (ret < 0)
+		return ret;
+	return ret == !enable ? 0 : -EIO;
 }
 
 static int sc96281_set_enable_mode(bool enable, void *data)
@@ -1508,7 +1513,11 @@ static int sc96281_set_enable_mode(bool enable, void *data)
 	guard(mutex)(&chip->fod_lock);
 	if (!READ_ONCE(chip->ready))
 		return -ESHUTDOWN;
+	/* An explicit policy request does not release a wired-input hold. */
+	if (enable && chip->psy && (chip->usb_blocked || chip->tx_requested))
+		return -EBUSY;
 	ret = sc96281_drive_rx(chip, enable);
+	chip->rx_disabled = !enable || ret;
 	if (!enable)
 		chip->fod_valid = false;
 	if (!ret && enable)
@@ -1516,6 +1525,91 @@ static int sc96281_set_enable_mode(bool enable, void *data)
 	if (!ret)
 		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
 	return ret;
+}
+
+/* The stock business driver keeps the receiver asleep while USB is present
+ * and waits 375 ms before releasing it on unplug. With the independent
+ * Android supplies, follow the USB provider directly, including ADSP restart.
+ */
+static int sc96281_native_usb_state(struct sc96281 *chip, int online)
+{
+	bool block = online != 0;
+	bool changed, sleep;
+	int level, ret = 0;
+
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready))
+		return -ESHUTDOWN;
+	changed = chip->usb_blocked != block;
+	chip->usb_blocked = block;
+	if (block)
+		chip->fod_valid = false;
+	else if (chip->tx_requested)
+		return 0;
+	sleep = block || chip->rx_disabled || chip->fod_fault;
+	level = gpio_get_value_cansleep(chip->enable_gpio);
+	if (level != sleep)
+		ret = sc96281_drive_rx(chip, !sleep);
+	if (changed || level != sleep)
+		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
+	return ret;
+}
+
+static void sc96281_usb_work(struct work_struct *work)
+{
+	struct sc96281 *chip = container_of(work, struct sc96281, usb_work.work);
+	struct power_supply *usb;
+	union power_supply_propval value;
+	int ret, online = -ENODEV;
+
+	if (!READ_ONCE(chip->ready))
+		return;
+	usb = power_supply_get_by_name("usb");
+	if (usb) {
+		ret = power_supply_get_property(usb, POWER_SUPPLY_PROP_ONLINE, &value);
+		online = ret ?: value.intval;
+		power_supply_put(usb);
+	}
+	if (!online && chip->usb_blocked) {
+		unsigned long now = jiffies;
+
+		/* USB uevents during settling must not advance the deadline. */
+		if (!chip->usb_settling) {
+			chip->usb_release_at = now + msecs_to_jiffies(375);
+			chip->usb_settling = true;
+		}
+		if (time_before(now, chip->usb_release_at)) {
+			mod_delayed_work(chip->workqueue, &chip->usb_work, chip->usb_release_at - now);
+			return;
+		}
+	}
+	chip->usb_settling = false;
+	ret = sc96281_native_usb_state(chip, online);
+	if ((ret || (online != 0 && online != 1)) && chip->usb_retries < 5 &&
+	    READ_ONCE(chip->ready)) {
+		chip->usb_retries++;
+		mod_delayed_work(chip->workqueue, &chip->usb_work, msecs_to_jiffies(375));
+	} else {
+		chip->usb_retries = 0;
+	}
+}
+
+static int sc96281_usb_changed(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct sc96281 *chip = container_of(nb, struct sc96281, usb_nb);
+	struct power_supply *supply = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(supply->desc->name, "usb") &&
+	    READ_ONCE(chip->ready))
+		mod_delayed_work(chip->workqueue, &chip->usb_work, 0);
+	return NOTIFY_OK;
+}
+
+static void sc96281_unregister_usb(void *data)
+{
+	struct sc96281 *chip = data;
+
+	power_supply_unreg_notifier(&chip->usb_nb);
 }
 
 static int sc96281_is_car_adapter(bool *enable, void *data)
@@ -2830,16 +2924,19 @@ static int sc96281_supply_get(struct power_supply *psy, enum power_supply_proper
 	u16 sample;
 	u32 mode;
 	bool present;
-	int ma, ret;
+	int ma, ret, pg;
 
 	guard(mutex)(&chip->fod_lock);
-	present = READ_ONCE(chip->ready) && !chip->tx_requested &&
-		  gpio_get_value_cansleep(chip->power_good_gpio);
+	pg = gpio_get_value_cansleep(chip->power_good_gpio);
+	if (pg < 0)
+		return pg;
+	present = READ_ONCE(chip->ready) && !chip->tx_requested && pg;
 	if (prop == POWER_SUPPLY_PROP_PRESENT) {
 		val->intval = present;
 		return 0;
 	}
-	if (!present || !chip->proc_data.power_good_flag || !chip->fod_valid ||
+	if (!present || chip->usb_blocked || chip->rx_disabled || chip->ldo_off ||
+	    !chip->proc_data.power_good_flag || !chip->fod_valid ||
 	    gpio_get_value_cansleep(chip->enable_gpio)) {
 		if (prop != POWER_SUPPLY_PROP_ONLINE)
 			return -ENODATA;
@@ -2904,6 +3001,27 @@ static void sc96281_init_detect_work(struct work_struct *work)
 		queue_delayed_work(chip->workqueue, &chip->interrupt_work, 0);
 }
 
+/* A pad can assert PG before its RX register bank is ready. Delay the
+ * initial qualification, without publishing power or changing the limits.
+ */
+static int sc96281_native_rx_ready(struct sc96281 *chip)
+{
+	u32 mode;
+	int ret = read_cust(chip, cust_rx.mode, &mode);
+
+	if (!ret && (mode & WORK_MODE_RX) && !(mode & (WORK_MODE_SLEEP | WORK_MODE_TX))) {
+		chip->rx_start_retries = 0;
+		return 0;
+	}
+	if (++chip->rx_start_retries <= 5) {
+		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, msecs_to_jiffies(20));
+		return -EAGAIN;
+	}
+	ret = ret ?: -ETIMEDOUT;
+	sc96281_fod_failure_locked(chip, ret);
+	return ret;
+}
+
 static void sc96281_pg_det_work(struct work_struct *work)
 {
 	struct sc96281 *chip =
@@ -2914,10 +3032,15 @@ static void sc96281_pg_det_work(struct work_struct *work)
 	if (!READ_ONCE(chip->ready))
 		return;
 	mutex_lock(&chip->fod_lock);
-	online = !chip->fod_fault && gpio_get_value_cansleep(chip->power_good_gpio) &&
+	online = !chip->usb_blocked && !chip->rx_disabled && !chip->tx_requested && !chip->fod_fault &&
+		 gpio_get_value_cansleep(chip->power_good_gpio) > 0 &&
 		 !gpio_get_value_cansleep(chip->enable_gpio);
+	if (!online) {
+		chip->rx_start_retries = 0;
+		chip->ldo_off = false;
+	}
 	if (online && chip->psy && !chip->proc_data.power_good_flag &&
-	    sc96281_read_auth_locked(chip, &flags))
+	    (sc96281_native_rx_ready(chip) || sc96281_read_auth_locked(chip, &flags)))
 		online = false;
 	if (online && !chip->fod_valid && sc96281_apply_fod_locked(chip))
 		online = false;
@@ -2953,6 +3076,21 @@ static irqreturn_t sc96281_power_good_handler(int irq, void *dev_id)
 		queue_delayed_work(chip->workqueue, &chip->pg_detect_work, msecs_to_jiffies(0));
 
 	return IRQ_HANDLED;
+}
+
+static void sc96281_native_ldo_event(struct sc96281 *chip, u32 irq)
+{
+	u16 iout;
+	bool off;
+
+	if (!(irq & (WP_IRQ_RX_LDO_ON | WP_IRQ_RX_LDO_OFF)))
+		return;
+	guard(mutex)(&chip->fod_lock);
+	off = !!(irq & WP_IRQ_RX_LDO_OFF);
+	/* Latched edges have no ordering. Require measured output if both arrived. */
+	if (off && (irq & WP_IRQ_RX_LDO_ON))
+		off = sc96281_rx_get_iout(chip, &iout) || !iout;
+	chip->ldo_off = off;
 }
 
 static void sc96281_interrupt_work(struct work_struct *work)
@@ -2995,6 +3133,8 @@ static void sc96281_interrupt_work(struct work_struct *work)
 		}
 		ret = sc96281_rx_clr_int(chip, regval);
 		if (ret) goto exit;
+		if (chip->psy)
+			sc96281_native_ldo_event(chip, regval);
 		if (chip->psy && (regval & WP_IRQ_RX_AUTH)) {
 			int flags;
 
@@ -3127,7 +3267,7 @@ static int sc96281_parse_dt(struct sc96281 *chip)
 	chip->enable_gpio = of_get_named_gpio(node, "sleep-rx-gpio", 0);
 	if (chip->enable_gpio < 0) return chip->enable_gpio;
 	ret = devm_gpio_request_one(chip->dev, chip->enable_gpio,
-			GPIOF_OUT_INIT_LOW, "sc96281-enable");
+			chip->usb_blocked ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW, "sc96281-enable");
 	if (ret)
 		return ret;
 	ret = devm_add_action_or_reset(chip->dev, sc96281_sleep_rx, chip);
@@ -3155,6 +3295,7 @@ static void sc96281_cancel_works(void *data)
 {
 	struct sc96281 *chip = data;
 
+	cancel_delayed_work_sync(&chip->usb_work);
 	cancel_delayed_work_sync(&chip->hall_interrupt_work);
 	cancel_delayed_work_sync(&chip->init_detect_work);
 	cancel_delayed_work_sync(&chip->pg_detect_work);
@@ -3246,6 +3387,7 @@ static void sc96281_stop(void *data)
 	if (READ_ONCE(chip->ready)) {
 		WRITE_ONCE(chip->ready, false);
 		platform_class_wireless_unregister_ops(chip->rx_role, chip, &sc96281_wls_ops);
+		disable_delayed_work_sync(&chip->usb_work);
 		disable_delayed_work_sync(&chip->init_detect_work);
 		disable_delayed_work_sync(&chip->hall_interrupt_work);
 		disable_delayed_work_sync(&chip->pg_detect_work);
@@ -3332,10 +3474,12 @@ static int sc96281_charger_probe(struct i2c_client *client,
 
 	//sc96281_create_device_node(&(client->dev));
 
+	chip->usb_blocked = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && !nezha_has_business_charger();
 	ret = sc96281_parse_dt(chip);
 	if (ret)
 		return ret;
 
+	INIT_DELAYED_WORK(&chip->usb_work, sc96281_usb_work);
 	INIT_DELAYED_WORK(&chip->interrupt_work, sc96281_interrupt_work);
 	INIT_DELAYED_WORK(&chip->pg_detect_work, sc96281_pg_det_work);
 	INIT_DELAYED_WORK(&chip->init_detect_work, sc96281_init_detect_work);
@@ -3355,7 +3499,7 @@ static int sc96281_charger_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 
-	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && !nezha_business_owns_supplies()) {
+	if (chip->usb_blocked) {
 		static char *consumers[] = { "battery" };
 		struct power_supply_config cfg = {
 			.drv_data = chip,
@@ -3367,6 +3511,13 @@ static int sc96281_charger_probe(struct i2c_client *client,
 		chip->psy = devm_power_supply_register(chip->dev, &sc96281_supply_desc, &cfg);
 		if (IS_ERR(chip->psy))
 			return dev_err_probe(chip->dev, PTR_ERR(chip->psy), "register wireless supply\n");
+		chip->usb_nb.notifier_call = sc96281_usb_changed;
+		ret = power_supply_reg_notifier(&chip->usb_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(chip->dev, sc96281_unregister_usb, chip);
+		if (ret)
+			return ret;
 	}
 	WRITE_ONCE(chip->fod_case, sc96281_fod_case(
 		gpio_get_value(chip->hall_n_gpio), gpio_get_value(chip->hall_int_gpio)));
@@ -3389,6 +3540,8 @@ static int sc96281_charger_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 
+	if (chip->psy)
+		queue_delayed_work(chip->workqueue, &chip->usb_work, 0);
 	queue_delayed_work(chip->workqueue, &chip->init_detect_work, 0);
 
 	mca_log_err("sc96281 probe success!\n");

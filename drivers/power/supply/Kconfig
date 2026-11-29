@@ -1085,7 +1085,6 @@ config XIAOMI_MCA_NEZHA_FG_PSY
 	tristate "Nezha MCA fuel gauge bridge"
 	depends on TARGET_PRODUCT_NEZHA && OF && XIAOMI_MCA_STRATEGY_CLASS
 	depends on BATTERY_BQ27XXX_I2C
-	depends on MYRON_MCA_COMPLETE_SERVICES = n
 	help
 	  Expose the existing BQ27Z561 power supply to MCA strategy consumers.
 	  Supply battery telemetry and the OS4 verifier interface for a single
