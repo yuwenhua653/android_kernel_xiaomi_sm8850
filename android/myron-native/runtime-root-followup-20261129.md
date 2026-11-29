@@ -43,8 +43,21 @@ pass. Production ARM64 qualification was launched in the requested oppo
 repository, run [46231844415](https://github.com/yuwenhua653/oppo_oplus_realme_sm8850/actions/runs/46231844415),
 using source 900fb856 and the pinned known configuration/toolchains. Its
 scope is Image plus matched in-tree modules, with official KernelSU Next.
-External modules, DTB/DTBO, final partitions and device loading remain separate
-qualification requirements. Its archive is explicitly not flashable.
+Run 46231844415 completed successfully: 355 in-tree modules and 17943 symbol
+version records pass the provider/dependency/vermagic audit. KernelSU did not
+change any baseline exported CRC. The downloaded archive hash matches the
+GitHub artifact digest. `check_module_btf.c` also parses all 355 modules against
+the matching built vmlinux successfully with host libbpf.
+
+The new read-only BTF checker rejects absent base/module BTF and rejects an
+ELF fixture containing the captured base's ambiguous pre-fix distilled data.
+The equivalent post-fix ELF fixture passes. These are host parse/relocation
+checks, not kernel loading tests.
+
+Crucially, scripts/Makefile.btf enables --distill_base for external modules.
+The in-tree build therefore does not exercise production external-module
+distillation. External modules, DTB/DTBO, final partitions and device loading
+remain separate qualification requirements. The archive is not flashable.
 
 ## Board-temperature evidence and limits
 
