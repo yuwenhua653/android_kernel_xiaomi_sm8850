@@ -1,0 +1,244 @@
+{
+  "scope": "Host CPP/DTC and complete flattened-tree composition qualification; no partition container or boot verification",
+  "dtc_version": "1.7.2",
+  "device_profile": {
+    "repository": "yuwenhua653/android_device_xiaomi_myron",
+    "commit": "83bb1e170ff8755205bb436ca21ca4967002fc41",
+    "path": "kernel/dt-profile.json"
+  },
+  "devicetree": {
+    "repository": "yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees",
+    "base_commit": "fb892731a9b9df5ecd076409536d172e564b6850",
+    "fix_commit": "fdd55b436c4d25d88092e5b1ce7e525cc2af6a7c"
+  },
+  "change": {
+    "property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function",
+    "before": "gpio",
+    "after": "normal"
+  },
+  "compiled_targets": {
+    "pass": true,
+    "targets": [
+      {
+        "target": "audio/canoe-audio.dtbo",
+        "bytes": 7718,
+        "warnings": 31
+      },
+      {
+        "target": "camera/canoe-camera-v2.dtbo",
+        "bytes": 84111,
+        "warnings": 18
+      },
+      {
+        "target": "camera/canoe-camera.dtbo",
+        "bytes": 85443,
+        "warnings": 18
+      },
+      {
+        "target": "dsp/canoe/canoe-dsp.dtbo",
+        "bytes": 9165,
+        "warnings": 22
+      },
+      {
+        "target": "dsp/canoe/canoe-dsp_v2.dtbo",
+        "bytes": 9843,
+        "warnings": 22
+      },
+      {
+        "target": "eva/canoe-eva.dtbo",
+        "bytes": 6390,
+        "warnings": 11
+      },
+      {
+        "target": "fingerprint/canoe-fingerprint.dtbo",
+        "bytes": 870,
+        "warnings": 0
+      },
+      {
+        "target": "graphics/gpu/canoe-gpu.dtbo",
+        "bytes": 10066,
+        "warnings": 19
+      },
+      {
+        "target": "mm/hfi_core/canoe-hfi-core.dtbo",
+        "bytes": 2866,
+        "warnings": 11
+      },
+      {
+        "target": "mm/hw_fence/canoe-hw-fence.dtbo",
+        "bytes": 1427,
+        "warnings": 1
+      },
+      {
+        "target": "data/canoe-ipa.dtbo",
+        "bytes": 6764,
+        "warnings": 11
+      },
+      {
+        "target": "mmrm/canoe/canoe-mmrm.dtbo",
+        "bytes": 1604,
+        "warnings": 0
+      },
+      {
+        "target": "wlan/canoe-peach-cnss.dtbo",
+        "bytes": 8913,
+        "warnings": 11
+      },
+      {
+        "target": "display/display/canoe-sde.dtbo",
+        "bytes": 33732,
+        "warnings": 33
+      },
+      {
+        "target": "data/canoe-smem-mailbox.dtbo",
+        "bytes": 1162,
+        "warnings": 0
+      },
+      {
+        "target": "synx/synx/canoe-synx.dtbo",
+        "bytes": 9693,
+        "warnings": 0
+      },
+      {
+        "target": "canoe-tp-v2.dtb",
+        "bytes": 444837,
+        "warnings": 228
+      },
+      {
+        "target": "canoe-tp.dtb",
+        "bytes": 444382,
+        "warnings": 228
+      },
+      {
+        "target": "graphics/gpu/canoe-v2-gpu.dtbo",
+        "bytes": 18257,
+        "warnings": 19
+      },
+      {
+        "target": "canoe-v2.dtb",
+        "bytes": 444823,
+        "warnings": 228
+      },
+      {
+        "target": "video/canoe-vidc-v2.dtbo",
+        "bytes": 6359,
+        "warnings": 11
+      },
+      {
+        "target": "video/canoe-vidc.dtbo",
+        "bytes": 6319,
+        "warnings": 11
+      },
+      {
+        "target": "bt/canoe-wcn786x-bt.dtbo",
+        "bytes": 4931,
+        "warnings": 11
+      },
+      {
+        "target": "canoe.dtb",
+        "bytes": 444362,
+        "warnings": 228
+      },
+      {
+        "target": "canoep-tp-v2.dtb",
+        "bytes": 444837,
+        "warnings": 228
+      },
+      {
+        "target": "canoep-tp.dtb",
+        "bytes": 444382,
+        "warnings": 228
+      },
+      {
+        "target": "canoep-v2.dtb",
+        "bytes": 444823,
+        "warnings": 228
+      },
+      {
+        "target": "canoep.dtb",
+        "bytes": 444362,
+        "warnings": 228
+      },
+      {
+        "target": "audio/myron-audio-mtp.dtbo",
+        "bytes": 66174,
+        "warnings": 59
+      },
+      {
+        "target": "display/display/myron-sde-display-mtp-overlay.dtbo",
+        "bytes": 317622,
+        "warnings": 189
+      },
+      {
+        "target": "camera/myron-sm8850-camera-sensor.dtbo",
+        "bytes": 26999,
+        "warnings": 29
+      },
+      {
+        "target": "myron-sm8850-overlay.dtbo",
+        "bytes": 142232,
+        "warnings": 157
+      }
+    ]
+  },
+  "full_compositions": {
+    "pass": true,
+    "scope": "8 complete base/platform/board overlay compositions; no image table or boot verification",
+    "records": [
+      {
+        "base": "canoe-tp-v2.dtb",
+        "overlay_count": 20,
+        "property_count": 29381,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoe-tp.dtb",
+        "overlay_count": 20,
+        "property_count": 28970,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoe-v2.dtb",
+        "overlay_count": 20,
+        "property_count": 29380,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoe.dtb",
+        "overlay_count": 20,
+        "property_count": 28970,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoep-tp-v2.dtb",
+        "overlay_count": 17,
+        "property_count": 29252,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoep-tp.dtb",
+        "overlay_count": 17,
+        "property_count": 28841,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoep-v2.dtb",
+        "overlay_count": 17,
+        "property_count": 29251,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      },
+      {
+        "base": "canoep.dtb",
+        "overlay_count": 17,
+        "property_count": 28841,
+        "changed_property": "/soc/arbiter@c400000/spmi@c426000/pmh0101@1/pinctrl@8800/slave_batt_det/slave_batt_det_default/function"
+      }
+    ]
+  },
+  "limitations": [
+    "Existing DTC warnings retained; not a clean dt-schema result",
+    "No dtb.img or dtbo.img table check",
+    "No firmware selection or hardware boot check",
+    "Normal ROM build rules remain unchanged"
+  ]
+}

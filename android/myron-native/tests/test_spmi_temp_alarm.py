@@ -40,6 +40,8 @@ typedef uint16_t u16;
 #define FIELD_PREP(m,v) (((v) << __builtin_ctz(m)) & (m))
 #define WARN_ON(x) assert(!(x))
 #define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define THERMAL_TEMP_INVALID -274000
 struct mutex { int held; };
 static int mutex_is_locked(struct mutex *m) { return m->held; }
 '''
@@ -61,6 +63,7 @@ static int qpnp_tm_write(struct qpnp_tm_chip *chip, u16 addr, u8 val) {
 '''
 names = ['qpnp_tm_gen1_get_temp_stage', 'qpnp_tm_gen2_get_temp_stage',
          'qpnp_tm_lite_get_temp_stage', 'qpnp_tm_sync_thresholds',
+         'qpnp_tm_update_critical_trip_temp',
          'qpnp_tm_gen2_rev2_sync_thresholds', 'qpnp_tm_lite_sync_thresholds',
          'qpnp_tm_gen2_rev2_set_temp_thresh', 'qpnp_tm_lite_set_temp_thresh']
 post = r'''
@@ -75,6 +78,26 @@ int main(void) {
   assert(!memcmp(chip.temp_thresh_map,(*maps[m])[t],sizeof(chip.temp_thresh_map)));
   cases++;
  }
+ /* The legacy stage-2 hardware-shutdown erratum must remain protected. */
+ for(int m=0;m<2;m++) for(int protect=0;protect<2;protect++) for(int adc=0;adc<2;adc++) {
+  data.temp_map=maps[m]; chip.require_stage2_shutdown=protect;
+  chip.adc=adc?(void *)&chip:NULL;
+  const int temps[]={THERMAL_TEMP_INVALID,0,109999,110000,115000,125000,130000,135000,140000,160000};
+  for(unsigned int i=0;i<sizeof(temps)/sizeof(temps[0]);i++) {
+   const int temp=temps[i];
+   const long low=(*maps[m])[0][1], high=(*maps[m])[3][1];
+   assert(!qpnp_tm_update_critical_trip_temp(&chip,temp));
+   unsigned int idx=regs[0x40]&3;
+   bool override=(temp>=low && (temp<=high || adc)) && !protect;
+   assert(!!(regs[0x40]&64)==override);
+   assert(regs[0x40]==(8|idx|(override?64:0)));
+   assert(!memcmp(chip.temp_thresh_map,(*maps[m])[idx],sizeof(chip.temp_thresh_map)));
+   if(temp<low)assert(idx==0);
+   if(temp>high)assert(idx==3);
+   cases++;
+  }
+ }
+ chip.adc=NULL;chip.require_stage2_shutdown=false;
  /* All status encodings, including unrelated bits. */
  for(int r=0;r<256;r++) {
   const int state[]={0,1,1,2,2,3,3,3};

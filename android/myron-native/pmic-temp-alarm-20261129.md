@@ -38,16 +38,23 @@ upstream hardware-specific programming path; it is not a new temperature policy.
 
 `python3 android/myron-native/tests/test_spmi_temp_alarm.py --kernel-root .`
 extracts and executes the production helpers with simulated register I/O and
-UBSan/bounds instrumentation. It passes 268922 threshold/status combinations
+UBSan/bounds instrumentation. It passes 269002 threshold/status combinations
 plus invalid-input and injected I/O-error checks. Coverage includes all legacy
 threshold rows, all status-byte encodings, all integer-millidegree LITE/DAC
 ranges, preservation of unrelated LITE register bits, unchanged cached values
-after failed writes, and the existing LITE DT trip values.
+after failed writes, and the existing LITE DT trip values. The final 80 cases
+exercise the legacy stage-2 shutdown-protection path across both temperature
+maps, protection settings, ADC availability and ten requested temperatures.
 
 A negative control restoring the pre-fix temperature-map indexing is rejected.
-`git diff --check` passes. ARM64 production compilation remains pending at the
-time of this source commit. Host tests do not emulate PMIC silicon, interrupt
-delivery, thermal-framework integration or a physical over-temperature event.
+`git diff --check` passes. Full ARM64 production qualification is running in
+[46235265358](https://github.com/yuwenhua653/oppo_oplus_realme_sm8850/actions/runs/46235265358)
+against production source c440c7a4a18b9e9a2063d63e8130b8eeec204873. That run
+contains the original 268922 helper cases; the 80 additional legacy-protection
+cases pass locally against the identical production driver. Subsequent changes
+only extend tests and documentation. Host tests do not emulate PMIC silicon,
+interrupt delivery, thermal-framework integration or a physical over-temperature
+event.
 
 After a matched build and boot, verify that the LITE invalid-subtype error has
 disappeared and the PMIH010x LITE thermal zone is registered. Do not deliberately
