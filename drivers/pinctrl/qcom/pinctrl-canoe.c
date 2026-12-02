@@ -3,11 +3,13 @@
  * Copyright (c) 2024-2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
+#include <linux/gpio/driver.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/pinctrl/pinctrl.h>
+#include <linux/pinctrl/qcom-pinctrl.h>
 
 #include "pinctrl-msm.h"
 
@@ -2632,6 +2634,59 @@ static struct platform_driver canoe_tlmm_driver = {
 	},
 	.probe = canoe_tlmm_probe,
 };
+
+struct canoe_gpio_lookup {
+	unsigned int gpio;
+	struct resource *res;
+};
+
+/* gpio_device_find() keeps the chip registered during this callback. */
+static int canoe_gpio_match(struct gpio_chip *chip, const void *data)
+{
+	const struct canoe_gpio_lookup *lookup = data;
+	unsigned int offset = lookup->gpio - chip->base;
+	struct resource *tile;
+	resource_size_t ctl;
+
+	if (!chip->parent || chip->parent->driver != &canoe_tlmm_driver.driver ||
+	    offset >= chip->ngpio || !gpiochip_line_is_valid(chip, offset))
+		return 0;
+
+	tile = platform_get_resource(to_platform_device(chip->parent), IORESOURCE_MEM, 0);
+	ctl = canoe_groups[offset].ctl_reg;
+	if (!tile || tile->end < tile->start || resource_size(tile) < REG_SIZE ||
+	    ctl > resource_size(tile) - REG_SIZE)
+		return 0;
+
+	lookup->res->start = tile->start + ctl;
+	lookup->res->end = lookup->res->start + REG_SIZE - 1;
+	return 1;
+}
+
+/**
+ * msm_gpio_get_pin_address() - look up a Canoe TLMM GPIO register window
+ * @gpio: global GPIO number returned by the GPIO subsystem
+ * @res: receives the inclusive physical start and end on success
+ *
+ * Context: can sleep.
+ * Return: true if @gpio is a valid line on a registered Canoe TLMM.
+ */
+bool msm_gpio_get_pin_address(unsigned int gpio, struct resource *res)
+{
+	struct canoe_gpio_lookup lookup = { .gpio = gpio, .res = res };
+	struct gpio_device *gdev;
+
+	if (!res)
+		return false;
+
+	gdev = gpio_device_find(&lookup, canoe_gpio_match);
+	if (!gdev)
+		return false;
+
+	gpio_device_put(gdev);
+	return true;
+}
+EXPORT_SYMBOL(msm_gpio_get_pin_address);
 
 static int __init canoe_tlmm_init(void)
 {

@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: GPL-2.0-only
 menu "Platform selection"
 
+config ARCH_CANOE
+	bool "Qualcomm SM8850 (Canoe)"
+	depends on ARCH_QCOM
+	help
+	  Enable platform-specific build rules for Qualcomm SM8850 (Canoe).
+	  Qualcomm display, audio, camera and graphics modules use this
+	  setting to select the code and configuration for the SoC.
+	  The myron board configuration selects this option automatically.
+
 config TARGET_PRODUCT_MYRON
 	bool "Redmi K90 Pro Max device trees"
 	depends on ARCH_QCOM
+	select ARCH_CANOE
 	help
 	  Build the SM8850/Canoe base trees and board overlays for myron
 	  from the sibling sm8850-devicetrees and sm8850-modules checkouts.
