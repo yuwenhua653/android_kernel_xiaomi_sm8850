@@ -35,6 +35,33 @@ sums = {n: hashlib.sha256((p/n).read_bytes()).hexdigest() for n in names}
 PY
 ```
 
+## Observing a boot without pstore
+
+The recovery configuration enables the DRM log console. A registered KMS
+driver or a firmware-provided display buffer is required for physical output.
+The shipping myron Android DT has a splash reservation and supplies no
+simple-framebuffer node in the observed recovery boot.
+
+For the USB test, add `--return-to-bootloader` to the normal image preparation
+command. In recovery, the probe requests the bootloader after it has verified
+the physical UFS host, DMA domain, LUNs and a successful 64 KiB read with
+valid Android super geometry. It opens the block device read-only. The PMIC
+reboot-reason consumer must bind before the probe requests a reboot.
+
+For a separate entry control, prepare a second directory with
+`--bootloader-entry-control` instead. This recovery requests the same reboot
+after checking the platform and kernel release, before beginning UFS checks.
+On the handset only the recovery image differs between the two tests. The
+flags are mutually exclusive and each is opt-in. The ordinary recovery
+configuration, a manual `--probe` and QEMU do not request this reboot.
+
+From another terminal, run
+`python3 watch.py --serial SERIAL --out ufs-usb.jsonl` before leaving the
+bootloader. A return after disconnection is an observation of fastboot.
+Same-boot probe records are needed to confirm the storage result. Use a
+different output file for the control. Save the current working slot before
+testing and use that same backup to restore the phone.
+
 ## Prepare the four slot images
 
 Use Linux or WSL, Python 3.9+, OpenSSL and LZ4. The host tools directory contains `mkbootimg/mkbootimg.py`, `mkbootimg/unpack_bootimg.py`, `mkbootimg/gki/generate_gki_certificate.py` and `avb/avbtool.py`. The tested LineageOS revisions are [android_system_tools_mkbootimg](https://github.com/LineageOS/android_system_tools_mkbootimg/tree/808ecd09666ffe0ff5800f02af693abce56eb395) and [android_external_avb](https://github.com/LineageOS/android_external_avb/tree/01ecfc9c3df4fbe3e785185742f3313252e70a18).

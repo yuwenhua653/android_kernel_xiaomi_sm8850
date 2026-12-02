@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <linux/fs.h>
 #include <linux/if_alg.h>
+#include <linux/reboot.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -21,6 +22,7 @@
 #include <sys/reboot.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -31,6 +33,8 @@
 #define READ_SIZE 65536
 #define GEOMETRY_SIZE 4096
 #define PROBE_SECONDS 70
+#define REBOOT_PROVIDER_SECONDS 15
+#define RETURN_DELAY_SECONDS 5
 
 static char boot_id[40] = "unknown";
 static const char *target = "unknown";
@@ -311,7 +315,56 @@ static void report_deferred(void)
 	fclose(f);
 }
 
-static int run_probe(void)
+/* Use the board reboot reason only after its PMIC NVMEM consumer has probed. */
+static bool bootloader_reason_ready(void)
+{
+	const char *bus = "/sys/bus/platform/drivers/qcom-reboot-reason";
+	char path[PATH_MAX];
+	struct dirent *entry;
+	bool ready = false;
+	DIR *dir = opendir(bus);
+
+	if (!dir)
+		return false;
+	while ((entry = readdir(dir))) {
+		if (entry->d_name[0] == '.' ||
+		    snprintf(path, sizeof(path), "%s/%s/of_node", bus,
+			     entry->d_name) >= (int)sizeof(path))
+			continue;
+		if (stringlist_has(path, "compatible", "qcom,reboot-reason")) {
+			ready = true;
+			break;
+		}
+	}
+	closedir(dir);
+	return ready;
+}
+
+static bool recovery_flag(const char *path)
+{
+	struct stat st;
+	return !lstat(path, &st) && S_ISREG(st.st_mode) &&
+		(st.st_mode & 07777) == 0644 && !st.st_uid && !st.st_gid &&
+		st.st_nlink == 1 && !st.st_size;
+}
+
+static void request_bootloader(void)
+{
+	for (int i = 0; i < REBOOT_PROVIDER_SECONDS; i++) {
+		if (bootloader_reason_ready()) {
+			sleep(RETURN_DELAY_SECONDS);
+			if (syscall(SYS_reboot, LINUX_REBOOT_MAGIC1,
+				    LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2,
+				    "bootloader") < 0)
+				perror("myron-ufs bootloader return");
+			return;
+		}
+		sleep(1);
+	}
+	fprintf(stderr, "myron-ufs: no bound reboot-reason provider\n");
+}
+
+static int run_probe(bool booted_as_init)
 {
 	char host[PATH_MAX] = "", group[32], part[NAME_MAX + 1] = "";
 	struct utsname uts;
@@ -341,6 +394,12 @@ static int run_probe(void)
 		report("result=FAIL reason=RELEASE");
 		return 1;
 	}
+	/* The optional control image tests the PID1/PMIC path independently of UFS. */
+	if (booted_as_init && !virt && recovery_flag("/myron-ufs-entry-control")) {
+		if (!recovery_flag("/myron-ufs-return-to-bootloader"))
+			request_bootloader();
+		return 1;
+	}
 	report("stage=START release=%s", uts.release);
 	for (int n = 0; n < PROBE_SECONDS; n++) {
 		dev_t devnum = 0;
@@ -368,6 +427,8 @@ static int run_probe(void)
 				return 1;
 			}
 			report("result=%s", virt ? "QEMU_PASS" : "PHONE_PASS");
+			if (booted_as_init && !virt && recovery_flag("/myron-ufs-return-to-bootloader"))
+				request_bootloader();
 			return 0;
 		}
 		if (!previous || strcmp(stage, previous)) {
@@ -384,18 +445,19 @@ static int run_probe(void)
 int main(int argc, char **argv)
 {
 	if (getpid() != 1)
-		return (argc == 2 && !strcmp(argv[1], "--probe")) ? run_probe() : 2;
+		return (argc == 2 && !strcmp(argv[1], "--probe")) ? run_probe(false) : 2;
 	pid_t child = fork();
 	if (child == 0)
-		_exit(run_probe());
+		_exit(run_probe(true));
 	if (child > 0) {
 		int status;
-		for (int i = 0; i < PROBE_SECONDS + 20; i++) {
+		int timeout = PROBE_SECONDS + REBOOT_PROVIDER_SECONDS + RETURN_DELAY_SECONDS + 20;
+		for (int i = 0; i < timeout; i++) {
 			pid_t done = waitpid(child, &status, WNOHANG);
 			if (done == child || (done == -1 && errno != EINTR))
 				break;
 			sleep(1);
-			if (i == PROBE_SECONDS + 19)
+			if (i == timeout - 1)
 				kill(child, SIGKILL);
 		}
 	}

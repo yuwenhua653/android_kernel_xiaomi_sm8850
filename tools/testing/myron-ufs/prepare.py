@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from ramdisk import need, pack, rewrite, unpack
+from ramdisk import ENTRY_MARKER, MARKER, need, pack, rewrite, unpack
 
 # Image lengths in the November 8 reference build. Slot devices may be larger.
 PARTS = {"boot": 96 << 20, "vendor_boot": 96 << 20, "dtbo": 22 << 20, "recovery": 100 << 20}
@@ -268,6 +268,10 @@ def prepare(a):
     manifest = json.loads((payload/"manifest.json").read_text())
     record = inputs/"inputs.json"
     snapshot = json.loads(record.read_text()) if record.is_file() else None
+    requested_markers = [name for flag, name in (("return_to_bootloader", MARKER), ("bootloader_entry_control", ENTRY_MARKER))
+                         if getattr(a, flag, False)]
+    need(len(requested_markers) <= 1, "diagnostic recovery markers are mutually exclusive")
+    marker = next(iter(requested_markers), None)
     boot_recipe = {} if a.rebuild_kernel_only_boot else None
     if boot_recipe is not None:
         need(snapshot is not None and "partition_bytes" in snapshot and a.avb_key,
@@ -337,7 +341,8 @@ def prepare(a):
                     need(len(paths) == len(vendor_layout(original)), "missing vendor ramdisk fragments")
                 for f in paths:
                     fmt, raw = unpack(f, a.lz4)
-                    updated, num = rewrite(raw, probe if part == "recovery" else None)
+                    updated, num = rewrite(raw, probe if part == "recovery" else None,
+                                           marker=marker if part == "recovery" else None)
                     pack(f, fmt, updated, a.lz4)
                     stripped[f"{part}/{f.name}"] = num
                 tool(mk/"mkbootimg.py", *args, "--vendor_boot" if part == "vendor_boot" else "--output", built)
@@ -378,6 +383,11 @@ if __name__ == "__main__":
     p.add_argument("--images", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--avb-key", type=Path)
+    markers = p.add_mutually_exclusive_group()
+    markers.add_argument("--return-to-bootloader", action="store_true",
+                         help="opt into the diagnostic bootloader return after a verified UFS read")
+    markers.add_argument("--bootloader-entry-control", action="store_true",
+                         help="opt into the control recovery bootloader return before UFS probing")
     p.add_argument("--rebuild-kernel-only-boot", action="store_true",
                    help="rebuild a kernel-only v4 boot from its full snapshot and authenticated ROM metadata when its old descriptor length is stale")
     p.add_argument("--payload", type=Path, default=HERE/"payload")

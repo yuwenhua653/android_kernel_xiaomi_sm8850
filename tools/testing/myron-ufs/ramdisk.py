@@ -56,7 +56,13 @@ def encode(entries):
     return bytes(out)
 
 
-def rewrite(raw, probe=None):
+MARKER = "myron-ufs-return-to-bootloader"
+ENTRY_MARKER = "myron-ufs-entry-control"
+
+
+def rewrite(raw, probe=None, *, marker=None):
+    need(marker in (None, MARKER, ENTRY_MARKER), "unknown diagnostic marker")
+    need(not marker or probe is not None, "diagnostic marker requires a recovery probe")
     result = []
     stripped = 0
     init_found = False
@@ -64,6 +70,8 @@ def rewrite(raw, probe=None):
     mountpoints = set()
     for magic, fields, name, blob in records(raw):
         path = PurePosixPath(name)
+        if str(path) in (MARKER, ENTRY_MARKER):
+            raise ValueError(f"input ramdisk already contains /{path}")
         if probe is not None and str(path) == "init":
             need(stat.S_ISLNK(fields[1]) and blob == b"/system/bin/init",
                  "unexpected recovery /init; need the dedicated Evolution X ramdisk")
@@ -90,6 +98,12 @@ def rewrite(raw, probe=None):
     if probe is not None:
         need(init_found and len(executables) == 2 and len(mountpoints) == 3,
              "missing recovery init, recovery executable or early mountpoint")
+    if marker:
+        # The trailer is the last newc record. Use a fresh inode for the marker.
+        inode = 1 + max(entry[1][0] for entry in result)
+        need(inode <= 0xffffffff, "no inode available for the return marker")
+        fields = [inode, stat.S_IFREG | 0o644, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        result.insert(-1, (result[-1][0], fields, marker, b""))
     return encode(result), stripped
 
 
