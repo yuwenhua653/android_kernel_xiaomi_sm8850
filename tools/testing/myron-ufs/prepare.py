@@ -14,6 +14,7 @@ import tempfile
 
 from ramdisk import need, pack, rewrite, unpack
 
+# Image lengths in the November 8 reference build. Slot devices may be larger.
 PARTS = {"boot": 96 << 20, "vendor_boot": 96 << 20, "dtbo": 22 << 20, "recovery": 100 << 20}
 PAYLOAD = ("Image", "dtb.img", "dtbo.img", "myron-ufs-probe")
 HERE = Path(__file__).resolve().parent
@@ -134,10 +135,16 @@ def vendor_layout(path):
 
 
 def avb_info(avb, path, part):
+    length = path.stat().st_size
+    with path.open("rb") as raw:
+        need(length >= avb.AvbFooter.SIZE, f"{part}: too short for an AVB footer")
+        raw.seek(-avb.AvbFooter.SIZE, os.SEEK_END)
+        need(raw.read(4) == b"AVBf",
+             f"{part}: no AVB footer at the end of the {length}-byte input; inspect the snapshot layout before repacking")
     image = avb.ImageHandler(str(path), read_only=True)
     try:
         foot, hdr, descs, size = avb.Avb()._parse_image(image)
-        need(foot and size == PARTS[part], f"{part}: unexpected partition size or missing AVB footer")
+        need(foot and size == length, f"{part}: invalid AVB image extent")
         hashes = [d for d in descs if isinstance(d, avb.AvbHashDescriptor)]
         props = [d for d in descs if isinstance(d, avb.AvbPropertyDescriptor)]
         need(len(hashes) == 1 and len(props)+1 == len(descs), f"{part}: unsupported AVB descriptors")
@@ -151,7 +158,7 @@ def avb_info(avb, path, part):
         keymeta = image.read(hdr.public_key_metadata_size)
         need(len({p.key for p in props}) == len(props), "duplicate AVB property")
         algorithm = avb.lookup_algorithm_by_type(hdr.algorithm_type)[0]
-        return dict(algorithm=algorithm, key=key, keymeta=keymeta, flags=hdr.flags,
+        return dict(partition_size=size, algorithm=algorithm, key=key, keymeta=keymeta, flags=hdr.flags,
                     rollback=hdr.rollback_index, location=hdr.rollback_index_location,
                     release=hdr.release_string, hash_algo=d.hash_algorithm, salt=d.salt.hex(),
                     hash_flags=d.flags, properties={p.key: bytes(p.value) for p in props})
@@ -174,7 +181,7 @@ def normalized(args, folder):
 
 
 def add_footer(avb_script, image, part, meta, key, work):
-    args = ["add_hash_footer", "--image", image, "--partition_name", part, "--partition_size", PARTS[part],
+    args = ["add_hash_footer", "--image", image, "--partition_name", part, "--partition_size", meta["partition_size"],
             "--algorithm", meta["algorithm"], "--hash_algorithm", meta["hash_algo"], "--salt", meta["salt"],
             "--rollback_index", meta["rollback"], "--rollback_index_location", meta["location"],
             "--flags", meta["flags"], "--internal_release_string", meta["release"]]
@@ -204,6 +211,8 @@ def prepare(a):
     sys.path.insert(0, str(avb_script.parent))
     import avbtool as avb
     manifest = json.loads((payload/"manifest.json").read_text())
+    record = inputs/"inputs.json"
+    snapshot = json.loads(record.read_text()) if record.is_file() else None
     for n in PAYLOAD:
         need(sha(payload/n) == manifest["sha256"][n], f"payload hash failed: {n}")
     need(not out.exists(), "output already exists; choose a new directory")
@@ -215,6 +224,12 @@ def prepare(a):
         meta, fingerprint, inputsums, stripped = {}, None, {}, {}
         for part in PARTS:
             image = inputs/(part+".img")
+            inputsums[part] = sha(image)
+            if snapshot is not None:
+                need(snapshot["sha256"][part] == inputsums[part], f"{part}: snapshot SHA-256 differs")
+                if "partition_bytes" in snapshot:
+                    need(snapshot["partition_bytes"][part] == image.stat().st_size,
+                         f"{part}: file length differs from the recorded device capacity")
             m = avb_info(avb, image, part)
             fp = m["properties"].get(f"com.android.build.{part}.fingerprint", b"").decode()
             product = fp.partition(":")[0].split("/")
@@ -222,7 +237,6 @@ def prepare(a):
             need(fingerprint is None or fp == fingerprint, "mixed build fingerprints in input images")
             fingerprint, meta[part] = fp, m
             tool(avb_script, "verify_image", "--image", image)
-            inputsums[part] = sha(image)
         probe = (payload/"myron-ufs-probe").read_bytes()
         check_probe(probe)
 
