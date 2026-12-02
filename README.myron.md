@@ -5,7 +5,7 @@ This branch targets the SM8850/Canoe phone running Evolution X. The source root 
 | Companion source | Revision tested with this port |
 | --- | --- |
 | [Kernel modules](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-modules/tree/myron-6.18) | `ce2318ff8afd45a42c28686986062e192375febf` |
-| [Device trees](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees/tree/myron-6.18) | `2e8cc326c8979e37aee357527a0b7d630fb0b5f9` |
+| [Device trees](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees/tree/myron-6.18) | `ebc8204b77540f49021efa4aed21dade4f7435ad` |
 
 ## Check out the three repositories
 
@@ -18,7 +18,7 @@ git clone --depth=1 --branch myron-6.18 https://github.com/yuwenhua653/android_k
 cd sm8850
 ```
 
-## Build the initial drivers
+## Build the storage drivers
 
 Use the Android Clang `r584948c` `bin/` directory on `PATH`. The tested compiler identifies itself as Android Clang 22.0.1. Run the following from the kernel root on Linux with normal arm64 kernel host build dependencies installed. Use an absolute output directory outside the source tree.
 
@@ -29,9 +29,12 @@ mkdir -p "$out"
 make O="$out" gki_defconfig
 scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" arch/arm64/configs/vendor/myron-early.config
 make O="$out" olddefconfig
-make -j"$(nproc)" O="$out" drivers/clk/qcom/tcsrcc-canoe.o \
+make -j"$(nproc)" O="$out" drivers/soc/qcom/cmd-db.o drivers/soc/qcom/rpmh-rsc.o \
+    drivers/soc/qcom/rpmh.o drivers/clk/qcom/clk-rpmh.o drivers/regulator/rpmh-regulator.o \
+    drivers/clk/qcom/gcc-canoe.o drivers/clk/qcom/tcsrcc-canoe.o \
     drivers/pinctrl/qcom/pinctrl-canoe.o drivers/phy/qualcomm/phy-qcom-ufs.o \
-    drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-canoe.o
+    drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-canoe.o drivers/ufs/host/ufs-qcom.o \
+    drivers/soc/qcom/ice.o
 make -j"$(nproc)" O="$out" dtbs
 ```
 
@@ -48,10 +51,24 @@ make -j"$(nproc)" O="$out" Image modules
 make O="$out" M="$modules/qcom/opensource/data-kernel/drivers/smem-mailbox" modules
 ```
 
-## Recovery bring-up status
+## UFS power and clock bring-up
 
-The initial four in-tree drivers cover TCSR reference clock gates, basic TLMM pin mux/GPIO/interrupts, the downstream UFS PHY support module and Canoe QMP v4 PHY calibration for HS gears 4 and 5. The generic host passes actual gear numbers at `phy_set_mode_ext()`. The PHY acquires the reset during initialization because the UFS host provides that reset. The device tree retains the fifteen reserved GPIO lines through `gpio-reserved-ranges`.
+The APSS controller uses DRV2 at `0x18920000` and SPI 5. Its RSC provides three active, two sleep and two wake TCSs. Slot 7 is reserved for the separate firmware DCVS fast path. RPMh clock and regulator resource devices are direct children of the APSS controller. The driver resolves resource addresses and ARC levels from the AOP command database at boot.
 
-The reduced kernel links `Image`, all four modules and the companion SMEM mailbox module. The GKI configuration with the board fragment compiles the four board driver objects. Native Kbuild with the two sibling checkouts compiles the 8 base trees and 24 overlays. All 32 outputs match the independent reference build using the 6.12 binding headers byte for byte. The ROM’s existing `kernel/source_dt.py` and `dt-profile.json` at device revision `83bb1e170ff8755205bb436ca21ca4967002fc41` assembled both `dtb.img` and `dtbo.img` and passed all eight merged-variant structural checks. Each final variant retains all fifteen reserved GPIOs and the enabled Canoe UFS PHY with its nine input clocks. These are host build checks. The first phone milestone is a recovery cold boot with USB ADB, a 6.18 release string and read access to the `super` partition. The main GCC clock controller, its UFS power domains, the remaining RPMh/interconnect providers and the UFS host/ICE path still need integration before a device test. Downstream TLMM wake extensions and daily-use GPU, radio and camera support also need device qualification.
+| Consumer | Board wiring |
+| --- | --- |
+| UFS host at `0x1d84000` | GCC domain 3 at `0x77004` on CX. Device VCC uses L17B and VCCQ uses L4D. The host votes for S7F and L1G while active, and holds an additional L4D vote during shutdown. |
+| QMP v4 PHY at `0x1d80000` | GCC domain 2 at `0x9e000` on MX. The analog rails for PHY, PLL, QREF and REFGEN use L4G, L1D, L3D and L3I. The PHY retains its board minimum of 912000 µV on L4G. |
+| Reference clocks | The 76.8 MHz board oscillator feeds the XO pad at 38.4 MHz. A second divider supplies the 19.2 MHz `bi_tcxo` input to GCC and the PHY. The host’s independent `ref_clk` uses RPMh resource `C8A_E0` divided by two. |
+| AXI, UniPro and ICE | Each clock has a 100 MHz and a 403 MHz operating point. GCC aggregates votes on `cx.lvl` and `mx.lvl` when a clock is prepared or changes rate. The embedded ICE driver resolves its dedicated `core_clk_ice` gate. |
+| Reset and lanes | GCC supplies host reset 25. The host exports reset 0 to the PHY, which parks the three lane muxes on XO for Hibern8 or link-off and restores their symbol clocks on wake or successful calibration. The host keeps one PHY init reference across controller resets and holds PHY power while the link is active. |
 
-The RPMh RSC layout is an early storage dependency. The board describes the apps accelerator in `drv@2/channel@0` with a fifth transaction command set (`FAST_PATH_TCS`), while the stock ACK parser reads a four-type table on the controller node. The Canoe layout and register stride must be handled before relying on RPMh clock and voltage votes.
+### Host verification
+
+Android Clang 22.0.1 compiled the storage driver objects with `gki_defconfig` and the board fragment. The reduced arm64 build linked `Image` and passed modpost for nine in-tree modules plus the companion `smem-mailbox` module, with inline crypto enabled. The UFS host module resolves its dependencies on `phy-qcom-ufs` and `qcom_ice`. Host-side regulator fault injection exercised handoff, overlapping clock votes, rate-change abort, link suspend/resume, shutdown proxy voting and rollback after partial failures. A separate 1,024-cycle test exercised the production host clock-gating and PHY reset paths with simulated hardware, including failures during lane switching, power-on and calibration. The final PHY init and power reference counts both returned to zero.
+
+Native Kbuild compiled eight base device trees and 24 overlays. Evolution X’s existing `kernel/source_dt.py` with `dt-profile.json` at device revision `83bb1e170ff8755205bb436ca21ca4967002fc41` assembled `dtb.img` and `dtbo.img`. All eight final variants were checked for nine host clocks, nine PHY clocks, both power domains, five host supply handles, four PHY supplies, both operating points and the reset providers. All 51 GCC voltage tables and 22 RPMh clock IDs were compared with the 6.12 Canoe source.
+
+### First phone milestone
+
+The next boot dependency is the pair of interconnect paths `ufs-ddr` and `cpu-ufs`. The Canoe fabric bindings and the storage stream on the apps SMMU still need integration with this ACK. Once these providers can probe, verify UFS link startup and recovery ADB, then read `super` without writing to it. A cold boot, device enumeration, wrapped-key operation and suspend/resume on the phone remain unverified.

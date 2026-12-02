@@ -420,6 +420,12 @@ int qcom_cc_really_probe(struct device *dev,
 			goto put_rpm;
 	}
 
+	if (desc->driver_data && desc->driver_data->register_clk_notifiers) {
+		ret = desc->driver_data->register_clk_notifiers(dev);
+		if (ret)
+			goto put_rpm;
+	}
+
 	ret = devm_of_clk_add_hw_provider(dev, qcom_cc_clk_hw_get, cc);
 	if (ret)
 		goto put_rpm;

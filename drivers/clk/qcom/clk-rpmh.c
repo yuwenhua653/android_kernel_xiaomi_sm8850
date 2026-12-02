@@ -38,6 +38,7 @@ struct bcm_db {
  * @hw:			handle between common and hardware-specific interfaces
  * @res_name:		resource name for the rpmh clock
  * @div:		clock divider to compute the clock rate
+ * @res_en_offset: enable register offset within the command DB resource
  * @res_addr:		base address of the rpmh resource within the RPMh
  * @res_on_val:		rpmh clock enable value
  * @state:		rpmh clock requested state
@@ -53,6 +54,7 @@ struct clk_rpmh {
 	const char *res_name;
 	u8 div;
 	u32 res_addr;
+	u32 res_en_offset;
 	u32 res_on_val;
 	u32 state;
 	u32 aggr_state;
@@ -77,7 +79,7 @@ static DEFINE_MUTEX(rpmh_clk_lock);
 	static struct clk_rpmh clk_rpmh_##_clk_name##_ao;		\
 	static struct clk_rpmh clk_rpmh_##_clk_name = {			\
 		.res_name = _res_name,					\
-		.res_addr = _res_en_offset,				\
+		.res_en_offset = _res_en_offset,				\
 		.res_on_val = _res_on,					\
 		.div = _div,						\
 		.peer = &clk_rpmh_##_clk_name##_ao,			\
@@ -96,7 +98,7 @@ static DEFINE_MUTEX(rpmh_clk_lock);
 	};								\
 	static struct clk_rpmh clk_rpmh_##_clk_name##_ao= {		\
 		.res_name = _res_name,					\
-		.res_addr = _res_en_offset,				\
+		.res_en_offset = _res_en_offset,				\
 		.res_on_val = _res_on,					\
 		.div = _div,						\
 		.peer = &clk_rpmh_##_clk_name,				\
@@ -900,6 +902,49 @@ static const struct clk_rpmh_desc clk_rpmh_glymur = {
 	.num_clks = ARRAY_SIZE(glymur_rpmh_clocks),
 };
 
+DEFINE_CLK_RPMH_ARC(xo_pad, "xo.lvl", 0x3, 2);
+DEFINE_CLK_RPMH_VRM(c11a_e0, _div4, "C11A_E0", 4);
+DEFINE_CLK_RPMH_VRM(c1a_e0, _div1, "C1A_E0", 1);
+DEFINE_CLK_RPMH_VRM(c2a_e0, _div1, "C2A_E0", 1);
+DEFINE_CLK_RPMH_VRM(c3a_e0, _div2, "C3A_E0", 2);
+DEFINE_CLK_RPMH_VRM(c4a_e0, _div2, "C4A_E0", 2);
+DEFINE_CLK_RPMH_VRM(c5a_e0, _div2, "C5A_E0", 2);
+DEFINE_CLK_RPMH_VRM(c6a_e0, _div2, "C6A_E0", 2);
+DEFINE_CLK_RPMH_VRM(c7a_e0, _div2, "C7A_E0", 2);
+DEFINE_CLK_RPMH_VRM(c8a_e0, _div2, "C8A_E0", 2);
+static CLK_FIXED_FACTOR_HW(canoe_bi_tcxo, "bi_tcxo", &clk_rpmh_xo_pad_div2.hw, 2, 1, 0);
+static CLK_FIXED_FACTOR_HW(canoe_bi_tcxo_ao, "bi_tcxo_ao", &clk_rpmh_xo_pad_div2_ao.hw, 2, 1, 0);
+
+static struct clk_hw *canoe_rpmh_clocks[] = {
+	[RPMH_CXO_PAD_CLK]      = &clk_rpmh_xo_pad_div2.hw,
+	[RPMH_CXO_PAD_CLK_A]    = &clk_rpmh_xo_pad_div2_ao.hw,
+	[RPMH_CXO_CLK]          = &canoe_bi_tcxo.hw,
+	[RPMH_CXO_CLK_A]        = &canoe_bi_tcxo_ao.hw,
+	[RPMH_DIV_CLK1]		= &clk_rpmh_c11a_e0_div4.hw,
+	[RPMH_LN_BB_CLK1]	= &clk_rpmh_c6a_e0_div2.hw,
+	[RPMH_LN_BB_CLK1_A]	= &clk_rpmh_c6a_e0_div2_ao.hw,
+	[RPMH_LN_BB_CLK2]	= &clk_rpmh_c7a_e0_div2.hw,
+	[RPMH_LN_BB_CLK2_A]	= &clk_rpmh_c7a_e0_div2_ao.hw,
+	[RPMH_LN_BB_CLK3]	= &clk_rpmh_c8a_e0_div2.hw,
+	[RPMH_LN_BB_CLK3_A]	= &clk_rpmh_c8a_e0_div2_ao.hw,
+	[RPMH_RF_CLK1]		= &clk_rpmh_c1a_e0_div1.hw,
+	[RPMH_RF_CLK1_A]	= &clk_rpmh_c1a_e0_div1_ao.hw,
+	[RPMH_RF_CLK2]		= &clk_rpmh_c2a_e0_div1.hw,
+	[RPMH_RF_CLK2_A]	= &clk_rpmh_c2a_e0_div1_ao.hw,
+	[RPMH_RF_CLK3]		= &clk_rpmh_c3a_e0_div2.hw,
+	[RPMH_RF_CLK3_A]	= &clk_rpmh_c3a_e0_div2_ao.hw,
+	[RPMH_RF_CLK4]		= &clk_rpmh_c4a_e0_div2.hw,
+	[RPMH_RF_CLK4_A]	= &clk_rpmh_c4a_e0_div2_ao.hw,
+	[RPMH_RF_CLK5]		= &clk_rpmh_c5a_e0_div2.hw,
+	[RPMH_RF_CLK5_A]	= &clk_rpmh_c5a_e0_div2_ao.hw,
+	[RPMH_IPA_CLK]		= &clk_rpmh_ipa.hw,
+};
+
+static const struct clk_rpmh_desc clk_rpmh_canoe = {
+	.clks = canoe_rpmh_clocks,
+	.num_clks = ARRAY_SIZE(canoe_rpmh_clocks),
+};
+
 static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
 					 void *data)
 {
@@ -914,81 +959,88 @@ static struct clk_hw *of_clk_rpmh_hw_get(struct of_phandle_args *clkspec,
 	return rpmh->clks[idx];
 }
 
+/* Registration consumes hw->init. Keep the immutable data for a probe retry. */
+struct clk_rpmh_saved_init {
+	struct clk_hw *hw;
+	const struct clk_init_data *init;
+};
+
+static void clk_rpmh_restore_init(void *data)
+{
+	struct clk_rpmh_saved_init *saved = data;
+
+	saved->hw->init = saved->init;
+}
+
 static int clk_rpmh_probe(struct platform_device *pdev)
 {
-	struct clk_hw **hw_clks;
-	struct clk_rpmh *rpmh_clk;
-	const struct clk_rpmh_desc *desc;
+	struct device *dev = &pdev->dev;
+	const struct clk_rpmh_desc *desc = of_device_get_match_data(dev);
+	struct clk_rpmh_desc *provider;
+	struct clk_rpmh_saved_init *saved;
 	int ret, i;
 
-	desc = of_device_get_match_data(&pdev->dev);
 	if (!desc)
 		return -ENODEV;
 
-	hw_clks = desc->clks;
+	provider = devm_kmemdup(dev, desc, sizeof(*desc), GFP_KERNEL);
+	if (!provider)
+		return -ENOMEM;
+	provider->clks = devm_kmemdup_array(dev, desc->clks, desc->num_clks,
+					    sizeof(*desc->clks), GFP_KERNEL);
+	saved = devm_kcalloc(dev, desc->num_clks, sizeof(*saved), GFP_KERNEL);
+	if (!provider->clks || !saved)
+		return -ENOMEM;
 
 	for (i = 0; i < desc->num_clks; i++) {
-		const char *name;
-		u32 res_addr;
-		size_t aux_data_len;
+		struct clk_hw *hw = provider->clks[i];
 		const struct bcm_db *data;
+		struct clk_rpmh *rpmh_clk;
+		size_t aux_data_len;
+		u32 res_addr;
 
-		if (!hw_clks[i])
+		if (!hw)
+			continue;
+		saved[i].hw = hw;
+		saved[i].init = hw->init;
+		if (hw->init->ops == &clk_fixed_factor_ops)
 			continue;
 
-		name = hw_clks[i]->init->name;
-
-		rpmh_clk = to_clk_rpmh(hw_clks[i]);
+		rpmh_clk = to_clk_rpmh(hw);
 		res_addr = cmd_db_read_addr(rpmh_clk->res_name);
 		if (!res_addr) {
-			hw_clks[i] = NULL;
-
-			if (desc->clka_optional &&
-			    !strncmp(rpmh_clk->res_name, "clka", sizeof("clka") - 1))
+			if (desc->clka_optional && str_has_prefix(rpmh_clk->res_name, "clka")) {
+				provider->clks[i] = NULL;
 				continue;
-
-			dev_err(&pdev->dev, "missing RPMh resource address for %s\n",
-				rpmh_clk->res_name);
-			return -ENODEV;
+			}
+			return dev_err_probe(dev, -ENODEV, "missing RPMh resource %s\n",
+					     rpmh_clk->res_name);
 		}
-
 		data = cmd_db_read_aux_data(rpmh_clk->res_name, &aux_data_len);
-		if (IS_ERR(data)) {
-			ret = PTR_ERR(data);
-			dev_err(&pdev->dev,
-				"error reading RPMh aux data for %s (%d)\n",
-				rpmh_clk->res_name, ret);
-			return ret;
-		}
-
-		/* Convert unit from Khz to Hz */
+		if (IS_ERR(data))
+			return dev_err_probe(dev, PTR_ERR(data), "missing RPMh aux data for %s\n",
+					     rpmh_clk->res_name);
 		if (aux_data_len == sizeof(*data))
 			rpmh_clk->unit = le32_to_cpu(data->unit) * 1000ULL;
+		rpmh_clk->res_addr = res_addr + rpmh_clk->res_en_offset;
+		rpmh_clk->dev = dev;
+	}
 
-		rpmh_clk->res_addr += res_addr;
-		rpmh_clk->dev = &pdev->dev;
-
-		ret = devm_clk_hw_register(&pdev->dev, hw_clks[i]);
-		if (ret) {
-			dev_err(&pdev->dev, "failed to register %s\n", name);
+	for (i = 0; i < desc->num_clks; i++) {
+		if (!provider->clks[i])
+			continue;
+		ret = devm_add_action_or_reset(dev, clk_rpmh_restore_init, &saved[i]);
+		if (ret)
 			return ret;
-		}
+		ret = devm_clk_hw_register(dev, provider->clks[i]);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to register %s\n", saved[i].init->name);
 	}
-
-	/* typecast to silence compiler warning */
-	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_rpmh_hw_get,
-					  (void *)desc);
-	if (ret) {
-		dev_err(&pdev->dev, "Failed to add clock provider\n");
-		return ret;
-	}
-
-	dev_dbg(&pdev->dev, "Registered RPMh clocks\n");
-
-	return 0;
+	return devm_of_clk_add_hw_provider(dev, of_clk_rpmh_hw_get, provider);
 }
 
 static const struct of_device_id clk_rpmh_match_table[] = {
+	{ .compatible = "qcom,canoe-rpmh-clk", .data = &clk_rpmh_canoe },
 	{ .compatible = "qcom,glymur-rpmh-clk", .data = &clk_rpmh_glymur},
 	{ .compatible = "qcom,milos-rpmh-clk", .data = &clk_rpmh_milos},
 	{ .compatible = "qcom,qcs615-rpmh-clk", .data = &clk_rpmh_qcs615},

@@ -1124,6 +1124,13 @@ config REGULATOR_QCOM_RPM
 	  Qualcomm RPM as a module. The module will be named
 	  "qcom_rpm-regulator".
 
+config REGULATOR_RPMH
+	tristate "Qualcomm RPMh resource regulators for downstream device trees"
+	depends on QCOM_RPMH && QCOM_COMMAND_DB && OF
+	help
+	  Drive the per-resource VRM, ARC, XOB and PBS regulators used by
+	  Qualcomm Android boards including the Redmi K90 Pro Max.
+
 config REGULATOR_QCOM_RPMH
 	tristate "Qualcomm Technologies, Inc. RPMh regulator driver"
 	depends on QCOM_RPMH || (QCOM_RPMH=n && COMPILE_TEST)

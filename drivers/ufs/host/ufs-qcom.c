@@ -13,7 +13,9 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-qcom-ufs.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
 #include <linux/reset-controller.h>
 #include <linux/time.h>
 #include <linux/unaligned.h>
@@ -355,6 +357,9 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
 
+	if (host->is_lane_clks_enabled)
+		return 0;
+
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
 		return err;
@@ -484,6 +489,43 @@ static u32 ufs_qcom_get_hs_gear(struct ufs_hba *hba)
 	return UFS_HS_G3;
 }
 
+/* A Canoe host owns one PHY init and at most one PHY power reference. */
+static int ufs_qcom_set_phy_power(struct ufs_qcom_host *host, bool on)
+{
+	struct phy *phy = host->generic_phy;
+	int ret = 0;
+
+	if (!host->manages_phy_power)
+		return on ? phy_power_on(phy) : phy_power_off(phy);
+
+	mutex_lock(&host->phy_power_lock);
+	if (host->phy_powered != on) {
+		ret = on ? phy_power_on(phy) : phy_power_off(phy);
+		if (!ret)
+			host->phy_powered = on;
+	}
+	mutex_unlock(&host->phy_power_lock);
+	return ret;
+}
+
+static int ufs_qcom_set_symbol_clks(struct ufs_qcom_host *host, bool use_phy)
+{
+	if (!host->manages_phy_power)
+		return 0;
+	if (IS_REACHABLE(CONFIG_PHY_QCOM_UFS))
+		return ufs_qcom_phy_set_symbol_clks(host->generic_phy, use_phy);
+	return -ENODEV;
+}
+
+static void ufs_qcom_exit_canoe_phy(void *data)
+{
+	struct ufs_qcom_host *host = data;
+
+	if (ufs_qcom_set_phy_power(host, false))
+		dev_err(host->hba->dev, "failed to release UFS PHY power\n");
+	phy_exit(host->generic_phy);
+}
+
 static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
@@ -507,16 +549,18 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 	if (ret)
 		return ret;
 
-	if (phy->power_count)
-		phy_power_off(phy);
-
-
-	/* phy initialization - calibrate the phy */
-	ret = phy_init(phy);
-	if (ret) {
-		dev_err(hba->dev, "%s: phy init failed, ret = %d\n",
-			__func__, ret);
-		return ret;
+	if (host->manages_phy_power) {
+		ret = ufs_qcom_set_phy_power(host, false);
+		if (ret)
+			return ret;
+	} else {
+		if (phy->power_count)
+			phy_power_off(phy);
+		ret = phy_init(phy);
+		if (ret) {
+			dev_err(hba->dev, "PHY init failed: %d\n", ret);
+			return ret;
+		}
 	}
 
 	ret = phy_set_mode_ext(phy, mode, host->phy_gear);
@@ -524,7 +568,7 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 		goto out_disable_phy;
 
 	/* power on phy - start serdes and phy's power and clocks */
-	ret = phy_power_on(phy);
+	ret = ufs_qcom_set_phy_power(host, true);
 	if (ret) {
 		dev_err(hba->dev, "%s: phy power on failed, ret = %d\n",
 			__func__, ret);
@@ -537,12 +581,21 @@ static int ufs_qcom_power_up_sequence(struct ufs_hba *hba)
 		goto out_disable_phy;
 	}
 
+	ret = ufs_qcom_set_symbol_clks(host, true);
+	if (ret)
+		goto out_disable_phy;
+
 	ufs_qcom_select_unipro_mode(host);
 
 	return 0;
 
 out_disable_phy:
-	phy_exit(phy);
+	if (host->manages_phy_power) {
+		if (ufs_qcom_set_phy_power(host, false))
+			dev_err(hba->dev, "failed to power down after PHY bring-up error\n");
+	} else {
+		phy_exit(phy);
+	}
 
 	return ret;
 }
@@ -727,17 +780,132 @@ static void ufs_qcom_device_reset_ctrl(struct ufs_hba *hba, bool asserted)
 	gpiod_set_value_cansleep(host->device_reset, asserted);
 }
 
+enum ufs_qcom_aux_supply {
+	UFS_VCCQ_PARENT,
+	UFS_VDDP_REF_CLK,
+	UFS_VCCQ_PROXY,
+	UFS_AUX_SUPPLIES,
+};
+
+#define UFS_AUX_ACTIVE (BIT(UFS_VCCQ_PARENT) | BIT(UFS_VDDP_REF_CLK))
+
+struct ufs_qcom_aux_rails {
+	struct regulator *reg[UFS_AUX_SUPPLIES];
+	unsigned int enabled;
+};
+
+/* Acquire new votes before dropping any rail shared with the device. */
+static int ufs_qcom_apply_aux_rails(struct ufs_qcom_aux_rails *rails,
+				    unsigned int wanted)
+{
+	int i, ret;
+
+	for (i = 0; i < UFS_AUX_SUPPLIES; i++) {
+		if (!rails->reg[i] || !(wanted & BIT(i)) || (rails->enabled & BIT(i)))
+			continue;
+		ret = regulator_enable(rails->reg[i]);
+		if (ret)
+			return ret;
+		rails->enabled |= BIT(i);
+	}
+
+	for (i = UFS_AUX_SUPPLIES - 1; i >= 0; i--) {
+		if ((wanted & BIT(i)) || !(rails->enabled & BIT(i)))
+			continue;
+		ret = regulator_disable(rails->reg[i]);
+		if (ret)
+			return ret;
+		rails->enabled &= ~BIT(i);
+	}
+	return 0;
+}
+
+static int ufs_qcom_set_aux_rails(struct ufs_qcom_host *host, unsigned int wanted)
+{
+	struct ufs_qcom_aux_rails *rails = host->aux_rails;
+	unsigned int previous;
+	int ret;
+
+	if (!rails)
+		return 0;
+
+	previous = rails->enabled;
+	ret = ufs_qcom_apply_aux_rails(rails, wanted);
+	if (ret && ufs_qcom_apply_aux_rails(rails, previous))
+		dev_err(host->hba->dev, "failed to restore UFS supply votes\n");
+	return ret;
+}
+
+static void ufs_qcom_put_aux_rails(void *data)
+{
+	struct ufs_qcom_host *host = data;
+
+	if (ufs_qcom_apply_aux_rails(host->aux_rails, 0))
+		dev_err(host->hba->dev, "failed to release UFS supply votes\n");
+}
+
+static int ufs_qcom_init_aux_rails(struct ufs_qcom_host *host)
+{
+	static const char * const names[UFS_AUX_SUPPLIES] = {
+		[UFS_VCCQ_PARENT] = "qcom,vccq-parent",
+		[UFS_VDDP_REF_CLK] = "qcom,vddp-ref-clk",
+		[UFS_VCCQ_PROXY] = "qcom,vccq-proxy-vote",
+	};
+	struct device *dev = host->hba->dev;
+	struct ufs_qcom_aux_rails *rails;
+	int i, ret;
+
+	rails = devm_kzalloc(dev, sizeof(*rails), GFP_KERNEL);
+	if (!rails)
+		return -ENOMEM;
+
+	for (i = 0; i < UFS_AUX_SUPPLIES; i++) {
+		char prop[48];
+		u32 load;
+
+		if (i == UFS_VCCQ_PROXY &&
+		    !of_property_present(dev->of_node, "qcom,vccq-proxy-vote-supply"))
+			continue;
+		rails->reg[i] = devm_regulator_get_optional(dev, names[i]);
+		if (IS_ERR(rails->reg[i]))
+			return dev_err_probe(dev, PTR_ERR(rails->reg[i]), "missing %s\n", names[i]);
+		snprintf(prop, sizeof(prop), "%s-max-microamp", names[i]);
+		ret = of_property_read_u32(dev->of_node, prop, &load);
+		if (ret || load > INT_MAX)
+			return dev_err_probe(dev, ret ?: -ERANGE, "invalid %s\n", prop);
+		/* The regulator core counts this load only while our handle is enabled. */
+		ret = regulator_set_load(rails->reg[i], load);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to set load on %s\n", names[i]);
+	}
+
+	host->aux_rails = rails;
+	ret = devm_add_action_or_reset(dev, ufs_qcom_put_aux_rails, host);
+	if (ret)
+		return ret;
+	return ufs_qcom_set_aux_rails(host, UFS_AUX_ACTIVE);
+}
+
 static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 	enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
+	unsigned int wanted = UFS_AUX_ACTIVE;
+	bool lanes_on = host->is_lane_clks_enabled;
+	int ret;
 
 	if (status == PRE_CHANGE)
 		return 0;
 
-	if (!ufs_qcom_is_link_active(hba))
+	if (!ufs_qcom_is_link_active(hba)) {
 		ufs_qcom_disable_lane_clks(host);
-
+		if (ufs_qcom_is_link_off(hba))
+			wanted &= ~BIT(UFS_VDDP_REF_CLK);
+		if (!ufshcd_is_ufs_dev_active(hba) && !hba->auto_bkops_enabled)
+			wanted &= ~BIT(UFS_VCCQ_PARENT);
+	}
+	if (pm_op == UFS_SHUTDOWN_PM)
+		wanted |= BIT(UFS_VCCQ_PROXY);
 
 	/* reset the connected UFS device during power down */
 	if (ufs_qcom_is_link_off(hba) && host->device_reset) {
@@ -756,18 +924,31 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 		usleep_range(10000, 11000);
 	}
 
-	return ufs_qcom_ice_suspend(host);
+	ret = ufs_qcom_ice_suspend(host);
+	if (!ret) {
+		ret = ufs_qcom_set_aux_rails(host, wanted);
+		if (ret && ufs_qcom_ice_resume(host))
+			dev_err(hba->dev, "failed to restore ICE after supply error\n");
+	}
+	if (ret && lanes_on && !host->is_lane_clks_enabled && ufs_qcom_enable_lane_clks(host))
+		dev_err(hba->dev, "failed to restore lane clocks\n");
+	return ret;
 }
 
 static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	int err;
+	unsigned int previous = host->aux_rails ? host->aux_rails->enabled : 0;
+	bool lanes_on = host->is_lane_clks_enabled;
 	u32 reg_val;
+	int err;
 
-	err = ufs_qcom_enable_lane_clks(host);
+	err = ufs_qcom_set_aux_rails(host, UFS_AUX_ACTIVE);
 	if (err)
 		return err;
+	err = ufs_qcom_enable_lane_clks(host);
+	if (err)
+		goto restore_votes;
 
 	if ((!ufs_qcom_is_link_active(hba)) &&
 	    host->hw_ver.major == 5 &&
@@ -786,7 +967,16 @@ static int ufs_qcom_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 		ufshcd_readl(hba, UFS_MEM_ICE_CFG);
 	}
 
-	return ufs_qcom_ice_resume(host);
+	err = ufs_qcom_ice_resume(host);
+	if (!err)
+		return 0;
+	if (!lanes_on)
+		ufs_qcom_disable_lane_clks(host);
+
+restore_votes:
+	if (ufs_qcom_set_aux_rails(host, previous))
+		dev_err(hba->dev, "failed to restore suspended supply votes\n");
+	return err;
 }
 
 static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
@@ -1371,7 +1561,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				 enum ufs_notify_change_status status)
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
-	struct phy *phy;
+	bool lanes_on;
 	int err;
 
 	/*
@@ -1382,7 +1572,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	if (!host)
 		return 0;
 
-	phy = host->generic_phy;
+	lanes_on = host->is_lane_clks_enabled;
 
 	switch (status) {
 	case PRE_CHANGE:
@@ -1394,6 +1584,12 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 					dev_err(hba->dev, "enable lane clks failed, ret=%d\n", err);
 					return err;
 				}
+				err = ufs_qcom_set_symbol_clks(host, true);
+				if (err) {
+					if (!lanes_on)
+						ufs_qcom_disable_lane_clks(host);
+					return err;
+				}
 			}
 		} else {
 			if (!ufs_qcom_is_link_active(hba)) {
@@ -1401,7 +1597,9 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				ufs_qcom_dev_ref_clk_ctrl(host, false);
 			}
 
-			err = phy_power_off(phy);
+			if (host->manages_phy_power && ufs_qcom_is_link_active(hba))
+				break;
+			err = ufs_qcom_set_phy_power(host, false);
 			if (err) {
 				dev_err(hba->dev, "phy power off failed, ret=%d\n", err);
 				return err;
@@ -1410,7 +1608,7 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 		break;
 	case POST_CHANGE:
 		if (on) {
-			err = phy_power_on(phy);
+			err = ufs_qcom_set_phy_power(host, true);
 			if (err) {
 				dev_err(hba->dev, "phy power on failed, ret = %d\n", err);
 				return err;
@@ -1420,8 +1618,13 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 			if (ufshcd_is_hs_mode(&hba->pwr_info))
 				ufs_qcom_dev_ref_clk_ctrl(host, true);
 		} else {
-			if (ufs_qcom_is_link_hibern8(hba))
+			if (ufs_qcom_is_link_hibern8(hba) ||
+			    (host->manages_phy_power && ufs_qcom_is_link_off(hba))) {
+				err = ufs_qcom_set_symbol_clks(host, false);
+				if (err)
+					return err;
 				ufs_qcom_disable_lane_clks(host);
+			}
 
 			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
 					    ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
@@ -1546,6 +1749,20 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
+	if (drvdata && drvdata->canoe_power) {
+		err = ufs_qcom_init_aux_rails(host);
+		if (err)
+			goto out_variant_clear;
+		mutex_init(&host->phy_power_lock);
+		err = phy_init(host->generic_phy);
+		if (err)
+			goto out_variant_clear;
+		host->manages_phy_power = true;
+		err = devm_add_action_or_reset(dev, ufs_qcom_exit_canoe_phy, host);
+		if (err)
+			goto out_variant_clear;
+	}
+
 	host->device_reset = devm_gpiod_get_optional(dev, "reset",
 						     GPIOD_OUT_HIGH);
 	if (IS_ERR(host->device_reset)) {
@@ -1579,7 +1796,9 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	if (err)
 		goto out_variant_clear;
 
-	ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
+	if (err)
+		goto out_variant_clear;
 
 	ufs_qcom_get_default_testbus_cfg(host);
 	err = ufs_qcom_testbus_config(host);
@@ -1604,8 +1823,12 @@ static void ufs_qcom_exit(struct ufs_hba *hba)
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
 	ufs_qcom_disable_lane_clks(host);
-	phy_power_off(host->generic_phy);
-	phy_exit(host->generic_phy);
+	if (host->manages_phy_power) {
+		devm_release_action(hba->dev, ufs_qcom_exit_canoe_phy, host);
+	} else {
+		phy_power_off(host->generic_phy);
+		phy_exit(host->generic_phy);
+	}
 }
 
 /**
@@ -2842,7 +3065,12 @@ static const struct ufs_qcom_drvdata ufs_qcom_sm8550_drvdata = {
 	.no_phy_retention = true,
 };
 
+static const struct ufs_qcom_drvdata ufs_qcom_canoe_drvdata = {
+	.canoe_power = true,
+};
+
 static const struct of_device_id ufs_qcom_of_match[] __maybe_unused = {
+	{ .compatible = "qcom,canoe-ufshc", .data = &ufs_qcom_canoe_drvdata },
 	{ .compatible = "qcom,ufshc" },
 	{ .compatible = "qcom,sm8550-ufshc", .data = &ufs_qcom_sm8550_drvdata },
 	{ .compatible = "qcom,sm8650-ufshc", .data = &ufs_qcom_sm8550_drvdata },

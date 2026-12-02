@@ -33,6 +33,7 @@ struct qcom_cc_driver_data {
 	const struct clk_rcg_dfs_data *dfs_rcgs;
 	size_t num_dfs_rcgs;
 	void (*clk_regs_configure)(struct device *dev, struct regmap *regmap);
+	int (*register_clk_notifiers)(struct device *dev);
 };
 
 struct qcom_cc_desc {

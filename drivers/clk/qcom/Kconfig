@@ -1430,6 +1430,14 @@ config SM_TCSRCC_8650
 	  Support for the TCSR clock controller on SM8650 devices.
 	  Say Y if you want to use peripheral devices such as SD/UFS.
 
+config SM_GCC_CANOE
+	tristate "Canoe Global Clock Controller"
+	depends on ARM64 && REGULATOR
+	select QCOM_GDSC
+	help
+	  Global clocks, resets and power domains for the Qualcomm SM8850
+	  downstream binding, including UFS host and PHY supplies.
+
 config SM_TCSRCC_CANOE
 	tristate "Canoe TCSR clock controller"
 	help

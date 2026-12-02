@@ -314,9 +314,14 @@ struct ufs_qcom_testbus {
 };
 
 struct gpio_desc;
+struct ufs_qcom_aux_rails;
 
 struct ufs_qcom_host {
 	struct phy *generic_phy;
+	struct ufs_qcom_aux_rails *aux_rails;
+	struct mutex phy_power_lock;
+	bool manages_phy_power;
+	bool phy_powered;
 	struct ufs_hba *hba;
 	struct ufs_pa_layer_attr dev_req_params;
 	struct clk_bulk_data *clks;
@@ -355,6 +360,7 @@ struct ufs_qcom_host {
 struct ufs_qcom_drvdata {
 	enum ufshcd_quirks quirks;
 	bool no_phy_retention;
+	bool canoe_power;
 };
 
 static inline u32

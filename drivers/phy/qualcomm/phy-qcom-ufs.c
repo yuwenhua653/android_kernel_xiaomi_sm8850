@@ -228,7 +228,7 @@ int ufs_qcom_phy_get_reset(struct ufs_qcom_phy *phy_common)
 	if (phy_common->ufs_reset)
 		return 0;
 
-	reset = devm_reset_control_get_exclusive_by_index(phy_common->dev, 0);
+	reset = of_reset_control_get_exclusive_by_index(phy_common->dev->of_node, 0);
 	if (IS_ERR(reset))
 		return PTR_ERR(reset);
 
@@ -704,77 +704,58 @@ void ufs_qcom_phy_save_controller_version(struct phy *generic_phy,
 }
 EXPORT_SYMBOL(ufs_qcom_phy_save_controller_version);
 
-void ufs_qcom_phy_set_src_clk_h8_enter(struct phy *generic_phy)
+/* Move the three lanes together. Keep the old parents on a failed switch. */
+int ufs_qcom_phy_set_symbol_clks(struct phy *generic_phy, bool use_phy)
 {
-	struct ufs_qcom_phy *ufs_qcom_phy = get_ufs_qcom_phy(generic_phy);
-	struct device *dev = ufs_qcom_phy->dev;
-	int err;
+	struct ufs_qcom_phy *phy = get_ufs_qcom_phy(generic_phy);
+	struct clk *mux[] = {
+		phy->rx_sym0_mux_clk, phy->rx_sym1_mux_clk, phy->tx_sym0_mux_clk,
+	};
+	struct clk *source[] = {
+		phy->rx_sym0_phy_clk, phy->rx_sym1_phy_clk, phy->tx_sym0_phy_clk,
+	};
+	struct clk *old[ARRAY_SIZE(mux)];
+	int i, ret;
 
-	if (!ufs_qcom_phy->rx_sym0_mux_clk || !ufs_qcom_phy->rx_sym1_mux_clk ||
-		!ufs_qcom_phy->tx_sym0_mux_clk || !ufs_qcom_phy->ref_clk_src)
-		return;
+	for (i = 0; i < ARRAY_SIZE(mux); i++) {
+		if (!use_phy)
+			source[i] = phy->ref_clk_src;
+		if (!mux[i] || !source[i])
+			return -ENODEV;
+		old[i] = clk_get_parent(mux[i]);
+		if (!old[i])
+			return -ENODEV;
+	}
+	for (i = 0; i < ARRAY_SIZE(mux); i++) {
+		ret = clk_set_parent(mux[i], source[i]);
+		if (ret)
+			goto restore;
+	}
+	return 0;
 
-	/*
-	 * Before entering hibernate, select xo as source of symbol
-	 * clocks according to the UFS Host Controller Hardware
-	 * Programming Guide's "Hibernate enter with power collapse".
-	 */
-	err = clk_set_parent(ufs_qcom_phy->rx_sym0_mux_clk,
-			     ufs_qcom_phy->ref_clk_src);
-	if (err)
-		dev_err_ratelimited(dev, "%s: fail rx_sym0_mux_clk %d\n",
-			__func__, err);
+restore:
+	while (i-- > 0)
+		if (clk_set_parent(mux[i], old[i]))
+			dev_err(phy->dev, "failed to restore UFS lane %d clock parent\n", i);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ufs_qcom_phy_set_symbol_clks);
 
-	err = clk_set_parent(ufs_qcom_phy->rx_sym1_mux_clk,
-			     ufs_qcom_phy->ref_clk_src);
-	if (err)
-		dev_err_ratelimited(dev, "%s: fail rx_sym1_mux_clk %d\n",
-			__func__, err);
+void ufs_qcom_phy_set_src_clk_h8_enter(struct phy *phy)
+{
+	int ret = ufs_qcom_phy_set_symbol_clks(phy, false);
 
-	err = clk_set_parent(ufs_qcom_phy->tx_sym0_mux_clk,
-			     ufs_qcom_phy->ref_clk_src);
-	if (err)
-		dev_err_ratelimited(dev, "%s: fail tx_sym0_mux_clk %d\n",
-			__func__, err);
+	if (ret && ret != -ENODEV)
+		dev_err_ratelimited(&phy->dev, "failed to park UFS symbol clocks: %d\n", ret);
 }
 EXPORT_SYMBOL(ufs_qcom_phy_set_src_clk_h8_enter);
 
-void ufs_qcom_phy_set_src_clk_h8_exit(struct phy *generic_phy)
+void ufs_qcom_phy_set_src_clk_h8_exit(struct phy *phy)
 {
-	struct ufs_qcom_phy *ufs_qcom_phy = get_ufs_qcom_phy(generic_phy);
-	struct device *dev = ufs_qcom_phy->dev;
-	int err;
+	int ret = ufs_qcom_phy_set_symbol_clks(phy, true);
 
-	if (!ufs_qcom_phy->rx_sym0_mux_clk ||
-		!ufs_qcom_phy->rx_sym1_mux_clk ||
-		!ufs_qcom_phy->tx_sym0_mux_clk ||
-		!ufs_qcom_phy->rx_sym0_phy_clk ||
-		!ufs_qcom_phy->rx_sym1_phy_clk ||
-		!ufs_qcom_phy->tx_sym0_phy_clk)
-		return;
-
-	/*
-	 * Refer to the UFS Host Controller Hardware Programming Guide's
-	 * section "Hibernate exit from power collapse". Select phy clocks
-	 * as source of the PHY symbol clocks.
-	 */
-	err = clk_set_parent(ufs_qcom_phy->rx_sym0_mux_clk,
-			     ufs_qcom_phy->rx_sym0_phy_clk);
-	if (err)
-		dev_err_ratelimited(dev, "%s: fail rx_sym0_mux_clk %d\n",
-			__func__, err);
-
-	err = clk_set_parent(ufs_qcom_phy->rx_sym1_mux_clk,
-			     ufs_qcom_phy->rx_sym1_phy_clk);
-	if (err)
-		dev_err_ratelimited(dev, "%s: fail rx_sym1_mux_clk %d\n",
-			__func__, err);
-
-	err = clk_set_parent(ufs_qcom_phy->tx_sym0_mux_clk,
-			     ufs_qcom_phy->tx_sym0_phy_clk);
-	if (err)
-		dev_err_ratelimited(dev, "%s: fail tx_sym0_mux_clk %d\n",
-			__func__, err);
+	if (ret && ret != -ENODEV)
+		dev_err_ratelimited(&phy->dev, "failed to restore UFS symbol clocks: %d\n", ret);
 }
 EXPORT_SYMBOL(ufs_qcom_phy_set_src_clk_h8_exit);
 

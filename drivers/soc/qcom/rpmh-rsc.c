@@ -965,6 +965,7 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev, struct rsc_drv *d
 	} tcs_cfg[TCS_TYPE_NR] = { { 0 } };
 	struct device_node *dn = pdev->dev.of_node;
 	u32 config, max_tcs, ncpt, offset;
+	u32 reserved = 0, type, stride;
 	int i, ret, n, st = 0;
 	struct tcs_group *tcs;
 
@@ -983,8 +984,18 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev, struct rsc_drv *d
 	ncpt = ncpt >> DRV_NCPT_SHIFT;
 
 	n = of_property_count_u32_elems(dn, "qcom,tcs-config");
-	if (n != 2 * TCS_TYPE_NR)
+	if (of_device_is_compatible(dn, "qcom,canoe-apps-rpmh-rsc")) {
+		/* Slot seven belongs to the independent DCVS fast path. */
+		if (n != 2 * (TCS_TYPE_NR + 1) ||
+		    of_property_read_u32_index(dn, "qcom,tcs-config", n - 2, &type) ||
+		    of_property_read_u32_index(dn, "qcom,tcs-config", n - 1, &reserved) ||
+		    type != FAST_PATH_TCS || reserved != 1 ||
+		    of_property_read_u32(dn, "qcom,tcs-distance", &stride) ||
+		    stride != drv->regs[RSC_DRV_TCS_OFFSET])
+			return -EINVAL;
+	} else if (n != 2 * TCS_TYPE_NR) {
 		return -EINVAL;
+	}
 
 	for (i = 0; i < TCS_TYPE_NR; i++) {
 		ret = of_property_read_u32_index(dn, "qcom,tcs-config",
@@ -1022,6 +1033,9 @@ static int rpmh_probe_tcs_config(struct platform_device *pdev, struct rsc_drv *d
 		tcs->offset = st;
 		st += tcs->num_tcs;
 	}
+
+	if (st + reserved > max_tcs)
+		return -EINVAL;
 
 	drv->num_tcs = st;
 

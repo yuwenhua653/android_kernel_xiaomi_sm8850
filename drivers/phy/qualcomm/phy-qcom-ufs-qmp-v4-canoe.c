@@ -107,6 +107,15 @@ static int ufs_qcom_phy_qmp_v4_init(struct phy *generic_phy)
 	return ufs_qcom_phy_get_reset(phy_common);
 }
 
+static int ufs_qcom_phy_qmp_v4_exit(struct phy *generic_phy)
+{
+	struct ufs_qcom_phy *phy = get_ufs_qcom_phy(generic_phy);
+
+	reset_control_put(phy->ufs_reset);
+	phy->ufs_reset = NULL;
+	return 0;
+}
+
 static
 int ufs_qcom_phy_qmp_v4_set_mode(struct phy *generic_phy,
 				   enum phy_mode mode, int submode)
@@ -291,6 +300,7 @@ static void ufs_qcom_phy_qmp_v4_dbg_register_save(struct ufs_qcom_phy *phy)
 
 static const struct phy_ops ufs_qcom_phy_qmp_v4_phy_ops = {
 	.init		= ufs_qcom_phy_qmp_v4_init,
+	.exit		= ufs_qcom_phy_qmp_v4_exit,
 	.power_on	= ufs_qcom_phy_power_on,
 	.power_off	= ufs_qcom_phy_power_off,
 	.set_mode	= ufs_qcom_phy_qmp_v4_set_mode,
