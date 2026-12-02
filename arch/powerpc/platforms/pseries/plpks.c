@@ -434,9 +434,6 @@ int plpks_signed_update_var(struct plpks_var *var, u64 flags)
 	u64 continuetoken = 0;
 	u64 timeout = 0;
 
-	if (!var)
-		return -EINVAL;
-
 	if (!var->data || var->datalen <= 0 || var->namelen > PLPKS_MAX_NAME_SIZE)
 		return -EINVAL;
 
@@ -479,7 +476,7 @@ int plpks_signed_update_var(struct plpks_var *var, u64 flags)
 
 	kfree(label);
 out:
-	kfree_sensitive(auth);
+	kfree(auth);
 
 	return rc;
 }
@@ -518,7 +515,7 @@ int plpks_write_var(struct plpks_var var)
 	rc = pseries_status_to_err(rc);
 	kfree(label);
 out:
-	kfree_sensitive(auth);
+	kfree(auth);
 
 	return rc;
 }
@@ -552,7 +549,7 @@ int plpks_remove_var(char *component, u8 varos, struct plpks_var_name vname)
 	rc = pseries_status_to_err(rc);
 	kfree(label);
 out:
-	kfree_sensitive(auth);
+	kfree(auth);
 
 	return rc;
 }
@@ -564,9 +561,6 @@ static int plpks_read_var(u8 consumer, struct plpks_var *var)
 	struct label *label = NULL;
 	u8 *output;
 	int rc;
-
-	if (!var)
-		return -EINVAL;
 
 	if (var->namelen > PLPKS_MAX_NAME_SIZE)
 		return -EINVAL;
@@ -599,27 +593,28 @@ static int plpks_read_var(u8 consumer, struct plpks_var *var)
 				 virt_to_phys(var->name), var->namelen, virt_to_phys(output),
 				 maxobjsize);
 
+
 	if (rc != H_SUCCESS) {
 		rc = pseries_status_to_err(rc);
-		if (rc != -EPERM || !retbuf[1])
-			goto out_free_output;
-		goto out_copy_policy;
+		goto out_free_output;
 	}
 
 	if (!var->data || var->datalen > retbuf[0])
 		var->datalen = retbuf[0];
 
+	var->policy = retbuf[1];
+
 	if (var->data)
 		memcpy(var->data, output, var->datalen);
 
-out_copy_policy:
-	var->policy = retbuf[1];
+	rc = 0;
+
 out_free_output:
-	kfree_sensitive(output);
+	kfree(output);
 out_free_label:
 	kfree(label);
 out_free_auth:
-	kfree_sensitive(auth);
+	kfree(auth);
 
 	return rc;
 }

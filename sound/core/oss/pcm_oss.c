@@ -2004,9 +2004,8 @@ static int snd_pcm_oss_set_fragment(struct snd_pcm_oss_file *pcm_oss_file, unsig
 
 static int snd_pcm_oss_nonblock(struct file * file)
 {
-	spin_lock(&file->f_lock);
+	guard(spinlock)(&file->f_lock);
 	file->f_flags |= O_NONBLOCK;
-	spin_unlock(&file->f_lock);
 	return 0;
 }
 
@@ -2966,10 +2965,8 @@ static void snd_pcm_oss_proc_read(struct snd_info_entry *entry,
 				  struct snd_info_buffer *buffer)
 {
 	struct snd_pcm_str *pstr = entry->private_data;
-	struct snd_pcm_oss_setup *setup;
-
+	struct snd_pcm_oss_setup *setup = pstr->oss.setup_list;
 	guard(mutex)(&pstr->oss.setup_mutex);
-	setup = pstr->oss.setup_list;
 	while (setup) {
 		snd_iprintf(buffer, "%s %u %u%s%s%s%s%s%s\n",
 			    setup->task_name,
@@ -3054,13 +3051,6 @@ static void snd_pcm_oss_proc_write(struct snd_info_entry *entry,
 				buffer->error = -ENOMEM;
 				return;
 			}
-			template.task_name = kstrdup(task_name, GFP_KERNEL);
-			if (!template.task_name) {
-				kfree(setup);
-				buffer->error = -ENOMEM;
-				return;
-			}
-			*setup = template;
 			if (pstr->oss.setup_list == NULL)
 				pstr->oss.setup_list = setup;
 			else {
@@ -3068,7 +3058,12 @@ static void snd_pcm_oss_proc_write(struct snd_info_entry *entry,
 				     setup1->next; setup1 = setup1->next);
 				setup1->next = setup;
 			}
-			continue;
+			template.task_name = kstrdup(task_name, GFP_KERNEL);
+			if (! template.task_name) {
+				kfree(setup);
+				buffer->error = -ENOMEM;
+				return;
+			}
 		}
 		*setup = template;
 	}
@@ -3121,16 +3116,17 @@ static inline void snd_pcm_oss_proc_done(struct snd_pcm *pcm)
  *  ENTRY functions
  */
 
-static const struct file_operations snd_pcm_oss_f_reg = {
-	.owner		=	THIS_MODULE,
-	.read		=	snd_pcm_oss_read,
-	.write		=	snd_pcm_oss_write,
-	.open		=	snd_pcm_oss_open,
-	.release	=	snd_pcm_oss_release,
-	.poll		=	snd_pcm_oss_poll,
-	.unlocked_ioctl	=	snd_pcm_oss_ioctl,
-	.compat_ioctl	=	snd_pcm_oss_ioctl_compat,
-	.mmap		=	snd_pcm_oss_mmap,
+static const struct file_operations snd_pcm_oss_f_reg =
+{
+	.owner =	THIS_MODULE,
+	.read =		snd_pcm_oss_read,
+	.write =	snd_pcm_oss_write,
+	.open =		snd_pcm_oss_open,
+	.release =	snd_pcm_oss_release,
+	.poll =		snd_pcm_oss_poll,
+	.unlocked_ioctl =	snd_pcm_oss_ioctl,
+	.compat_ioctl =	snd_pcm_oss_ioctl_compat,
+	.mmap =		snd_pcm_oss_mmap,
 };
 
 static void register_oss_dsp(struct snd_pcm *pcm, int index)

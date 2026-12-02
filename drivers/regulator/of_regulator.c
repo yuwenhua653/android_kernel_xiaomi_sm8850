@@ -125,6 +125,9 @@ static int of_get_regulation_constraints(struct device *dev,
 	if (constraints->min_uA != constraints->max_uA)
 		constraints->valid_ops_mask |= REGULATOR_CHANGE_CURRENT;
 
+	if (!of_property_read_u32(np, "regulator-power-budget-milliwatt", &pval))
+		constraints->pw_budget_mW = pval;
+
 	constraints->boot_on = of_property_read_bool(np, "regulator-boot-on");
 	constraints->always_on = of_property_read_bool(np, "regulator-always-on");
 	if (!constraints->always_on) /* status change should be possible. */
@@ -175,7 +178,7 @@ static int of_get_regulation_constraints(struct device *dev,
 	if (!ret)
 		constraints->enable_time = pval;
 
-	ret = of_property_read_u32(np, "regulator-uv-survival-time-ms", &pval);
+	ret = of_property_read_u32(np, "regulator-uv-less-critical-window-ms", &pval);
 	if (!ret)
 		constraints->uv_less_critical_window_ms = pval;
 	else
@@ -680,8 +683,8 @@ struct regulator_dev *of_regulator_dev_lookup(struct device *dev, struct device_
 	return ERR_PTR(-ENODEV);
 }
 
-static struct regulator *_of_regulator_get(struct device *dev, struct device_node *node,
-					   const char *id, enum regulator_get_type get_type)
+struct regulator *_of_regulator_get(struct device *dev, struct device_node *node,
+				    const char *id, enum regulator_get_type get_type)
 {
 	struct regulator_dev *r;
 	int ret;
@@ -693,6 +696,27 @@ static struct regulator *_of_regulator_get(struct device *dev, struct device_nod
 	r = of_regulator_dev_lookup(dev, node, id);
 	return _regulator_get_common(r, dev, id, get_type);
 }
+
+/**
+ * of_regulator_get - get regulator via device tree lookup
+ * @dev: device used for dev_printk() messages
+ * @node: device node for regulator "consumer"
+ * @id: Supply name
+ *
+ * Return: pointer to struct regulator corresponding to the regulator producer,
+ *	   or PTR_ERR() encoded error number.
+ *
+ * This is intended for use by consumers that want to get a regulator
+ * supply directly from a device node. This will _not_ consider supply
+ * aliases. See regulator_dev_lookup().
+ */
+struct regulator *of_regulator_get(struct device *dev,
+					    struct device_node *node,
+					    const char *id)
+{
+	return _of_regulator_get(dev, node, id, NORMAL_GET);
+}
+EXPORT_SYMBOL_GPL(of_regulator_get);
 
 /**
  * of_regulator_get_optional - get optional regulator via device tree lookup
@@ -911,15 +935,15 @@ static int is_supply_name(const char *name)
 int of_regulator_bulk_get_all(struct device *dev, struct device_node *np,
 			      struct regulator_bulk_data **consumers)
 {
-	int num_consumers = 0, names_len = 0;
+	int num_consumers = 0;
 	struct regulator *tmp;
 	struct regulator_bulk_data *_consumers = NULL;
 	struct property *prop;
-	char *names;
 	int i, n = 0, ret;
+	char name[64];
 
 	/*
-	 * first pass: get numbers of xxx-supply and the room their names take
+	 * first pass: get numbers of xxx-supply
 	 * second pass: fill consumers
 	 */
 restart:
@@ -929,19 +953,16 @@ restart:
 			continue;
 		if (!_consumers) {
 			num_consumers++;
-			names_len += i + 1;
 			continue;
 		} else {
-			memcpy(names, prop->name, i);
-			names[i] = '\0';
-			tmp = regulator_get(dev, names);
+			memcpy(name, prop->name, i);
+			name[i] = '\0';
+			tmp = regulator_get(dev, name);
 			if (IS_ERR(tmp)) {
 				ret = PTR_ERR(tmp);
 				goto error;
 			}
-			_consumers[n].supply = names;
 			_consumers[n].consumer = tmp;
-			names += i + 1;
 			n++;
 			continue;
 		}
@@ -952,16 +973,11 @@ restart:
 	}
 	if (num_consumers == 0)
 		return 0;
-	/*
-	 * The supply names are kept in the same allocation as the array, so
-	 * that they share its lifetime and the caller has nothing extra to
-	 * free.
-	 */
-	_consumers = kzalloc(size_add(size_mul(num_consumers, sizeof(*_consumers)),
-				      names_len), GFP_KERNEL);
+	_consumers = kmalloc_array(num_consumers,
+				   sizeof(struct regulator_bulk_data),
+				   GFP_KERNEL);
 	if (!_consumers)
 		return -ENOMEM;
-	names = (char *)(_consumers + num_consumers);
 	goto restart;
 
 error:

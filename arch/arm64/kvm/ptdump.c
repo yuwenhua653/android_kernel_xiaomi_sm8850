@@ -35,13 +35,13 @@ static const struct ptdump_prot_bits stage2_pte_bits[] = {
 		.set	= " ",
 		.clear	= "F",
 	}, {
-		.mask	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R | PTE_VALID,
-		.val	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R | PTE_VALID,
+		.mask	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R,
+		.val	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R,
 		.set	= "R",
 		.clear	= " ",
 	}, {
-		.mask	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W | PTE_VALID,
-		.val	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W | PTE_VALID,
+		.mask	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W,
+		.val	= KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W,
 		.set	= "W",
 		.clear	= " ",
 	}, {
@@ -50,13 +50,13 @@ static const struct ptdump_prot_bits stage2_pte_bits[] = {
 		.set	= "X",
 		.clear	= " ",
 	}, {
-		.mask	= KVM_PTE_LEAF_ATTR_LO_S2_AF | PTE_VALID,
-		.val	= KVM_PTE_LEAF_ATTR_LO_S2_AF | PTE_VALID,
+		.mask	= KVM_PTE_LEAF_ATTR_LO_S2_AF,
+		.val	= KVM_PTE_LEAF_ATTR_LO_S2_AF,
 		.set	= "AF",
 		.clear	= "  ",
 	}, {
-		.mask	= PTE_TABLE_BIT | PTE_VALID,
-		.val	= PTE_VALID,
+		.mask	= PMD_TYPE_MASK,
+		.val	= PMD_TYPE_SECT,
 		.set	= "BLK",
 		.clear	= "   ",
 	}, {
@@ -69,6 +69,11 @@ static const struct ptdump_prot_bits stage2_pte_bits[] = {
 		.val	= KVM_PGTABLE_PROT_SW1 | PTE_VALID,
 		.set	= "SW1",
 		.clear	= "   ",
+	}, {
+		.mask	= KVM_INVALID_PTE_MMIO_NOTE | PTE_VALID,
+		.val	= KVM_INVALID_PTE_MMIO_NOTE,
+		.set	= "MMIO-GUARD",
+		.clear	= "          ",
 	},
 };
 
@@ -108,45 +113,26 @@ static int kvm_ptdump_build_levels(struct ptdump_pg_level *level, u32 start_lvl)
 
 #define PKVM_HANDLE(kvm) ((kvm) != NULL ? (kvm)->arch.pkvm.handle : 0)
 
-static int ptdump_get_info(struct kvm *kvm, u32 *ia_bits, s8 *start_level)
+static u32 ptdump_get_ranges(struct kvm *kvm)
 {
-	long range, level;
+	if (!is_protected_kvm_enabled())
+		return kvm->arch.mmu.pgt->ia_bits;
+	return kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm), PKVM_PTDUMP_GET_RANGE);
+}
 
-	if (is_protected_kvm_enabled()) {
-		range = kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm),
-					 PKVM_PTDUMP_GET_RANGE);
-		if (range < 0)
-			return range;
-		level = kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm),
-					 PKVM_PTDUMP_GET_LEVEL);
-		if (level < 0)
-			return level;
-		*ia_bits = range;
-		*start_level = level;
-		return 0;
-	}
-
-	if (!kvm)
-		return -ENOENT;
-
-	guard(read_lock)(&kvm->mmu_lock);
-	if (!kvm->arch.mmu.pgt)
-		return -ENOENT;
-	*ia_bits = kvm->arch.mmu.pgt->ia_bits;
-	*start_level = kvm->arch.mmu.pgt->start_level;
-	return 0;
+static s8 ptdump_get_level(struct kvm *kvm)
+{
+	if (!is_protected_kvm_enabled())
+		return kvm->arch.mmu.pgt->start_level;
+	return kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm), PKVM_PTDUMP_GET_LEVEL);
 }
 
 static struct kvm_ptdump_guest_state *kvm_ptdump_parser_create(struct kvm *kvm)
 {
 	struct kvm_ptdump_guest_state *st;
 	int ret;
-	u32 ia_bits;
-	s8 start_level;
-
-	ret = ptdump_get_info(kvm, &ia_bits, &start_level);
-	if (ret)
-		return ERR_PTR(ret);
+	u32 ia_bits = ptdump_get_ranges(kvm);
+	s8 start_level = ptdump_get_level(kvm);
 
 	st = kzalloc(sizeof(struct kvm_ptdump_guest_state), GFP_KERNEL_ACCOUNT);
 	if (!st)
@@ -189,11 +175,9 @@ static int kvm_ptdump_guest_show(struct seq_file *m, void *unused)
 
 	parser_state->seq = m;
 
-	guard(write_lock)(&kvm->mmu_lock);
-	if (!mmu->pgt)
-		return 0;
-
+	write_lock(&kvm->mmu_lock);
 	ret = kvm_pgtable_walk(mmu->pgt, 0, BIT(mmu->pgt->ia_bits), &walker);
+	write_unlock(&kvm->mmu_lock);
 
 	return ret;
 }
@@ -244,12 +228,8 @@ static const struct file_operations kvm_ptdump_guest_fops = {
 static int kvm_pgtable_range_show(struct seq_file *m, void *unused)
 {
 	struct kvm *kvm = m->private;
-	u32 ia_bits;
-	s8 start_level;
-	int ret = ptdump_get_info(kvm, &ia_bits, &start_level);
+	u32 ia_bits = ptdump_get_ranges(kvm);
 
-	if (ret)
-		return ret;
 	seq_printf(m, "%2u\n", ia_bits);
 	return 0;
 }
@@ -257,12 +237,8 @@ static int kvm_pgtable_range_show(struct seq_file *m, void *unused)
 static int kvm_pgtable_levels_show(struct seq_file *m, void *unused)
 {
 	struct kvm *kvm = m->private;
-	u32 ia_bits;
-	s8 start_level;
-	int ret = ptdump_get_info(kvm, &ia_bits, &start_level);
+	s8 start_level = ptdump_get_level(kvm);
 
-	if (ret)
-		return ret;
 	seq_printf(m, "%1d\n", KVM_PGTABLE_MAX_LEVELS - start_level);
 	return 0;
 }
@@ -358,14 +334,19 @@ static void pkvm_ptdump_free_pages(struct pkvm_ptdump_log_hdr *log_pages)
 	} while (log_pfn != INVALID_PTDUMP_PFN);
 }
 
-static u64 pkvm_ptdump_unpack_pte(struct pkvm_ptdump_log *log)
+static u64 pkvm_ptdump_unpack_pte(struct pkvm_ptdump_log *log, bool is_guest)
 {
-	return FIELD_PREP(KVM_PTE_VALID, log->valid) |
+	u64 pte_attr = FIELD_PREP(KVM_PTE_VALID, log->valid) |
 		FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S2_S2AP_R, log->r) |
 		FIELD_PREP(KVM_PTE_LEAF_ATTR_LO_S2_S2AP_W, log->w) |
 		FIELD_PREP(KVM_PTE_LEAF_ATTR_HI_S2_XN, log->xn) |
 		FIELD_PREP(KVM_PTE_TYPE, log->table) |
 		FIELD_PREP(KVM_PGTABLE_PROT_SW0 | KVM_PGTABLE_PROT_SW1, log->page_state);
+
+	if (is_guest)
+		pte_attr |= FIELD_PREP(KVM_INVALID_PTE_MMIO_NOTE, log->mmio_guard);
+
+	return pte_attr;
 }
 
 static int pkvm_ptdump_show(struct seq_file *m, void *unused)
@@ -378,14 +359,15 @@ static int pkvm_ptdump_show(struct seq_file *m, void *unused)
 	struct pkvm_ptdump_log *log = NULL;
 	struct pkvm_ptdump_log_hdr *it;
 	size_t num_pages;
+	u64 pte;
 
 	parser_state->seq = m;
 	parser_state->level = -1;
 	parser_state->start_address = 0;
 
 retry_dump:
-	ret = kvm_call_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm),
-				PKVM_PTDUMP_WALK_RANGE, st->log_pages);
+	ret = kvm_call_refill_hyp_nvhe(__pkvm_ptdump, PKVM_HANDLE(kvm),
+				       PKVM_PTDUMP_WALK_RANGE, st->log_pages);
 	if (ret == -ENOMEM) {
 		ret = pkvm_ptdump_alloc_page(&st->log_pages, &num_pages);
 		if (ret)
@@ -404,8 +386,8 @@ retry_dump:
 	for (;;) {
 		for (i = 0; i < it->w_index; i += sizeof(struct pkvm_ptdump_log)) {
 			log = (void *)it + sizeof(struct pkvm_ptdump_log_hdr) + i;
-			note_page(pt_st, ((unsigned long)log->pfn) << PAGE_SHIFT, log->level,
-				  pkvm_ptdump_unpack_pte(log));
+			pte = pkvm_ptdump_unpack_pte(log, !!kvm);
+			note_page(pt_st, ((unsigned long)log->pfn) << PAGE_SHIFT, log->level, pte);
 		}
 
 		if (it->pfn_next == INVALID_PTDUMP_PFN)

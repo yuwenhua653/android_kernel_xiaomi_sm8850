@@ -60,28 +60,22 @@ int hp_get_password_instance_for_type(const char *name)
 	return -EINVAL;
 }
 
-static int validate_password_input(int instance_id, const char *buf,
-				   bool is_current)
+static int validate_password_input(int instance_id, const char *buf)
 {
 	int length;
 	struct password_data *password_data = &bioscfg_drv.password_data[instance_id];
 
 	length = strlen(buf);
-	if (length > 0 && buf[length - 1] == '\n')
+	if (buf[length - 1] == '\n')
 		length--;
 
-	/* An empty current_password clears the session password */
-	if (is_current && !length)
-		return 0;
-
 	if (length > MAX_PASSWD_SIZE)
-		return -E2BIG;
+		return INVALID_BIOS_AUTH;
 
 	if (password_data->min_password_length > length ||
 	    password_data->max_password_length < length)
-		return -E2BIG;
-
-	return 0;
+		return INVALID_BIOS_AUTH;
+	return SUCCESS;
 }
 
 ATTRIBUTE_N_PROPERTY_SHOW(is_enabled, password);
@@ -102,7 +96,7 @@ static int store_password_instance(struct kobject *kobj, const char *buf,
 		id = get_password_instance_id(kobj);
 
 		if (id >= 0)
-			ret = validate_password_input(id, buf_cp, is_current);
+			ret = validate_password_input(id, buf_cp);
 	}
 
 	if (!ret) {
@@ -129,7 +123,7 @@ static ssize_t new_password_store(struct kobject *kobj,
 				  struct kobj_attribute *attr,
 				  const char *buf, size_t count)
 {
-	return store_password_instance(kobj, buf, count, false);
+	return store_password_instance(kobj, buf, count, true);
 }
 
 static struct kobj_attribute password_new_password = __ATTR_WO(new_password);
@@ -327,8 +321,6 @@ static int hp_populate_password_elements_from_package(union acpi_object *passwor
 				str_value = NULL;
 
 			}
-			if (size)
-				elem += size - 1;
 			break;
 		case SECURITY_LEVEL:
 			password_data->common.security_level = int_value;
@@ -359,11 +351,6 @@ static int hp_populate_password_elements_from_package(union acpi_object *passwor
 		case PSWD_ENCODINGS:
 			size = min_t(u32, password_data->encodings_size, MAX_ENCODINGS_SIZE);
 			for (pos_values = 0; pos_values < size; pos_values++) {
-				if (elem + pos_values >= password_obj_count) {
-					pr_err("Error elem-objects package is too small\n");
-					return -EINVAL;
-				}
-
 				ret = hp_convert_hexstr_to_str(password_obj[elem + pos_values].string.pointer,
 							       password_obj[elem + pos_values].string.length,
 							       &str_value, &value_len);
@@ -375,8 +362,6 @@ static int hp_populate_password_elements_from_package(union acpi_object *passwor
 				str_value = NULL;
 
 			}
-			if (size)
-				elem += size - 1;
 			break;
 		case PSWD_IS_SET:
 			password_data->is_enabled = int_value;
@@ -400,12 +385,10 @@ exit_package:
  *	Populate all properties for an instance under password attribute
  *
  * @password_obj: ACPI object with password data
- * @password_obj_count: Number of elements in @password_obj
  * @instance_id: The instance to enumerate
  * @attr_name_kobj: The parent kernel object
  */
-int hp_populate_password_package_data(union acpi_object *password_obj, int password_obj_count,
-				      int instance_id,
+int hp_populate_password_package_data(union acpi_object *password_obj, int instance_id,
 				      struct kobject *attr_name_kobj)
 {
 	struct password_data *password_data = &bioscfg_drv.password_data[instance_id];
@@ -413,7 +396,7 @@ int hp_populate_password_package_data(union acpi_object *password_obj, int passw
 	password_data->attr_name_kobj = attr_name_kobj;
 
 	hp_populate_password_elements_from_package(password_obj,
-						   password_obj_count,
+						   password_obj->package.count,
 						   instance_id);
 
 	hp_friendly_user_name_update(password_data->common.path,
@@ -553,14 +536,9 @@ void hp_exit_password_attributes(void)
 		struct kobject *attr_name_kobj =
 			bioscfg_drv.password_data[instance_id].attr_name_kobj;
 
-		if (attr_name_kobj) {
-			if (!strcmp(attr_name_kobj->name, SETUP_PASSWD))
-				sysfs_remove_group(attr_name_kobj,
-						   &password_attr_group);
-			else
-				sysfs_remove_group(attr_name_kobj,
-						   &password_attr_group);
-		}
+		if (attr_name_kobj)
+			sysfs_remove_group(attr_name_kobj,
+					   &password_attr_group);
 	}
 	bioscfg_drv.password_instances_count = 0;
 	kfree(bioscfg_drv.password_data);

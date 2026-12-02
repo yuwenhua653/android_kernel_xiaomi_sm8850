@@ -69,7 +69,7 @@ static const struct of_device_id tegra_fuse_match[] = {
 #ifdef CONFIG_ARCH_TEGRA_234_SOC
 	{ .compatible = "nvidia,tegra234-efuse", .data = &tegra234_fuse_soc },
 #endif
-#if defined(CONFIG_ARCH_TEGRA_194_SOC) || defined(CONFIG_ARCH_TEGRA_234_SOC)
+#ifdef CONFIG_ARCH_TEGRA_194_SOC
 	{ .compatible = "nvidia,tegra194-efuse", .data = &tegra194_fuse_soc },
 #endif
 #ifdef CONFIG_ARCH_TEGRA_186_SOC
@@ -182,6 +182,10 @@ static int tegra_fuse_probe(struct platform_device *pdev)
 		}
 
 		fuse->soc->init(fuse);
+
+		err = tegra_fuse_add_lookups(fuse);
+		if (err)
+			return dev_err_probe(&pdev->dev, err, "failed to add FUSE lookups\n");
 	}
 
 	fuse->clk = devm_clk_get_optional(&pdev->dev, "fuse");
@@ -226,10 +230,6 @@ static int tegra_fuse_probe(struct platform_device *pdev)
 			err);
 		return err;
 	}
-
-	err = tegra_fuse_add_lookups(fuse);
-	if (err)
-		return dev_err_probe(&pdev->dev, err, "failed to add FUSE lookups\n");
 
 	fuse->rst = devm_reset_control_get_optional(&pdev->dev, "fuse");
 	if (IS_ERR(fuse->rst))
@@ -473,7 +473,7 @@ static int __init tegra_init_fuse(void)
 	const struct of_device_id *match;
 	struct device_node *np;
 	struct resource regs;
-	int err = 0;
+	int err;
 
 	tegra_init_apbmisc();
 
@@ -565,6 +565,10 @@ static int __init tegra_init_fuse(void)
 	fuse->soc->init(fuse);
 
 	tegra_fuse_print_sku_info(&tegra_sku_info);
+
+	err = tegra_fuse_add_lookups(fuse);
+	if (err)
+		pr_err("failed to add FUSE lookups\n");
 
 	return err;
 }

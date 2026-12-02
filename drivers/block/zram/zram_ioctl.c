@@ -85,7 +85,33 @@ static int zram_process_walker(pmd_t *pmd, unsigned long start,
 		if (!is_swap_pte(pte))
 			continue;
 
+		/*
+		 * We hold pte_offset_map_lock() to take an atomic snapshot of
+		 * the PTE into a local variable. Once we release the lock via
+		 * pte_unmap_unlock(), the actual page table entry may change
+		 * immediately (e.g., the process exits or drops the page).
+		 *
+		 * This means our local 'pte' variable might technically
+		 * contain stale data while we continue to process it. However,
+		 * this is safe because:
+		 *
+		 * 1. If the page was modified (touched, freed or overwritten),
+		 *    it will clear the ZRAM_PP_SLOT flag for that entry.
+		 * 2. We rely on the ZRAM_PP_SLOT flag as a gatekeeper:
+		 * - scan_slots_for_writeback() checks this flag before marking
+		 *   a slot for writeback.
+		 * - zram_writeback_slots() performs a double-check of this
+		 *   flag just before writing.
+		 * 3. zram->pp_in_progress also ensures the ZRAM_PP_SLOT flag
+		 *    won't be set again since we don't allow concurrent
+		 *    post-processing.
+		 *
+		 * Therefore, even if the PTE changes and our local variable is
+		 * stale, the missing ZRAM_PP_SLOT flag will prevent us from
+		 * writing back invalid or freed data.
+		 */
 		entry = pte_to_swp_entry(pte);
+
 		if (unlikely(non_swap_entry(entry)))
 			continue;
 
@@ -262,7 +288,6 @@ static int zram_ioctl_process_prefetch(struct zram *zram,
 	struct zram_android_ioc_process_prefetch *ioc_prefetch)
 {
 	struct zram_pp_ctl *pp_ctl = NULL;
-	u64 read_bytes = 0;
 	int ret;
 
 	/* Require CAP_SYS_NICE for influencing process performance. */
@@ -295,58 +320,11 @@ static int zram_ioctl_process_prefetch(struct zram *zram,
 	ret = zram_ioctl_process_scan(zram, ZRAM_ANDROID_IOC_PROCESS_PREFETCH,
 				      ioc_prefetch->pidfd, NULL, pp_ctl);
 	if (!ret)
-		ret = zram_prefetch_slots(zram, pp_ctl, &read_bytes);
-
-	ioc_prefetch->read_bytes = read_bytes;
+		ret = zram_prefetch_slots(zram, pp_ctl);
 
 	release_pp_ctl(zram, pp_ctl);
 clear_pp_in_progress:
 	atomic_set(&zram->pp_in_progress, 0);
-	return ret;
-}
-
-/*
- * struct zram_android_ioc_process_prefetch is extensible: its user size is
- * taken from _IOC_SIZE(cmd), so the legacy _IOW cmd and any newer/older
- * _IOWR cmd share the same handler.
- */
-static int zram_ioctl_process_prefetch_user(struct zram *zram,
-	unsigned int cmd, void __user *argp)
-{
-	struct zram_android_ioc_process_prefetch kprefetch;
-	size_t usize = _IOC_SIZE(cmd);
-	int ret;
-
-	BUILD_BUG_ON(offsetofend(struct zram_android_ioc_process_prefetch,
-				 pidfd) !=
-		     ZRAM_ANDROID_IOC_PROCESS_PREFETCH_SIZE_VER0);
-	BUILD_BUG_ON(offsetofend(struct zram_android_ioc_process_prefetch,
-				 read_bytes) !=
-		     ZRAM_ANDROID_IOC_PROCESS_PREFETCH_SIZE_VER1);
-	BUILD_BUG_ON(sizeof(kprefetch) !=
-		     ZRAM_ANDROID_IOC_PROCESS_PREFETCH_SIZE_VER1);
-
-	if (!(_IOC_DIR(cmd) & _IOC_WRITE) ||
-	    usize < ZRAM_ANDROID_IOC_PROCESS_PREFETCH_SIZE_VER0)
-		return -ENOTTY;
-
-	ret = copy_struct_from_user(&kprefetch, sizeof(kprefetch), argp,
-				    usize);
-	if (ret)
-		return ret;
-
-	if (kprefetch.flags)
-		return -EINVAL;
-
-	kprefetch.size = sizeof(kprefetch);
-	kprefetch.read_bytes = 0;
-
-	ret = zram_ioctl_process_prefetch(zram, &kprefetch);
-
-	if ((_IOC_DIR(cmd) & _IOC_READ) &&
-	    copy_to_user(argp, &kprefetch, min(usize, sizeof(kprefetch))))
-		ret = -EFAULT;
-
 	return ret;
 }
 
@@ -367,9 +345,13 @@ int zram_ioctl(struct block_device *bdev, blk_mode_t mode,
 
 		if (copy_to_user(argp, &prwb, sizeof(prwb)))
 			ret = -EFAULT;
-	} else if (_IOC_TYPE(cmd) == ZRAM_ANDROID_IOC_MAGIC &&
-		   _IOC_NR(cmd) == _IOC_NR(ZRAM_ANDROID_IOC_PROCESS_PREFETCH)) {
-		ret = zram_ioctl_process_prefetch_user(zram, cmd, argp);
+	} else if (cmd == ZRAM_ANDROID_IOC_PROCESS_PREFETCH) {
+		struct zram_android_ioc_process_prefetch ioc_prefetch;
+
+		if (copy_from_user(&ioc_prefetch, argp, sizeof(ioc_prefetch)))
+			return -EFAULT;
+
+		ret = zram_ioctl_process_prefetch(zram, &ioc_prefetch);
 	} else if (cmd == ZRAM_ANDROID_IOC_PROCESS_WRITEBACK) {
 		/* Legacy: map to unlimited process_range_writeback */
 		struct zram_android_ioc_data ioc_data;

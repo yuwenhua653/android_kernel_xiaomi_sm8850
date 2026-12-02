@@ -996,11 +996,8 @@ static int spi_qup_init_dma(struct spi_controller *host, resource_size_t base)
 
 err:
 	dma_release_channel(host->dma_tx);
-	host->dma_tx = NULL;
 err_tx:
 	dma_release_channel(host->dma_rx);
-	host->dma_rx = NULL;
-
 	return ret;
 }
 
@@ -1373,7 +1370,7 @@ static struct platform_driver spi_qup_driver = {
 		.of_match_table = spi_qup_dt_match,
 	},
 	.probe = spi_qup_probe,
-	.remove_new = spi_qup_remove,
+	.remove = spi_qup_remove,
 };
 module_platform_driver(spi_qup_driver);
 

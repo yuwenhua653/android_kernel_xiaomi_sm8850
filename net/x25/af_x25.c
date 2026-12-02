@@ -359,10 +359,9 @@ static void __x25_destroy_socket(struct sock *);
  */
 static void x25_destroy_timer(struct timer_list *t)
 {
-	struct sock *sk = from_timer(sk, t, sk_timer);
+	struct sock *sk = timer_container_of(sk, t, sk_timer);
 
 	x25_destroy_socket_from_timer(sk);
-	sock_put(sk);
 }
 
 /*
@@ -398,8 +397,9 @@ static void __x25_destroy_socket(struct sock *sk)
 
 	if (sk_has_allocations(sk)) {
 		/* Defer: outstanding buffers */
+		sk->sk_timer.expires  = jiffies + 10 * HZ;
 		sk->sk_timer.function = x25_destroy_timer;
-		sk_reset_timer(sk, &sk->sk_timer, jiffies + 10 * HZ);
+		add_timer(&sk->sk_timer);
 	} else {
 		/* drop last reference so sock_put will free */
 		__sock_put(sk);
@@ -891,7 +891,7 @@ static int x25_accept(struct socket *sock, struct socket *newsock,
 	if (sk->sk_state != TCP_LISTEN)
 		goto out2;
 
-	rc = x25_wait_for_data(sk, sk->sk_rcvtimeo);
+	rc = x25_wait_for_data(sk, READ_ONCE(sk->sk_rcvtimeo));
 	if (rc)
 		goto out2;
 	skb = skb_dequeue(&sk->sk_receive_queue);
@@ -1772,19 +1772,15 @@ void x25_kill_by_neigh(struct x25_neigh *nb)
 {
 	struct sock *s;
 
-again:
 	write_lock_bh(&x25_list_lock);
 
 	sk_for_each(s, &x25_list) {
 		if (x25_sk(s)->neighbour == nb) {
-			sock_hold(s);
 			write_unlock_bh(&x25_list_lock);
 			lock_sock(s);
-			if (x25_sk(s)->neighbour == nb)
-				x25_disconnect(s, ENETUNREACH, 0, 0);
+			x25_disconnect(s, ENETUNREACH, 0, 0);
 			release_sock(s);
-			sock_put(s);
-			goto again;
+			write_lock_bh(&x25_list_lock);
 		}
 	}
 	write_unlock_bh(&x25_list_lock);

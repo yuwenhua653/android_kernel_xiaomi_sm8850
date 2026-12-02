@@ -1,8 +1,4 @@
 # SPDX-License-Identifier: GPL-2.0
-# Prefer the sibling Qualcomm device-tree repository when it is present.
-ifneq ($(wildcard $(src)/vendor/Makefile),)
-subdir-y += vendor
-else
 subdir-y += actions
 subdir-y += airoha
 subdir-y += allwinner
@@ -13,9 +9,12 @@ subdir-y += amlogic
 subdir-y += apm
 subdir-y += apple
 subdir-y += arm
+subdir-y += axiado
 subdir-y += bitmain
+subdir-y += blaize
 subdir-y += broadcom
 subdir-y += cavium
+subdir-y += cix
 subdir-y += exynos
 subdir-y += freescale
 subdir-y += hisilicon
@@ -31,6 +30,7 @@ subdir-y += realtek
 subdir-y += renesas
 subdir-y += rockchip
 subdir-y += socionext
+subdir-y += sophgo
 subdir-y += sprd
 subdir-y += st
 subdir-y += synaptics
@@ -38,4 +38,3 @@ subdir-y += tesla
 subdir-y += ti
 subdir-y += toshiba
 subdir-y += xilinx
-endif

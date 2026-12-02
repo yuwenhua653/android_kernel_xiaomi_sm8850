@@ -2,7 +2,7 @@
 /*
  * V4L2 controls framework core implementation.
  *
- * Copyright (C) 2010-2021  Hans Verkuil <hverkuil-cisco@xs4all.nl>
+ * Copyright (C) 2010-2021  Hans Verkuil <hverkuil@kernel.org>
  */
 
 #include <linux/export.h>
@@ -437,9 +437,9 @@ void v4l2_ctrl_type_op_log(const struct v4l2_ctrl *ctrl)
 		pr_cont("AV1_FILM_GRAIN");
 		break;
 	case V4L2_CTRL_TYPE_RECT:
-		pr_cont("%ux%u@%dx%d",
-			ptr.p_rect->width, ptr.p_rect->height,
-			ptr.p_rect->left, ptr.p_rect->top);
+		pr_cont("(%d,%d)/%ux%u",
+			ptr.p_rect->left, ptr.p_rect->top,
+			ptr.p_rect->width, ptr.p_rect->height);
 		break;
 	default:
 		pr_cont("unknown type %d", ctrl->type);
@@ -778,30 +778,10 @@ static int validate_av1_film_grain(struct v4l2_ctrl_av1_film_grain *fg)
 	return 0;
 }
 
-static int validate_av1_tile_info(struct v4l2_av1_tile_info *t)
-{
-	/*
-	 * tile_cols and tile_rows index the per-tile descriptor arrays and
-	 * bound the tile loops in the stateless AV1 drivers; the product
-	 * bounds the total tile descriptor count.
-	 */
-	if (t->tile_cols > V4L2_AV1_MAX_TILE_COLS ||
-	    t->tile_rows > V4L2_AV1_MAX_TILE_ROWS)
-		return -EINVAL;
-
-	if ((u32)t->tile_cols * t->tile_rows > V4L2_AV1_MAX_TILE_COUNT)
-		return -EINVAL;
-
-	return 0;
-}
-
 static int validate_av1_frame(struct v4l2_ctrl_av1_frame *f)
 {
 	int ret = 0;
 
-	ret = validate_av1_tile_info(&f->tile_info);
-	if (ret)
-		return ret;
 	ret = validate_av1_quantization(&f->quantization);
 	if (ret)
 		return ret;
@@ -902,7 +882,6 @@ static int std_validate_compound(const struct v4l2_ctrl *ctrl, u32 idx,
 	struct v4l2_ctrl_h264_decode_params *p_h264_dec_params;
 	struct v4l2_ctrl_hevc_sps *p_hevc_sps;
 	struct v4l2_ctrl_hevc_pps *p_hevc_pps;
-	struct v4l2_ctrl_hevc_slice_params *p_hevc_slice_params;
 	struct v4l2_ctrl_hdr10_mastering_display *p_hdr10_mastering;
 	struct v4l2_ctrl_hevc_decode_params *p_hevc_decode_params;
 	struct v4l2_area *area;
@@ -1174,18 +1153,6 @@ static int std_validate_compound(const struct v4l2_ctrl *ctrl, u32 idx,
 
 			p_hevc_pps->flags &=
 				~V4L2_HEVC_PPS_FLAG_LOOP_FILTER_ACROSS_TILES_ENABLED;
-		} else {
-			/*
-			 * These count the entries the stateless HEVC drivers
-			 * read from column_width_minus1[] / row_height_minus1[]
-			 * and use as tile-loop bounds.
-			 */
-			if (p_hevc_pps->num_tile_columns_minus1 >=
-			    ARRAY_SIZE(p_hevc_pps->column_width_minus1))
-				return -EINVAL;
-			if (p_hevc_pps->num_tile_rows_minus1 >=
-			    ARRAY_SIZE(p_hevc_pps->row_height_minus1))
-				return -EINVAL;
 		}
 
 		if (p_hevc_pps->flags &
@@ -1204,18 +1171,6 @@ static int std_validate_compound(const struct v4l2_ctrl *ctrl, u32 idx,
 		break;
 
 	case V4L2_CTRL_TYPE_HEVC_SLICE_PARAMS:
-		p_hevc_slice_params = p;
-
-		if (p_hevc_slice_params->num_ref_idx_l0_active_minus1 >=
-		    V4L2_HEVC_DPB_ENTRIES_NUM_MAX)
-			return -EINVAL;
-
-		if (p_hevc_slice_params->slice_type != V4L2_HEVC_SLICE_TYPE_B)
-			break;
-
-		if (p_hevc_slice_params->num_ref_idx_l1_active_minus1 >=
-		    V4L2_HEVC_DPB_ENTRIES_NUM_MAX)
-			return -EINVAL;
 		break;
 
 	case V4L2_CTRL_TYPE_HDR10_CLL_INFO:
@@ -1693,14 +1648,17 @@ int v4l2_ctrl_handler_init_class(struct v4l2_ctrl_handler *hdl,
 EXPORT_SYMBOL(v4l2_ctrl_handler_init_class);
 
 /* Free all controls and control refs */
-void v4l2_ctrl_handler_free(struct v4l2_ctrl_handler *hdl)
+int v4l2_ctrl_handler_free(struct v4l2_ctrl_handler *hdl)
 {
 	struct v4l2_ctrl_ref *ref, *next_ref;
 	struct v4l2_ctrl *ctrl, *next_ctrl;
 	struct v4l2_subscribed_event *sev, *next_sev;
 
-	if (hdl == NULL || hdl->buckets == NULL)
-		return;
+	if (!hdl)
+		return 0;
+
+	if (!hdl->buckets)
+		return hdl->error;
 
 	v4l2_ctrl_handler_free_request(hdl);
 
@@ -1725,6 +1683,8 @@ void v4l2_ctrl_handler_free(struct v4l2_ctrl_handler *hdl)
 	hdl->cached = NULL;
 	mutex_unlock(hdl->lock);
 	mutex_destroy(&hdl->_lock);
+
+	return hdl->error;
 }
 EXPORT_SYMBOL(v4l2_ctrl_handler_free);
 
@@ -2426,10 +2386,7 @@ void v4l2_ctrl_cluster(unsigned ncontrols, struct v4l2_ctrl **controls)
 	int i;
 
 	/* The first control is the master control and it must not be NULL */
-	if (WARN_ON(ncontrols == 0))
-		return;
-
-	if (!controls[0])
+	if (WARN_ON(ncontrols == 0 || controls[0] == NULL))
 		return;
 
 	for (i = 0; i < ncontrols; i++) {
@@ -2451,13 +2408,8 @@ void v4l2_ctrl_auto_cluster(unsigned ncontrols, struct v4l2_ctrl **controls,
 	u32 flag = 0;
 	int i;
 
-	if (WARN_ON(ncontrols <= 1))
-		return;
-
-	if (!master)
-		return;
-
 	v4l2_ctrl_cluster(ncontrols, controls);
+	WARN_ON(ncontrols <= 1);
 	WARN_ON(manual_val < master->minimum || manual_val > master->maximum);
 	WARN_ON(set_volatile && !has_op(master, g_volatile_ctrl));
 	master->is_auto = true;

@@ -3,39 +3,36 @@
 This directory contains AutoFDO profiles for Android common kernels. These profiles are used to
 optimize kernel builds, improving performance for specific architectures and kernel versions.
 
-## kernel.afdo
+## Profile Availability
 
-The AutoFDO profile (kernel.afdo) for vmlinux is collected on kernel version 6.12.93 (
-SHA f82d63769e69a466e16c4895f07a627665651cea, build server ID ab/P138808260) using Pixel 10.
+kernel.afdo is an AArch64 kernel profile collected on kernel version 6.18.32 (
+SHA 34cb3812e87a5b125ebc50a3ff7414948af70d80, build server ID 16114748). It is updated
+regularly in [kernel.afdo](https://android.googlesource.com/kernel/common/+/refs/heads/android17-6.18/gki/aarch64/afdo/).
+
 
 ## Performance improvements
 
-The metrics below reflect the latest benchmark evaluations gathered using the 6.12.93 profile on
-Pixel 8. While a successful profile is defined by positive improvements across most benchmarks,
-results may fluctuate between updates. These variances can be driven by kernel and userspace code
-changes, the sampled nature of AutoFDO profiles, testing hardware differences, and inherent
-benchmark noise.
+The benchmark results for the `android17-6.18` kernel are currently preliminary. Pixel devices
+have not yet been fully optimized for this kernel version regarding power management, CPU
+frequency scaling, and scheduling. Consequently, these numbers can't accurately reflect the
+expected performance of a fully tuned system. We anticipate improved results as the platform
+matures.
 
-| Benchmark            | Improvement |
-| -------------------- | ----------- |
-| Boot time            | 2.5%        |
-| Cold App launch time | 3.7%        |
-| Binder-rpc           | 27.1%       |
-| Binder-addints       | 13.7%       |
-| Hwbinder             | 24.8%       |
+Benchmark results were tested on Pixel 8.
 
-Other improvements tested on past profiles:
+| Benchmark             | Improvement (Mean / Best-case)* |
+| --------------------- | ------------------------------- |
+| Boot time             | 1.6%                            |
+| Cold App launch time  | 3.3%                            |
+| Binder-rpc            | 6.7% (up to 20.7%)*             |
+| Binder-addints        | 4.1% (up to 30.6%)*             |
+| Hwbinder              | 7.1% (up to 26.0%)*             |
 
-| Benchmark             | Improvement |
-| --------------------- | ----------- |
-| Bionic (syscall_mmap) | 9.3%        |
-| Bionic (pthread)      | 2.8%        |
-| Bionic (stdio)        | 1.2%        |
-| Bionic (all)          | 1.4%        |
-
-To test a kernel prebuilt with the AutoFDO profile, navigate to [Android build server](
-https://ci.android.com/builds/branches/aosp_kernel-common-android16-6.12/grid) and download
-the kernel prebuilts under the `kernel_aarch64` target.
+\* For binder benchmarks, both the average improvement (mean_diff) and the best observed improvement
+(min_diff) are reported. The benchmark results currently exhibit variance because the 6.18 kernel
+is in an early bringup stage on Pixel test devices (where power management, CPU frequency scaling,
+and scheduler tuning are still maturing), which introduces scheduling jitter and tail latency spikes
+that affect the mean improvement despite substantial peak and median gains.
 
 ## Steps to reproduce the profile
 

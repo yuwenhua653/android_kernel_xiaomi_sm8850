@@ -720,8 +720,6 @@ static int atm_change_qos(struct atm_vcc *vcc, struct atm_qos *qos)
 static int check_tp(const struct atm_trafprm *tp)
 {
 	/* @@@ Should be merged with adjust_tp */
-	if (tp->traffic_class > ATM_ANYCLASS)
-		return -EINVAL;
 	if (!tp->traffic_class || tp->traffic_class == ATM_ANYCLASS)
 		return 0;
 	if (tp->traffic_class != ATM_UBR && !tp->min_pcr && !tp->pcr &&
@@ -760,7 +758,7 @@ int vcc_setsockopt(struct socket *sock, int level, int optname,
 		   sockptr_t optval, unsigned int optlen)
 {
 	struct atm_vcc *vcc;
-	int value;
+	unsigned long value;
 	int error;
 
 	if (__SO_LEVEL_MATCH(optname, level) && optlen != __SO_SIZE(optname))
@@ -772,10 +770,8 @@ int vcc_setsockopt(struct socket *sock, int level, int optname,
 	{
 		struct atm_qos qos;
 
-		error = copy_safe_from_sockptr(&qos, sizeof(qos), optval,
-					       optlen);
-		if (error)
-			return error;
+		if (copy_from_sockptr(&qos, optval, sizeof(qos)))
+			return -EFAULT;
 		error = check_qos(&qos);
 		if (error)
 			return error;
@@ -788,10 +784,8 @@ int vcc_setsockopt(struct socket *sock, int level, int optname,
 		return 0;
 	}
 	case SO_SETCLP:
-		error = copy_safe_from_sockptr(&value, sizeof(value), optval,
-					       optlen);
-		if (error)
-			return error;
+		if (copy_from_sockptr(&value, optval, sizeof(value)))
+			return -EFAULT;
 		if (value)
 			vcc->atm_options |= ATM_ATMOPT_CLP;
 		else
@@ -887,7 +881,7 @@ out_atmproc_exit:
 out_atmsvc_exit:
 	atmsvc_exit();
 out_atmpvc_exit:
-	atmsvc_exit();
+	atmpvc_exit();
 out_unregister_vcc_proto:
 	proto_unregister(&vcc_proto);
 	goto out;

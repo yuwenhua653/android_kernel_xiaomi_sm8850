@@ -31,12 +31,6 @@
 #define THERMAL_TEMP_INVALID	-274000
 
 struct thermal_zone_device;
-struct attribute_group;
-#if IS_ENABLED(CONFIG_MI_THERMAL_INTERFACE)
-struct device *thermal_auxiliary_device_create(const char *name, void *data,
-				const struct attribute_group **groups);
-#endif
-
 struct thermal_cooling_device;
 struct thermal_instance;
 struct thermal_debugfs;
@@ -150,6 +144,9 @@ struct thermal_cooling_device {
 
 	ANDROID_KABI_RESERVE(1);
 };
+
+DEFINE_GUARD(cooling_dev, struct thermal_cooling_device *, mutex_lock(&_T->lock),
+	     mutex_unlock(&_T->lock))
 
 /* Structure to define Thermal Zone parameters */
 struct thermal_zone_params {
@@ -303,6 +300,10 @@ static inline struct thermal_zone_device *thermal_tripless_zone_device_register(
 { return ERR_PTR(-ENODEV); }
 
 static inline void thermal_zone_device_unregister(struct thermal_zone_device *tz)
+{ }
+
+static inline void thermal_zone_device_update(struct thermal_zone_device *tz,
+					      enum thermal_notify_event event)
 { }
 
 static inline struct thermal_cooling_device *

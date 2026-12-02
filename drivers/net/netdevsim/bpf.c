@@ -150,17 +150,6 @@ int nsim_bpf_setup_tc_block_cb(enum tc_setup_type type,
 		return -EOPNOTSUPP;
 	}
 
-	/* A dev-bound program can be replayed here when a netdev joins
-	 * a shared block, after the core attach-time check has run;
-	 * enforce the device match as nfp does.
-	 */
-	if (prog && bpf_prog_is_dev_bound(prog->aux) &&
-	    !bpf_offload_dev_match(prog, ns->netdev)) {
-		NSIM_EA(cls_bpf->common.extack,
-			"program bound to a different device");
-		return -EINVAL;
-	}
-
 	if (cls_bpf->command != TC_CLSBPF_OFFLOAD)
 		return -EOPNOTSUPP;
 
@@ -313,7 +302,8 @@ static int nsim_setup_prog_checks(struct netdevsim *ns, struct netdev_bpf *bpf)
 		NSIM_EA(bpf->extack, "attempt to load offloaded prog to drv");
 		return -EINVAL;
 	}
-	if (ns->netdev->mtu > NSIM_XDP_MAX_MTU) {
+	if (bpf->prog && !bpf->prog->aux->xdp_has_frags &&
+	    ns->netdev->mtu > NSIM_XDP_MAX_MTU) {
 		NSIM_EA(bpf->extack, "MTU too large w/ XDP enabled");
 		return -EINVAL;
 	}

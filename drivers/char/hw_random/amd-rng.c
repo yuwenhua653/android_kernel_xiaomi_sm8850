@@ -80,7 +80,7 @@ static int amd_rng_read(struct hwrng *rng, void *buf, size_t max, bool wait)
 				if (timeout-- == 0)
 					return read;
 			} else {
-				return read;
+				return 0;
 			}
 		} else {
 			*data = ioread32(priv->iobase + RNGDATA);

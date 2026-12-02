@@ -133,7 +133,7 @@ static int mlx5e_dcbnl_ieee_getets(struct net_device *netdev,
 		if (err)
 			return err;
 
-		if (priv->dcbx.tc_tsa[i] == IEEE_8021QAZ_TSA_ETS &&
+		if (ets->tc_tx_bw[i] < MLX5E_MAX_BW_ALLOC &&
 		    tc_group[i] == (MLX5E_LOWEST_PRIO_GROUP + 1))
 			is_zero_bw_ets_tc = true;
 
@@ -157,13 +157,6 @@ static int mlx5e_dcbnl_ieee_getets(struct net_device *netdev,
 			priv->dcbx.tc_tsa[i] = IEEE_8021QAZ_TSA_VENDOR;
 	}
 	memcpy(ets->tc_tsa, priv->dcbx.tc_tsa, sizeof(ets->tc_tsa));
-
-	/* Report 0 for non ETS TSA */
-	for (i = 0; i < ets->ets_cap; i++) {
-		if (ets->tc_tx_bw[i] == MLX5E_MAX_BW_ALLOC &&
-		    priv->dcbx.tc_tsa[i] != IEEE_8021QAZ_TSA_ETS)
-			ets->tc_tx_bw[i] = 0;
-	}
 
 	return err;
 }
@@ -306,14 +299,6 @@ static int mlx5e_dbcnl_validate_ets(struct net_device *netdev,
 				   "Failed to validate ETS: priority value greater than max(%d)\n",
 				    MLX5E_MAX_PRIORITY);
 			return -EINVAL;
-		}
-	}
-
-	for (i = 0; i < IEEE_8021QAZ_MAX_TCS; i++) {
-		if (ets->tc_tsa[i] == IEEE_8021QAZ_TSA_CB_SHAPER) {
-			netdev_err(netdev,
-				   "Failed to validate ETS: CB Shaper is not supported\n");
-			return -EOPNOTSUPP;
 		}
 	}
 
@@ -1192,6 +1177,7 @@ static int mlx5e_set_trust_state(struct mlx5e_priv *priv, u8 trust_state)
 	bool reset = true;
 	int err;
 
+	netdev_lock(priv->netdev);
 	mutex_lock(&priv->state_lock);
 
 	new_params = priv->channels.params;
@@ -1207,6 +1193,7 @@ static int mlx5e_set_trust_state(struct mlx5e_priv *priv, u8 trust_state)
 				       &trust_state, reset);
 
 	mutex_unlock(&priv->state_lock);
+	netdev_unlock(priv->netdev);
 
 	return err;
 }

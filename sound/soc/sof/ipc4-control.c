@@ -455,8 +455,6 @@ static int sof_ipc4_bytes_put(struct snd_sof_control *scontrol,
 	struct snd_soc_component *scomp = scontrol->scomp;
 	struct snd_sof_dev *sdev = snd_soc_component_get_drvdata(scomp);
 	struct sof_abi_hdr *data = cdata->data;
-	const struct sof_abi_hdr *new_hdr =
-		(const struct sof_abi_hdr *)ucontrol->value.bytes.data;
 	size_t size;
 	int ret;
 
@@ -467,16 +465,15 @@ static int sof_ipc4_bytes_put(struct snd_sof_control *scontrol,
 		return -EINVAL;
 	}
 
-	/* Validate the new data's size, not the old one */
-	if (new_hdr->size > scontrol->max_size - sizeof(*new_hdr)) {
+	/* scontrol->max_size has been verified to be >= sizeof(struct sof_abi_hdr) */
+	if (data->size > scontrol->max_size - sizeof(*data)) {
 		dev_err_ratelimited(scomp->dev,
 				    "data size too big %u bytes max is %zu\n",
-				    new_hdr->size,
-				    scontrol->max_size - sizeof(*new_hdr));
+				    data->size, scontrol->max_size - sizeof(*data));
 		return -EINVAL;
 	}
 
-	size = new_hdr->size + sizeof(*new_hdr);
+	size = data->size + sizeof(*data);
 
 	/* copy from kcontrol */
 	memcpy(data, ucontrol->value.bytes.data, size);

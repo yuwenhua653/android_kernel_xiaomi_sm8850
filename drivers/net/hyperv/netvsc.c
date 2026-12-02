@@ -12,7 +12,6 @@
 #include <linux/sched.h>
 #include <linux/wait.h>
 #include <linux/mm.h>
-#include <linux/highmem.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/slab.h>
@@ -867,7 +866,8 @@ static void netvsc_send_completion(struct net_device *ndev,
 
 	case NVSP_MSG1_TYPE_SEND_RECV_BUF_COMPLETE:
 		if (msglen < sizeof(struct nvsp_message_header) +
-				sizeof(struct nvsp_1_message_send_receive_buffer_complete)) {
+				struct_size_t(struct nvsp_1_message_send_receive_buffer_complete,
+					      sections, 1)) {
 			netdev_err(ndev, "nvsp_msg1 length too small: %u\n",
 				   msglen);
 			return;
@@ -965,22 +965,12 @@ static void netvsc_copy_to_send_buf(struct netvsc_device *net_device,
 	}
 
 	for (i = 0; i < page_count; i++) {
-		phys_addr_t paddr = (pb[i].pfn << HV_HYP_PAGE_SHIFT) +
-				    pb[i].offset;
+		char *src = phys_to_virt(pb[i].pfn << HV_HYP_PAGE_SHIFT);
+		u32 offset = pb[i].offset;
 		u32 len = pb[i].len;
 
-		while (len) {
-			struct page *page = pfn_to_page(PHYS_PFN(paddr));
-			u32 off = offset_in_page(paddr);
-			u32 chunk = min_t(u32, len, PAGE_SIZE - off);
-			char *src = kmap_local_page(page);
-
-			memcpy(dest, src + off, chunk);
-			kunmap_local(src);
-			dest += chunk;
-			paddr += chunk;
-			len -= chunk;
-		}
+		memcpy(dest, (src + offset), len);
+		dest += len;
 	}
 
 	if (padding)

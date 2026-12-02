@@ -110,10 +110,10 @@ static int rproc_enable_iommu(struct rproc *rproc)
 		return 0;
 	}
 
-	domain = iommu_domain_alloc(dev->bus);
-	if (!domain) {
+	domain = iommu_paging_domain_alloc(dev);
+	if (IS_ERR(domain)) {
 		dev_err(dev, "can't alloc iommu domain\n");
-		return -ENOMEM;
+		return PTR_ERR(domain);
 	}
 
 	iommu_set_fault_handler(domain, rproc_iommu_fault, rproc);
@@ -700,7 +700,7 @@ static int rproc_alloc_carveout(struct rproc *rproc,
 		return -ENOMEM;
 	}
 
-	dev_dbg(dev, "carveout va %pK, dma %pad, len 0x%zx\n",
+	dev_dbg(dev, "carveout va %p, dma %pad, len 0x%zx\n",
 		va, &dma, mem->len);
 
 	if (mem->da != FW_RSC_ADDR_ANY && !rproc->domain) {
@@ -1017,55 +1017,60 @@ static rproc_handle_resource_t rproc_loading_handlers[RSC_LAST] = {
 	[RSC_VDEV] = rproc_handle_vdev,
 };
 
-struct rproc_rsc_cb_data {
-	struct rproc *rproc;
-	rproc_handle_resource_t *handlers;
-};
-
-static int rproc_handle_rsc_entry(u32 type, void *rsc, int offset,
-				  int avail, void *data)
-{
-	struct rproc_rsc_cb_data *d = data;
-	struct rproc *rproc = d->rproc;
-	struct device *dev = &rproc->dev;
-	rproc_handle_resource_t handler;
-	int ret;
-
-	dev_dbg(dev, "rsc: type %d\n", type);
-
-	if (type >= RSC_VENDOR_START && type <= RSC_VENDOR_END) {
-		ret = rproc_handle_rsc(rproc, type, rsc, offset, avail);
-		if (ret == RSC_HANDLED)
-			return 0;
-		if (ret < 0)
-			return ret;
-		dev_warn(dev, "unsupported vendor resource %d\n", type);
-		return 0;
-	}
-
-	if (type >= RSC_LAST) {
-		dev_warn(dev, "unsupported resource %d\n", type);
-		return 0;
-	}
-
-	handler = d->handlers[type];
-	if (!handler)
-		return 0;
-
-	return handler(rproc, rsc, offset, avail);
-}
-
 /* handle firmware resource entries before booting the remote processor */
 static int rproc_handle_resources(struct rproc *rproc,
 				  rproc_handle_resource_t handlers[RSC_LAST])
 {
-	struct rproc_rsc_cb_data d = { .rproc = rproc, .handlers = handlers };
+	struct device *dev = &rproc->dev;
+	rproc_handle_resource_t handler;
+	int ret = 0, i;
 
 	if (!rproc->table_ptr)
 		return 0;
 
-	return rsc_table_for_each_entry(rproc->table_ptr, rproc->table_sz,
-					&rproc->dev, rproc_handle_rsc_entry, &d);
+	for (i = 0; i < rproc->table_ptr->num; i++) {
+		int offset = rproc->table_ptr->offset[i];
+		struct fw_rsc_hdr *hdr = (void *)rproc->table_ptr + offset;
+		int avail = rproc->table_sz - offset - sizeof(*hdr);
+		void *rsc = (void *)hdr + sizeof(*hdr);
+
+		/* make sure table isn't truncated */
+		if (avail < 0) {
+			dev_err(dev, "rsc table is truncated\n");
+			return -EINVAL;
+		}
+
+		dev_dbg(dev, "rsc: type %d\n", hdr->type);
+
+		if (hdr->type >= RSC_VENDOR_START &&
+		    hdr->type <= RSC_VENDOR_END) {
+			ret = rproc_handle_rsc(rproc, hdr->type, rsc,
+					       offset + sizeof(*hdr), avail);
+			if (ret == RSC_HANDLED)
+				continue;
+			else if (ret < 0)
+				break;
+
+			dev_warn(dev, "unsupported vendor resource %d\n",
+				 hdr->type);
+			continue;
+		}
+
+		if (hdr->type >= RSC_LAST) {
+			dev_warn(dev, "unsupported resource %d\n", hdr->type);
+			continue;
+		}
+
+		handler = handlers[hdr->type];
+		if (!handler)
+			continue;
+
+		ret = handler(rproc, rsc, offset + sizeof(*hdr), avail);
+		if (ret)
+			break;
+	}
+
+	return ret;
 }
 
 static int rproc_prepare_subdevices(struct rproc *rproc)
@@ -1782,20 +1787,7 @@ static int rproc_attach_recovery(struct rproc *rproc)
 	if (ret)
 		return ret;
 
-	/* clean up all acquired resources */
-	rproc_resource_cleanup(rproc);
-
-	/* release HW resources if needed */
-	rproc_unprepare_device(rproc);
-
-	rproc_disable_iommu(rproc);
-
-	/* Free the copy of the resource table */
-	kfree(rproc->cached_table);
-	rproc->cached_table = NULL;
-	rproc->table_ptr = NULL;
-
-	return rproc_attach(rproc);
+	return __rproc_attach(rproc);
 }
 
 static int rproc_boot_recovery(struct rproc *rproc)
@@ -2000,8 +1992,7 @@ EXPORT_SYMBOL(rproc_boot);
 int rproc_shutdown(struct rproc *rproc)
 {
 	struct device *dev = &rproc->dev;
-	bool crashed;
-	int ret;
+	int ret = 0;
 
 	ret = mutex_lock_interruptible(&rproc->lock);
 	if (ret) {
@@ -2010,18 +2001,16 @@ int rproc_shutdown(struct rproc *rproc)
 	}
 
 	if (rproc->state != RPROC_RUNNING &&
-	    rproc->state != RPROC_ATTACHED &&
-	    rproc->state != RPROC_CRASHED) {
+	    rproc->state != RPROC_ATTACHED) {
 		ret = -EINVAL;
 		goto out;
 	}
-	crashed = rproc->state == RPROC_CRASHED;
 
 	/* if the remote proc is still needed, bail out */
 	if (!atomic_dec_and_test(&rproc->power))
 		goto out;
 
-	ret = rproc_stop(rproc, crashed);
+	ret = rproc_stop(rproc, false);
 	if (ret) {
 		atomic_inc(&rproc->power);
 		goto out;
@@ -2039,7 +2028,6 @@ int rproc_shutdown(struct rproc *rproc)
 	kfree(rproc->cached_table);
 	rproc->cached_table = NULL;
 	rproc->table_ptr = NULL;
-	rproc->table_sz = 0;
 out:
 	mutex_unlock(&rproc->lock);
 	return ret;
@@ -2342,7 +2330,6 @@ int rproc_add(struct rproc *rproc)
 	return 0;
 
 rproc_remove_dev:
-	cancel_work_sync(&rproc->crash_handler);
 	rproc_delete_debug_dir(rproc);
 	device_del(dev);
 rproc_remove_cdev:

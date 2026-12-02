@@ -7,6 +7,7 @@
 #include <kvm/arm_hypercalls.h>
 
 #include <nvhe/alloc.h>
+#include <nvhe/errno.h>
 #include <nvhe/iommu.h>
 #include <nvhe/mem_protect.h>
 #include <nvhe/pkvm.h>
@@ -90,8 +91,17 @@ static bool pkvm_guest_iommu_attach_dev(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exi
 	iommu_id = route.iommu;
 	sid = route.sid;
 
+	ret = kvm_iommu_alloc_domain(pviommu_drv_id, iommu_id, domain_id, KVM_IOMMU_DOMAIN_ANY_TYPE);
+	if (ret == -ENOMEM) {
+		pkvm_pviommu_hyp_req(exit_code);
+		return false;
+	} else if (ret) {
+		goto out_ret;
+	}
+
 	ret = kvm_iommu_attach_dev(iommu_id, domain_id, sid, pasid, pasid_bits, 0);
 	if (ret == -ENOMEM) {
+		WARN_ON(kvm_iommu_free_domain(domain_id));
 		/*
 		 * The driver will request memory when returning -ENOMEM, so go back to host to
 		 * fulfill the request and repeat the HVC.
@@ -99,7 +109,6 @@ static bool pkvm_guest_iommu_attach_dev(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exi
 		pkvm_pviommu_hyp_req(exit_code);
 		return false;
 	}
-
 out_ret:
 	smccc_set_retval(vcpu, ret ?  SMCCC_RET_INVALID_PARAMETER : SMCCC_RET_SUCCESS,
 			 0, 0, 0);
@@ -139,7 +148,6 @@ out_ret:
 
 static bool pkvm_guest_iommu_alloc_domain(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 {
-	int ret;
 	int domain_id = 0;
 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
 	struct pviommu_guest_domain *guest_domain;
@@ -153,13 +161,11 @@ static bool pkvm_guest_iommu_alloc_domain(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *e
 
 	guest_domain = hyp_alloc(sizeof(*guest_domain));
 	if (!guest_domain) {
-		BUG_ON(hyp_alloc_errno() != -ENOMEM);
-		req = pkvm_hyp_req_reserve(hyp_vcpu, KVM_HYP_REQ_TYPE_MEM);
+		BUG_ON(hyp_alloc_errno() != -ENOMEMHYPALLOC);
+		req = pkvm_hyp_req_reserve(hyp_vcpu, KVM_HYP_REQ_TYPE_HYP_ALLOC);
 		if (!req)
 			return false;
-		req->mem.dest = REQ_MEM_DEST_HYP_ALLOC;
 		req->mem.nr_pages = hyp_alloc_missing_donations();
-		req->mem.sz_alloc = PAGE_SIZE;
 		pkvm_pviommu_hyp_req(exit_code);
 		return false;
 	}
@@ -169,17 +175,11 @@ static bool pkvm_guest_iommu_alloc_domain(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *e
 	if (domain_id < 0)
 		goto out_unlock;
 
-	ret = kvm_iommu_alloc_domain(domain_id, KVM_IOMMU_DOMAIN_ANY_TYPE);
-	if (ret == -ENOMEM) {
-		pkvm_guest_iommu_free_id(domain_id);
-		hyp_spin_unlock(&pviommu_guest_domain_lock);
-		hyp_free(guest_domain);
-		pkvm_pviommu_hyp_req(exit_code);
-		return false;
-	} else if (ret) {
-		pkvm_guest_iommu_free_id(domain_id);
-		goto out_unlock;
-	}
+	/*
+	 * Starting from Android17-6.18 the IOMMU requires an IOMMU to alloc the domain,
+	 * which is different from the HVC interface for pvIOMMU, so we defer domain alloction
+	 * till the attach call.
+	 */
 
 	guest_domain->id = domain_id;
 	list_add_tail(&guest_domain->list, &vm->domains);
@@ -264,7 +264,8 @@ static int __smccc_prot_linux(u64 prot)
 
 static bool pkvm_guest_iommu_map(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 {
-	size_t mapped, total_mapped = 0;
+	size_t total_mapped = 0;
+	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
 	struct kvm_vcpu *vcpu = &hyp_vcpu->vcpu;
 	u64 domain = smccc_get_arg2(vcpu);
 	u64 iova = smccc_get_arg3(vcpu);
@@ -287,6 +288,7 @@ static bool pkvm_guest_iommu_map(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 	}
 
 	while (size) {
+		size_t mapped = 0;
 		size_t off;
 		size_t pinned_size;
 
@@ -312,7 +314,7 @@ static bool pkvm_guest_iommu_map(struct pkvm_hyp_vcpu *hyp_vcpu, u64 *exit_code)
 		kvm_iommu_map_pages(domain, iova, paddr,
 				    PAGE_SIZE, pinned_size / PAGE_SIZE,
 				    iommu_prot, &mapped);
-		WARN_ON(__pkvm_unuse_dma(paddr, pinned_size, hyp_vcpu));
+		WARN_ON(__pkvm_unuse_dma(paddr, pinned_size, vm));
 		if (!mapped) {
 			if (!__need_req(vcpu)) {
 				smccc_ret = SMCCC_RET_INVALID_PARAMETER;
@@ -397,12 +399,25 @@ bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 	u64 iommu_op = smccc_get_arg1(vcpu);
 	struct pkvm_hyp_vcpu *hyp_vcpu = container_of(vcpu, struct pkvm_hyp_vcpu, vcpu);
 	struct pkvm_hyp_vm *vm = pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+	int ret;
 
 	/*
 	 * Eagerly fill the vm iommu pool to avoid deadlocks from donation path while
 	 * doing IOMMU operations.
 	 */
-	refill_hyp_pool(&vm->iommu_pool, &hyp_vcpu->host_vcpu->arch.iommu_mc);
+	ret = refill_hyp_pool(&vm->iommu_pool, &hyp_vcpu->host_vcpu->arch.iommu_mc);
+	switch (ret) {
+	case 0:
+		break;
+	case -ENOMEMHOSTS2:
+		if (pkvm_request_host_s2(hyp_vcpu, exit_code, true))
+			goto out_guest_err;
+
+		return false;
+	default:
+		goto out_guest_err;
+	}
+
 	switch (iommu_op) {
 	case KVM_PVIOMMU_OP_ALLOC_DOMAIN:
 		return pkvm_guest_iommu_alloc_domain(hyp_vcpu, exit_code);
@@ -418,6 +433,7 @@ bool kvm_handle_pviommu_hvc(struct kvm_vcpu *vcpu, u64 *exit_code)
 		return pkvm_guest_iommu_unmap(hyp_vcpu, exit_code);
 	}
 
+out_guest_err:
 	smccc_set_retval(vcpu, SMCCC_RET_NOT_SUPPORTED, 0, 0, 0);
 	return true;
 }

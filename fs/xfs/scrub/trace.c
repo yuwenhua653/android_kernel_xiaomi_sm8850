@@ -20,6 +20,9 @@
 #include "xfs_dir2.h"
 #include "xfs_rmap.h"
 #include "xfs_parent.h"
+#include "xfs_metafile.h"
+#include "xfs_rtgroup.h"
+#include "xfs_trans.h"
 #include "scrub/scrub.h"
 #include "scrub/xfile.h"
 #include "scrub/xfarray.h"
@@ -39,9 +42,6 @@ xchk_btree_cur_fsbno(
 	struct xfs_btree_cur	*cur,
 	int			level)
 {
-	if (level < 0)
-		return NULLFSBLOCK;
-
 	if (level < cur->bc_nlevels && cur->bc_levels[level].bp)
 		return XFS_DADDR_TO_FSB(cur->bc_mp,
 				xfs_buf_daddr(cur->bc_levels[level].bp));
@@ -51,16 +51,6 @@ xchk_btree_cur_fsbno(
 		return XFS_INO_TO_FSB(cur->bc_mp, cur->bc_ino.ip->i_ino);
 
 	return NULLFSBLOCK;
-}
-
-static inline int
-xchk_btree_cur_ptr(
-	const struct xfs_btree_cur	*cur,
-	int				level)
-{
-	if (level >= 0 && level < cur->bc_nlevels)
-		return cur->bc_levels[level].ptr;
-	return -1;
 }
 
 /*

@@ -678,11 +678,6 @@ static void pch_request_dma(struct uart_port *port)
 	/* Get DMA's dev information */
 	dma_dev = pci_get_slot(priv->pdev->bus,
 			PCI_DEVFN(PCI_SLOT(priv->pdev->devfn), 0));
-	if (!dma_dev) {
-		dev_err(priv->port.dev, "%s: failed to get DMA device\n",
-			__func__);
-		return;
-	}
 
 	/* Set Tx DMA */
 	param = &priv->param_tx;
@@ -694,7 +689,8 @@ static void pch_request_dma(struct uart_port *port)
 	if (!chan) {
 		dev_err(priv->port.dev, "%s:dma_request_channel FAILS(Tx)\n",
 			__func__);
-		goto err_pci_get;
+		pci_dev_put(dma_dev);
+		return;
 	}
 	priv->chan_tx = chan;
 
@@ -708,25 +704,17 @@ static void pch_request_dma(struct uart_port *port)
 	if (!chan) {
 		dev_err(priv->port.dev, "%s:dma_request_channel FAILS(Rx)\n",
 			__func__);
-		goto err_req_tx;
+		dma_release_channel(priv->chan_tx);
+		priv->chan_tx = NULL;
+		pci_dev_put(dma_dev);
+		return;
 	}
 
 	/* Get Consistent memory for DMA */
 	priv->rx_buf_virt = dma_alloc_coherent(port->dev, port->fifosize,
 				    &priv->rx_buf_dma, GFP_KERNEL);
-	if (!priv->rx_buf_virt)
-		goto err_req_rx;
 	priv->chan_rx = chan;
 
-	pci_dev_put(dma_dev);
-	return;
-
-err_req_rx:
-	dma_release_channel(chan);
-err_req_tx:
-	dma_release_channel(priv->chan_tx);
-	priv->chan_tx = NULL;
-err_pci_get:
 	pci_dev_put(dma_dev);
 }
 
@@ -1527,7 +1515,6 @@ static const struct uart_ops pch_uart_ops = {
 	.startup = pch_uart_startup,
 	.shutdown = pch_uart_shutdown,
 	.set_termios = pch_uart_set_termios,
-/*	.pm		= pch_uart_pm,		Not supported yet */
 	.type = pch_uart_type,
 	.release_port = pch_uart_release_port,
 	.request_port = pch_uart_request_port,

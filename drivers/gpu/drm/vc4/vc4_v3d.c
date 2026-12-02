@@ -9,7 +9,6 @@
 #include <linux/component.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
-#include <linux/timer.h>
 
 #include "vc4_drv.h"
 #include "vc4_regs.h"
@@ -171,42 +170,46 @@ static void vc4_v3d_init_hw(struct drm_device *dev)
 	V3D_WRITE(V3D_VPMBASE, 0);
 }
 
-static int bin_slot_try_alloc(struct vc4_dev *vc4)
+int vc4_v3d_get_bin_slot(struct vc4_dev *vc4)
 {
+	struct drm_device *dev = &vc4->base;
+	unsigned long irqflags;
 	int slot;
+	uint64_t seqno = 0;
+	struct vc4_exec_info *exec;
 
-	guard(spinlock_irqsave)(&vc4->job_lock);
+	if (WARN_ON_ONCE(vc4->gen > VC4_GEN_4))
+		return -ENODEV;
 
+try_again:
+	spin_lock_irqsave(&vc4->job_lock, irqflags);
 	slot = ffs(~vc4->bin_alloc_used);
 	if (slot != 0) {
 		/* Switch from ffs() bit index to a 0-based index. */
 		slot--;
 		vc4->bin_alloc_used |= BIT(slot);
-	} else {
-		slot = -ENOMEM;
+		spin_unlock_irqrestore(&vc4->job_lock, irqflags);
+		return slot;
 	}
 
-	return slot;
-}
+	/* Couldn't find an open slot.  Wait for render to complete
+	 * and try again.
+	 */
+	exec = vc4_last_render_job(vc4);
+	if (exec)
+		seqno = exec->seqno;
+	spin_unlock_irqrestore(&vc4->job_lock, irqflags);
 
-int vc4_v3d_get_bin_slot(struct vc4_dev *vc4, long timeout)
-{
-	int slot;
-	long ret;
+	if (seqno) {
+		int ret = vc4_wait_for_seqno(dev, seqno, ~0ull, true);
 
-	if (WARN_ON_ONCE(vc4->gen > VC4_GEN_4))
-		return -ENODEV;
+		if (ret == 0)
+			goto try_again;
 
-	/* If the pool is full, wait for a job to release its slots. */
-	ret = wait_event_interruptible_timeout(vc4->job_wait_queue,
-					       (slot = bin_slot_try_alloc(vc4)) >= 0,
-					       timeout);
-	if (ret < 0)
 		return ret;
-	if (ret == 0)
-		return -ENOMEM;
+	}
 
-	return slot;
+	return -ENOMEM;
 }
 
 /*
@@ -489,17 +492,10 @@ err_put_runtime_pm:
 static void vc4_v3d_unbind(struct device *dev, struct device *master,
 			   void *data)
 {
-	struct drm_device *drm = data;
+	struct drm_device *drm = dev_get_drvdata(master);
 	struct vc4_dev *vc4 = to_vc4_dev(drm);
 
-	/* A straggler vc4_reset() re-enables the interrupt. */
-	timer_shutdown_sync(&vc4->hangcheck.timer);
-	cancel_work_sync(&vc4->hangcheck.reset_work);
-
 	vc4_irq_uninstall(drm);
-
-	/* Flush rather than cancel, so queued completions release their jobs. */
-	flush_work(&vc4->job_done_work);
 
 	/* Disable the binner's overflow memory address, so the next
 	 * driver probe (if any) doesn't try to reuse our old
@@ -539,7 +535,7 @@ const struct of_device_id vc4_v3d_dt_match[] = {
 
 struct platform_driver vc4_v3d_driver = {
 	.probe = vc4_v3d_dev_probe,
-	.remove_new = vc4_v3d_dev_remove,
+	.remove = vc4_v3d_dev_remove,
 	.driver = {
 		.name = "vc4_v3d",
 		.of_match_table = vc4_v3d_dt_match,

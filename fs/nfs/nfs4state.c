@@ -403,26 +403,6 @@ const struct cred *nfs4_get_clid_cred(struct nfs_client *clp)
 	return cred;
 }
 
-static bool
-nfs4_get_state_owner_active_locked(struct nfs4_state_owner *sp)
-{
-	struct nfs_server *server = sp->so_server;
-
-	/*
-	 * A counted state owner may dereference so_server until the final
-	 * nfs4_put_state_owner().  Pin the superblock when reviving an idle
-	 * owner so umount cannot free the server underneath it.
-	 */
-	if (atomic_read(&sp->so_count) == 0) {
-		if (!nfs_sb_active(server->super))
-			return false;
-		if (!list_empty(&sp->so_lru))
-			list_del_init(&sp->so_lru);
-	}
-	atomic_inc(&sp->so_count);
-	return true;
-}
-
 static struct nfs4_state_owner *
 nfs4_find_state_owner_locked(struct nfs_server *server, const struct cred *cred)
 {
@@ -441,8 +421,9 @@ nfs4_find_state_owner_locked(struct nfs_server *server, const struct cred *cred)
 		else if (cmp > 0)
 			p = &parent->rb_right;
 		else {
-			if (!nfs4_get_state_owner_active_locked(sp))
-				return NULL;
+			if (!list_empty(&sp->so_lru))
+				list_del_init(&sp->so_lru);
+			atomic_inc(&sp->so_count);
 			return sp;
 		}
 	}
@@ -468,8 +449,9 @@ nfs4_insert_state_owner_locked(struct nfs4_state_owner *new)
 		else if (cmp > 0)
 			p = &parent->rb_right;
 		else {
-			if (!nfs4_get_state_owner_active_locked(sp))
-				return NULL;
+			if (!list_empty(&sp->so_lru))
+				list_del_init(&sp->so_lru);
+			atomic_inc(&sp->so_count);
 			return sp;
 		}
 	}
@@ -519,10 +501,6 @@ nfs4_alloc_state_owner(struct nfs_server *server,
 	sp = kzalloc(sizeof(*sp), gfp_flags);
 	if (!sp)
 		return NULL;
-	if (!nfs_sb_active(server->super)) {
-		kfree(sp);
-		return NULL;
-	}
 	sp->so_seqid.owner_id = atomic64_inc_return(&server->owner_ctr);
 	sp->so_server = server;
 	sp->so_cred = get_cred(cred);
@@ -608,10 +586,8 @@ struct nfs4_state_owner *nfs4_get_state_owner(struct nfs_server *server,
 	spin_lock(&clp->cl_lock);
 	sp = nfs4_insert_state_owner_locked(new);
 	spin_unlock(&clp->cl_lock);
-	if (sp != new) {
+	if (sp != new)
 		nfs4_free_state_owner(new);
-		nfs_sb_deactive(server->super);
-	}
 out:
 	nfs4_gc_state_owners(server);
 	return sp;
@@ -633,7 +609,6 @@ void nfs4_put_state_owner(struct nfs4_state_owner *sp)
 {
 	struct nfs_server *server = sp->so_server;
 	struct nfs_client *clp = server->nfs_client;
-	struct super_block *sb = server->super;
 
 	if (!atomic_dec_and_lock(&sp->so_count, &clp->cl_lock))
 		return;
@@ -641,7 +616,6 @@ void nfs4_put_state_owner(struct nfs4_state_owner *sp)
 	sp->so_expires = jiffies;
 	list_add_tail(&sp->so_lru, &server->state_owners_lru);
 	spin_unlock(&clp->cl_lock);
-	nfs_sb_deactive(sb);
 }
 
 /**
@@ -864,13 +838,10 @@ void nfs4_close_sync(struct nfs4_state *state, fmode_t fmode)
  * be made.  Failing that, a "consistent" choice is preferable.  The
  * consistent choice we make is to prefer the first owner, that of a
  * Posix lock.
- *
- * Called with state->state_lock held.  No reference is taken: a lock
- * state is freed only after it is unlinked under state->state_lock.
  */
 static struct nfs4_lock_state *
-__nfs4_lookup_lock_state(struct nfs4_state *state,
-			 fl_owner_t owner, fl_owner_t owner2)
+__nfs4_find_lock_state(struct nfs4_state *state,
+		       fl_owner_t owner, fl_owner_t owner2)
 {
 	struct nfs4_lock_state *pos, *ret = NULL;
 	list_for_each_entry(pos, &state->lock_states, ls_locks) {
@@ -881,16 +852,6 @@ __nfs4_lookup_lock_state(struct nfs4_state *state,
 		if (pos->ls_owner == owner2)
 			ret = pos;
 	}
-	return ret;
-}
-
-static struct nfs4_lock_state *
-__nfs4_find_lock_state(struct nfs4_state *state,
-		       fl_owner_t owner, fl_owner_t owner2)
-{
-	struct nfs4_lock_state *ret;
-
-	ret = __nfs4_lookup_lock_state(state, owner, owner2);
 	if (ret)
 		refcount_inc(&ret->ls_count);
 	return ret;
@@ -1033,7 +994,7 @@ static int nfs4_copy_lock_stateid(nfs4_stateid *dst,
 	fl_flock_owner = l_ctx->open_context->flock_owner;
 
 	spin_lock(&state->state_lock);
-	lsp = __nfs4_lookup_lock_state(state, owner, fl_flock_owner);
+	lsp = __nfs4_find_lock_state(state, owner, fl_flock_owner);
 	if (lsp && test_bit(NFS_LOCK_LOST, &lsp->ls_flags))
 		ret = -EIO;
 	else if (lsp != NULL && test_bit(NFS_LOCK_INITIALIZED, &lsp->ls_flags) != 0) {
@@ -1041,27 +1002,10 @@ static int nfs4_copy_lock_stateid(nfs4_stateid *dst,
 		ret = 0;
 	}
 	spin_unlock(&state->state_lock);
+	nfs4_put_lock_state(lsp);
 out:
 	return ret;
 }
-
-bool nfs4_lock_context_lost(struct nfs4_state *state,
-			    const struct nfs_lock_context *l_ctx)
-{
-	struct nfs4_lock_state *lsp;
-	bool ret;
-
-	if (!test_bit(LK_STATE_IN_USE, &state->flags))
-		return false;
-
-	spin_lock(&state->state_lock);
-	lsp = __nfs4_lookup_lock_state(state, l_ctx->lockowner,
-				       l_ctx->open_context->flock_owner);
-	ret = lsp && test_bit(NFS_LOCK_LOST, &lsp->ls_flags);
-	spin_unlock(&state->state_lock);
-	return ret;
-}
-EXPORT_SYMBOL_GPL(nfs4_lock_context_lost);
 
 bool nfs4_copy_open_stateid(nfs4_stateid *dst, struct nfs4_state *state)
 {
@@ -1139,14 +1083,12 @@ void nfs_release_seqid(struct nfs_seqid *seqid)
 		return;
 	sequence = seqid->sequence;
 	spin_lock(&sequence->lock);
-	list_del_init(&seqid->list);
-	if (!list_empty(&sequence->list)) {
-		struct nfs_seqid *next;
-
-		next = list_first_entry(&sequence->list,
-				struct nfs_seqid, list);
+	if (list_is_first(&seqid->list, &sequence->list) &&
+	    !list_is_singular(&sequence->list)) {
+		struct nfs_seqid *next = list_next_entry(seqid, list);
 		rpc_wake_up_queued_task(&sequence->wait, next->task);
 	}
+	list_del_init(&seqid->list);
 	spin_unlock(&sequence->lock);
 }
 
@@ -1256,7 +1198,7 @@ void nfs4_schedule_state_manager(struct nfs_client *clp)
 	struct rpc_clnt *clnt = clp->cl_rpcclient;
 	bool swapon = false;
 
-	if (clnt->cl_shutdown)
+	if (clp->cl_cons_state < 0)
 		return;
 
 	set_bit(NFS4CLNT_RUN_MANAGER, &clp->cl_state);
@@ -1461,7 +1403,7 @@ int nfs4_schedule_stateid_recovery(const struct nfs_server *server, struct nfs4_
 	dprintk("%s: scheduling stateid recovery for server %s\n", __func__,
 			clp->cl_hostname);
 	nfs4_schedule_state_manager(clp);
-	return 0;
+	return clp->cl_cons_state < 0 ? clp->cl_cons_state : 0;
 }
 EXPORT_SYMBOL_GPL(nfs4_schedule_stateid_recovery);
 
@@ -2013,6 +1955,7 @@ restart:
 	}
 	rcu_read_unlock();
 	nfs4_free_state_owners(&freeme);
+	nfs_local_probe_async(clp);
 	if (lost_locks)
 		pr_warn("NFS: %s: lost %d locks\n",
 			clp->cl_hostname, lost_locks);

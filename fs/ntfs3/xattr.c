@@ -146,32 +146,26 @@ static int ntfs_read_ea(struct ntfs_inode *ni, struct EA_FULL **ea,
 	for (off = 0; off < size; off += ea_size) {
 		const struct EA_FULL *ef = Add2Ptr(ea_p, off);
 		u32 bytes = size - off;
-		u32 packed_size;
+
+		/* Check if we can use field ea->size. */
+		if (bytes < sizeof(ef->size))
+			goto out1;
+
+		if (ef->size) {
+			ea_size = le32_to_cpu(ef->size);
+			if (ea_size > bytes)
+				goto out1;
+			continue;
+		}
 
 		/* Check if we can use fields ef->name_len and ef->elength. */
 		if (bytes < offsetof(struct EA_FULL, name))
 			goto out1;
 
-		/*
-		 * The name and the value have to fit in the entry whether or
-		 * not ef->size is set, because ntfs_get_ea() copies elength
-		 * bytes out of this buffer and checks them only against the
-		 * caller supplied buffer size.
-		 */
-		packed_size =
-			ALIGN(struct_size(ef, name,
-					  1 + ef->name_len +
-						  le16_to_cpu(ef->elength)),
-			      4);
-
-		if (ef->size) {
-			ea_size = le32_to_cpu(ef->size);
-			if (ea_size > bytes || packed_size > ea_size)
-				goto out1;
-			continue;
-		}
-
-		ea_size = packed_size;
+		ea_size = ALIGN(struct_size(ef, name,
+					    1 + ef->name_len +
+						    le16_to_cpu(ef->elength)),
+				4);
 		if (ea_size > bytes)
 			goto out1;
 	}
@@ -319,7 +313,7 @@ out:
 static noinline int ntfs_set_ea(struct inode *inode, const char *name,
 				size_t name_len, const void *value,
 				size_t val_size, int flags, bool locked,
-				__le16 *ea_size)
+				__le32 *ea_size)
 {
 	struct ntfs_inode *ni = ntfs_i(inode);
 	struct ntfs_sb_info *sbi = ni->mi.sbi;
@@ -528,7 +522,7 @@ update_ea:
 	if (ea_info.size_pack != size_pack)
 		ni->ni_flags |= NI_FLAG_UPDATE_PARENT;
 	if (ea_size)
-		*ea_size = ea_info.size_pack;
+		*ea_size = ea_info.size;
 	mark_inode_dirty(&ni->vfs_inode);
 
 out:
@@ -557,6 +551,10 @@ struct posix_acl *ntfs_get_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 	size_t req;
 	int err;
 	void *buf;
+
+	/* Avoid any operation if inode is bad. */
+	if (unlikely(is_bad_ni(ni)))
+		return ERR_PTR(-EINVAL);
 
 	buf = kmalloc(PATH_MAX, GFP_KERNEL);
 	if (!buf)
@@ -604,6 +602,10 @@ static noinline int ntfs_set_acl_ex(struct mnt_idmap *idmap,
 	int err;
 	int flags;
 	umode_t mode;
+
+	/* Avoid any operation if inode is bad. */
+	if (unlikely(is_bad_ni(ntfs_i(inode))))
+		return -EINVAL;
 
 	if (S_ISLNK(inode->i_mode))
 		return -EOPNOTSUPP;
@@ -735,6 +737,10 @@ ssize_t ntfs_listxattr(struct dentry *dentry, char *buffer, size_t size)
 	struct ntfs_inode *ni = ntfs_i(inode);
 	ssize_t ret;
 
+	/* Avoid any operation if inode is bad. */
+	if (unlikely(is_bad_ni(ni)))
+		return -EINVAL;
+
 	if (!(ni->ni_flags & NI_FLAG_EA)) {
 		/* no xattr in file */
 		return 0;
@@ -755,6 +761,10 @@ static int ntfs_getxattr(const struct xattr_handler *handler, struct dentry *de,
 {
 	int err;
 	struct ntfs_inode *ni = ntfs_i(inode);
+
+	/* Avoid any operation if inode is bad. */
+	if (unlikely(is_bad_ni(ni)))
+		return -EINVAL;
 
 	if (unlikely(ntfs3_forced_shutdown(inode->i_sb)))
 		return -EIO;
@@ -835,12 +845,6 @@ out:
 	return err;
 }
 
-static bool ntfs_is_reserved_lxattr(const char *name)
-{
-	return !strcmp(name, "$LXUID") || !strcmp(name, "$LXGID") ||
-	       !strcmp(name, "$LXMOD") || !strcmp(name, "$LXDEV");
-}
-
 /*
  * ntfs_setxattr - inode_operations::setxattr
  */
@@ -857,9 +861,7 @@ static noinline int ntfs_setxattr(const struct xattr_handler *handler,
 	if (!strcmp(name, SYSTEM_DOS_ATTRIB)) {
 		if (sizeof(u8) != size)
 			goto out;
-		/* system.dos_attrib only covers the low DOS attribute byte. */
-		new_fa = (ni->std_fa & ~cpu_to_le32(0xff)) |
-			 cpu_to_le32(*(u8 *)value);
+		new_fa = cpu_to_le32(*(u8 *)value);
 		goto set_new_fa;
 	}
 
@@ -947,12 +949,6 @@ set_new_fa:
 		goto out;
 	}
 
-	/* Do not allow non privileged users to change $LXUID/$LXGID... */
-	if (ntfs_is_reserved_lxattr(name) && !capable(CAP_SYS_ADMIN)) {
-		err = -EPERM;
-		goto out;
-	}
-
 	/* Deal with NTFS extended attribute. */
 	err = ntfs_set_ea(inode, name, strlen(name), value, size, flags, 0,
 			  NULL);
@@ -969,7 +965,7 @@ out:
  *
  * save uid/gid/mode in xattr
  */
-int ntfs_save_wsl_perm(struct inode *inode, __le16 *ea_size)
+int ntfs_save_wsl_perm(struct inode *inode, __le32 *ea_size)
 {
 	int err;
 	__le32 value;

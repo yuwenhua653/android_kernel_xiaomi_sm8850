@@ -48,12 +48,7 @@ static int gem_tsu_get_time(struct ptp_clock_info *ptp, struct timespec64 *ts,
 
 	spin_lock_irqsave(&bp->tsu_clk_lock, flags);
 	ptp_read_system_prets(sts);
-	/* explicit barriers are needed because gem_readl() is relaxed */
-	if (sts)
-		rmb();
 	first = gem_readl(bp, TN);
-	if (sts)
-		rmb();
 	ptp_read_system_postts(sts);
 	secl = gem_readl(bp, TSL);
 	sech = gem_readl(bp, TSH);
@@ -65,11 +60,7 @@ static int gem_tsu_get_time(struct ptp_clock_info *ptp, struct timespec64 *ts,
 		 * (assume all done within 1s)
 		 */
 		ptp_read_system_prets(sts);
-		if (sts)
-			rmb();
 		ts->tv_nsec = gem_readl(bp, TN);
-		if (sts)
-			rmb();
 		ptp_read_system_postts(sts);
 		secl = gem_readl(bp, TSL);
 		sech = gem_readl(bp, TSH);
@@ -331,9 +322,9 @@ void gem_ptp_txstamp(struct macb *bp, struct sk_buff *skb,
 	skb_tstamp_tx(skb, &shhwtstamps);
 }
 
-void gem_ptp_init(struct net_device *netdev)
+void gem_ptp_init(struct net_device *dev)
 {
-	struct macb *bp = netdev_priv(netdev);
+	struct macb *bp = netdev_priv(dev);
 
 	bp->ptp_clock_info = gem_ptp_caps_template;
 
@@ -341,8 +332,7 @@ void gem_ptp_init(struct net_device *netdev)
 	bp->tsu_rate = bp->ptp_info->get_tsu_rate(bp);
 	bp->ptp_clock_info.max_adj = bp->ptp_info->get_ptp_max_adj();
 	gem_ptp_init_timer(bp);
-	gem_ptp_init_tsu(bp);
-	bp->ptp_clock = ptp_clock_register(&bp->ptp_clock_info, &netdev->dev);
+	bp->ptp_clock = ptp_clock_register(&bp->ptp_clock_info, &dev->dev);
 	if (IS_ERR(bp->ptp_clock)) {
 		pr_err("ptp clock register failed: %ld\n",
 			PTR_ERR(bp->ptp_clock));
@@ -352,6 +342,10 @@ void gem_ptp_init(struct net_device *netdev)
 		pr_err("ptp clock register failed\n");
 		return;
 	}
+
+	spin_lock_init(&bp->tsu_clk_lock);
+
+	gem_ptp_init_tsu(bp);
 
 	dev_info(&bp->pdev->dev, "%s ptp clock registered.\n",
 		 GEM_PTP_TIMER_NAME);

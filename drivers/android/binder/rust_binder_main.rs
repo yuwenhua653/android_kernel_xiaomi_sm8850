@@ -1,23 +1,30 @@
 // SPDX-License-Identifier: GPL-2.0
 
-// Copyright (C) 2024 Google LLC.
+// Copyright (C) 2025 Google LLC.
 
 //! Binder -- the Android IPC mechanism.
 
 #![crate_name = "rust_binder"]
 #![recursion_limit = "256"]
+#![allow(
+    clippy::as_underscore,
+    clippy::ref_as_ptr,
+    clippy::ptr_as_ptr,
+    clippy::cast_lossless
+)]
 
 use kernel::{
     bindings::{self, seq_file},
     fs::File,
-    list::{HasListLinks, ListArc, ListArcSafe, ListLinksSelfPtr, TryNewListArc},
+    list::{ListArc, ListArcSafe, ListLinksSelfPtr, TryNewListArc},
     prelude::*,
     seq_file::SeqFile,
     seq_print,
     sync::poll::PollTable,
     sync::Arc,
     task::Pid,
-    types::{AsBytes, ForeignOwnable},
+    transmute::AsBytes,
+    types::ForeignOwnable,
     uaccess::UserSliceWriter,
 };
 
@@ -83,7 +90,7 @@ mod binderfs {
 module! {
     type: BinderModule,
     name: "rust_binder",
-    author: "Wedson Almeida Filho, Alice Ryhl",
+    authors: ["Wedson Almeida Filho", "Alice Ryhl"],
     description: "Android Binder",
     license: "GPL",
 }
@@ -166,15 +173,15 @@ trait DeliverToRead: ListArcSafe + Send + Sync {
     /// won't be delivered.
     fn cancel(self: DArc<Self>);
 
-    /// Called when a work item is delivered directly to a specific thread, rather than to the
-    /// process work list.
-    fn on_thread_selected(&self, _thread: &thread::Thread);
-
     /// Should we use `wake_up_interruptible_sync` or `wake_up_interruptible` when scheduling this
     /// work item?
     ///
     /// Generally only set to true for non-oneway transactions.
     fn should_sync_wakeup(&self) -> bool;
+
+    /// Called when the work item is selected by a thread. This allows the work item to modify the
+    /// thread that is processing it.
+    fn on_thread_selected(&self, _thread: &Thread) {}
 
     /// Prints this work item for the binder_logs files, hashing userspace pointers like `%p` when
     /// `hashed` is set.
@@ -189,9 +196,6 @@ struct DTRWrap<T: ?Sized> {
     #[pin]
     wrapped: T,
 }
-kernel::list::impl_has_list_links_self_ptr! {
-    impl HasSelfPtr<DTRWrap<dyn DeliverToRead>> for DTRWrap<dyn DeliverToRead> { self.links }
-}
 kernel::list::impl_list_arc_safe! {
     impl{T: ListArcSafe + ?Sized} ListArcSafe<0> for DTRWrap<T> {
         tracked_by wrapped: T;
@@ -199,7 +203,7 @@ kernel::list::impl_list_arc_safe! {
 }
 kernel::list::impl_list_item! {
     impl ListItem<0> for DTRWrap<dyn DeliverToRead> {
-        using ListLinksSelfPtr;
+        using ListLinksSelfPtr { self.links };
     }
 }
 
@@ -292,7 +296,6 @@ impl DeliverToRead for DeliverCode {
             );
         }
     }
-    fn on_thread_selected(&self, _thread: &Thread) {}
 
     fn should_sync_wakeup(&self) -> bool {
         false
@@ -336,22 +339,12 @@ impl kernel::Module for BinderModule {
         // SAFETY: This just accesses global booleans.
         #[cfg(CONFIG_ANDROID_BINDER_IPC)]
         unsafe {
-            #[allow(improper_ctypes)]
-            extern "C" {
-                static mut binder_use_rust: i32;
-                fn unload_binder() -> i32;
-                fn binder_remove_trace_events(m: *mut bindings::module);
-            }
-
-            if binder_use_rust == 0 {
-                #[cfg(CONFIG_EVENT_TRACING)]
-                binder_remove_trace_events(_module.as_ptr());
-                return Ok(Self { _netlink: None });
-            }
-            if unload_binder() != 0 {
-                pr_err!("Failed to unload C Binder.");
-                #[cfg(CONFIG_EVENT_TRACING)]
-                binder_remove_trace_events(_module.as_ptr());
+            let unload = kernel::error::to_result(bindings::binder_try_unload_builtin());
+            if let Err(unload) = unload {
+                if unload != EPERM {
+                    pr_err!("Failed to load Rust Binder.\n");
+                }
+                bindings::binder_remove_trace_events(_module.as_ptr());
                 return Ok(Self { _netlink: None });
             }
         }
@@ -410,7 +403,7 @@ unsafe extern "C" fn rust_binder_new_context(
     // SAFETY: The caller will always provide a valid c string here.
     let name = unsafe { kernel::str::CStr::from_char_ptr(name) };
     match Context::new(name) {
-        Ok(ctx) => Arc::into_foreign(ctx).cast_mut(),
+        Ok(ctx) => Arc::into_foreign(ctx),
         Err(_err) => core::ptr::null_mut(),
     }
 }
@@ -459,7 +452,7 @@ unsafe extern "C" fn rust_binder_open(
     }
 
     // SAFETY: This file is associated with Rust binder, so we own the `private_data` field.
-    unsafe { (*file_ptr).private_data = process.into_foreign().cast_mut() };
+    unsafe { (*file_ptr).private_data = process.into_foreign() };
     0
 }
 

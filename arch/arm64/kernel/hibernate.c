@@ -119,10 +119,8 @@ int arch_hibernation_header_save(void *addr, unsigned int max_size)
 	hdr->ttbr1_el1		= __pa_symbol(swapper_pg_dir);
 	hdr->reenter_kernel	= _cpu_resume;
 
-#ifdef CONFIG_ANDROID_VENDOR_OEM_DATA
 	trace_android_vh_save_cpu_resume(&hdr->android_vendor_data1,
 						__pa(cpu_resume));
-#endif
 
 	/* We can't use __hyp_get_vectors() because kvm may still be loaded */
 	if (el2_reset_needed())
@@ -274,8 +272,14 @@ static int swsusp_mte_save_tags(void)
 		max_zone_pfn = zone_end_pfn(zone);
 		for (pfn = zone->zone_start_pfn; pfn < max_zone_pfn; pfn++) {
 			struct page *page = pfn_to_online_page(pfn);
+			struct folio *folio;
 
 			if (!page)
+				continue;
+			folio = page_folio(page);
+
+			if (folio_test_hugetlb(folio) &&
+			    !folio_test_hugetlb_mte_tagged(folio))
 				continue;
 
 			if (!page_mte_tagged(page))
@@ -350,10 +354,8 @@ int swsusp_arch_suspend(void)
 		crash_prepare_suspend();
 
 		ret = swsusp_mte_save_tags();
-		if (ret) {
-			local_daif_restore(flags);
+		if (ret)
 			return ret;
-		}
 
 		sleep_cpu = smp_processor_id();
 		ret = swsusp_save();
@@ -425,8 +427,8 @@ int __nocfi swsusp_arch_resume(void)
 	 * Create a second copy of just the linear map, and use this when
 	 * restoring.
 	 */
-	rc = trans_pgd_create_copy(&trans_info, &tmp_pg_dir,
-				   _PAGE_OFFSET(vabits_actual), PAGE_END);
+	rc = trans_pgd_create_copy(&trans_info, &tmp_pg_dir, PAGE_OFFSET,
+				   PAGE_END);
 	if (rc)
 		return rc;
 
@@ -469,21 +471,9 @@ int __nocfi swsusp_arch_resume(void)
 	if (el2_reset_needed())
 		__hyp_set_vectors(el2_vectors);
 
-	/*
-	 * It is necessary to mask all DAIF exceptions here as:
-	 *
-	 * - The copy of swsusp_arch_suspend_exit() in the hibernation
-	 *   text cannot handle taking any exceptions.
-	 *
-	 * - The suspended kernel masked all DAIF exceptions in
-	 *   swsusp_arch_resume(), and expects to be re-entered in the
-	 *   same state : with all DAIF exceptions masked.
-	 */
-	local_daif_save();
 	hibernate_exit(virt_to_phys(tmp_pg_dir), resume_hdr.ttbr1_el1,
 		       resume_hdr.reenter_kernel, restore_pblist,
 		       resume_hdr.__hyp_stub_vectors, virt_to_phys(zero_page));
-	unreachable();
 
 	return 0;
 }

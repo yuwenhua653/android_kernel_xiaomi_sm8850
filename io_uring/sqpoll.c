@@ -17,6 +17,7 @@
 #include <uapi/linux/io_uring.h>
 
 #include "io_uring.h"
+#include "tctx.h"
 #include "napi.h"
 #include "sqpoll.h"
 
@@ -26,7 +27,6 @@
 enum {
 	IO_SQ_THREAD_SHOULD_STOP = 0,
 	IO_SQ_THREAD_SHOULD_PARK,
-	IO_SQ_THREAD_EXITING,
 };
 
 void io_sq_thread_unpark(struct io_sq_data *sqd)
@@ -42,6 +42,7 @@ void io_sq_thread_unpark(struct io_sq_data *sqd)
 	if (atomic_dec_return(&sqd->park_pending))
 		set_bit(IO_SQ_THREAD_SHOULD_PARK, &sqd->state);
 	mutex_unlock(&sqd->lock);
+	wake_up(&sqd->wait);
 }
 
 void io_sq_thread_park(struct io_sq_data *sqd)
@@ -250,7 +251,7 @@ static bool io_sqd_handle_event(struct io_sq_data *sqd)
 		mutex_unlock(&sqd->lock);
 		if (signal_pending(current))
 			did_sig = get_signal(&ksig);
-		cond_resched();
+		wait_event(sqd->wait, !atomic_read(&sqd->park_pending));
 		mutex_lock(&sqd->lock);
 		sqd->sq_cpu = raw_smp_processor_id();
 	}
@@ -294,7 +295,7 @@ static int io_sq_thread(void *data)
 	struct io_sq_data *sqd = data;
 	struct io_ring_ctx *ctx;
 	unsigned long timeout = 0;
-	char buf[TASK_COMM_LEN];
+	char buf[TASK_COMM_LEN] = {};
 	DEFINE_WAIT(wait);
 
 	/* offload context creation failed, just exit */
@@ -336,18 +337,6 @@ static int io_sq_thread(void *data)
 			if (io_sqd_handle_event(sqd))
 				break;
 			timeout = jiffies + sqd->sq_thread_idle;
-		}
-
-		/*
-		 * The SQPOLL thread never returns to userspace, so do the
-		 * return-to-userspace work, like memory.high reclaim, here.
-		 * It can sleep for a long time, so drop sqd->lock.
-		 */
-		if (test_thread_flag(TIF_NOTIFY_RESUME)) {
-			mutex_unlock(&sqd->lock);
-			resume_user_mode_work(NULL);
-			mutex_lock(&sqd->lock);
-			sqd->sq_cpu = raw_smp_processor_id();
 		}
 
 		cap_entries = !list_is_singular(&sqd->ctx_list);
@@ -400,13 +389,6 @@ static int io_sq_thread(void *data)
 				 */
 				smp_mb__after_atomic();
 
-				/*
-				 * Nothing gets submitted before the ring is
-				 * enabled, which comes with a wake up.
-				 */
-				if (READ_ONCE(ctx->flags) & IORING_SETUP_R_DISABLED)
-					continue;
-
 				if (io_sqring_entries(ctx)) {
 					needs_sched = false;
 					break;
@@ -431,13 +413,6 @@ static int io_sq_thread(void *data)
 	if (retry_list)
 		io_sq_tw(&retry_list, UINT_MAX);
 
-	/*
-	 * Cancelation drops sqd->lock while it waits, and a ring could attach
-	 * to a thread that is on its way out. A fatal signal doesn't set the
-	 * stop bit, so mark the thread as exiting here for
-	 * io_sq_offload_create() to see.
-	 */
-	set_bit(IO_SQ_THREAD_EXITING, &sqd->state);
 	io_uring_cancel_generic(true, sqd);
 	rcu_assign_pointer(sqd->thread, NULL);
 	put_task_struct(current);
@@ -506,11 +481,7 @@ __cold int io_sq_offload_create(struct io_ring_ctx *ctx,
 		list_add(&ctx->sqd_list, &sqd->ctx_list);
 		io_sqd_update_thread_idle(sqd);
 		/* don't attach to a dying SQPOLL thread, would be racy */
-		ret = 0;
-		if (attached && (!sqd->thread ||
-		    test_bit(IO_SQ_THREAD_SHOULD_STOP, &sqd->state) ||
-		    test_bit(IO_SQ_THREAD_EXITING, &sqd->state)))
-			ret = -ENXIO;
+		ret = (attached && !sqd->thread) ? -ENXIO : 0;
 		io_sq_thread_unpark(sqd);
 
 		if (ret < 0)

@@ -19,7 +19,6 @@
 #include <linux/swapops.h>
 #include <linux/mmu_notifier.h>
 #include <linux/page_idle.h>
-#include <linux/page_size_compat.h>
 #include <linux/shmem_fs.h>
 #include <linux/uaccess.h>
 #include <linux/pkeys.h>
@@ -168,13 +167,13 @@ static void unlock_ctx_vma(struct proc_maps_locking_ctx *lock_ctx)
 	}
 }
 
-static inline int lock_vma_range(struct seq_file *m,
-				 struct proc_maps_locking_ctx *lock_ctx)
+static inline bool lock_vma_range(struct seq_file *m,
+				  struct proc_maps_locking_ctx *lock_ctx)
 {
 	rcu_read_lock();
 	reset_lock_ctx(lock_ctx);
 
-	return 0;
+	return true;
 }
 
 static inline void unlock_vma_range(struct proc_maps_locking_ctx *lock_ctx)
@@ -239,14 +238,6 @@ static inline void reacquire_rcu(struct proc_maps_private *priv)
 	vma_iter_set(&priv->iter, priv->lock_ctx.locked_vma->vm_end);
 }
 
-static inline bool is_mmap_lock_contended(struct proc_maps_locking_ctx *lock_ctx)
-{
-	if (!lock_ctx->mmap_locked)
-		return false;
-
-	return !!mmap_lock_is_contended(lock_ctx->mm);
-}
-
 #else /* CONFIG_PER_VMA_LOCK */
 
 static inline int lock_ctx_mm(struct proc_maps_locking_ctx *lock_ctx)
@@ -259,10 +250,10 @@ static inline void unlock_ctx_mm(struct proc_maps_locking_ctx *lock_ctx)
 	mmap_read_unlock(lock_ctx->mm);
 }
 
-static inline int lock_vma_range(struct seq_file *m,
-				 struct proc_maps_locking_ctx *lock_ctx)
+static inline bool lock_vma_range(struct seq_file *m,
+				  struct proc_maps_locking_ctx *lock_ctx)
 {
-	return lock_ctx_mm(lock_ctx);
+	return lock_ctx_mm(lock_ctx) == 0;
 }
 
 static inline void unlock_vma_range(struct proc_maps_locking_ctx *lock_ctx)
@@ -280,11 +271,6 @@ static inline bool fallback_to_mmap_lock(struct proc_maps_private *priv,
 					 loff_t pos)
 {
 	return false;
-}
-
-static inline bool is_mmap_lock_contended(struct proc_maps_locking_ctx *lock_ctx)
-{
-	return !!mmap_lock_is_contended(lock_ctx->mm);
 }
 
 static inline void drop_rcu(struct proc_maps_private *priv) {}
@@ -316,6 +302,9 @@ retry:
 		 * found the extended vma with the same vm_start.
 		 */
 		*ppos = vma->vm_end;
+	} else {
+		*ppos = SENTINEL_VMA_GATE;
+		vma = get_gate_vma(priv->lock_ctx.mm);
 	}
 
 	return vma;
@@ -325,10 +314,8 @@ static void *m_start(struct seq_file *m, loff_t *ppos)
 {
 	struct proc_maps_private *priv = m->private;
 	struct proc_maps_locking_ctx *lock_ctx;
-	struct vm_area_struct *vma;
 	loff_t last_addr = *ppos;
 	struct mm_struct *mm;
-	int err;
 
 	/* See m_next(). Zero at the start or after lseek. */
 	if (last_addr == SENTINEL_VMA_END)
@@ -346,12 +333,11 @@ static void *m_start(struct seq_file *m, loff_t *ppos)
 		return NULL;
 	}
 
-	err = lock_vma_range(m, lock_ctx);
-	if (err) {
+	if (!lock_vma_range(m, lock_ctx)) {
 		mmput(mm);
 		put_task_struct(priv->task);
 		priv->task = NULL;
-		return ERR_PTR(err);
+		return ERR_PTR(-EINTR);
 	}
 
 	/*
@@ -362,39 +348,19 @@ static void *m_start(struct seq_file *m, loff_t *ppos)
 		*ppos = last_addr = priv->last_pos;
 	vma_iter_init(&priv->iter, mm, (unsigned long)last_addr);
 	hold_task_mempolicy(priv);
-	/*
-	 * If seq_file had to flush its collected data right after m_next() set
-	 * position to SENTINEL_VMA_GATE, m_start() will get that sentinel and
-	 * should return gate_vma without calling proc_get_vma().
-	 */
 	if (last_addr == SENTINEL_VMA_GATE)
 		return get_gate_vma(mm);
 
-	vma = proc_get_vma(m, ppos);
-	if (vma)
-		return vma;
-
-	/* Return gate VMA at the end */
-	*ppos = SENTINEL_VMA_GATE;
-	return get_gate_vma(mm);
+	return proc_get_vma(m, ppos);
 }
 
 static void *m_next(struct seq_file *m, void *v, loff_t *ppos)
 {
-	struct proc_maps_private *priv = m->private;
-	struct vm_area_struct *vma;
-
 	if (*ppos == SENTINEL_VMA_GATE) {
 		*ppos = SENTINEL_VMA_END;
 		return NULL;
 	}
-	vma = proc_get_vma(m, ppos);
-	if (vma)
-		return vma;
-
-	/* Return gate VMA at the end */
-	*ppos = SENTINEL_VMA_GATE;
-	return get_gate_vma(priv->lock_ctx.mm);
+	return proc_get_vma(m, ppos);
 }
 
 static void m_stop(struct seq_file *m, void *v)
@@ -552,27 +518,6 @@ show_map_vma(struct seq_file *m, struct vm_area_struct *vma)
 
 	start = vma->vm_start;
 	end = VMA_PAD_START(vma);
-
-	/*
-	 * The seq_file iterator for /proc/pid/maps can be interrupted and
-	 * restarted. The restart logic uses the vm_end of the last VMA as
-	 * the new position (see get_vma_at_pos()).
-	 *
-	 * In page size compatibility mode, this can cause the scan to restart
-	 * exactly at an anonymous "fixup" VMA (__VM_NO_COMPAT). However, the
-	 * logic in __fold_filemap_fixup_entry() depends on processing the
-	 * main file-backed VMA first to correctly fold the subsequent fixup
-	 * VMA into it.
-	 *
-	 * If we start on a fixup VMA, the folding is missed, and it gets
-	 * printed as a separate, overlapping map. To prevent this, simply
-	 * skip printing these entries. They are only meant to be merged with
-	 * their preceding VMA, not displayed directly.
-	 */
-	if (flags & __VM_NO_COMPAT)
-		return;
-
-	__fold_filemap_fixup_entry(&((struct proc_maps_private *)m->private)->iter, &end);
 
 	show_vma_header_prefix(m, start, end, flags, pgoff, dev, ino);
 
@@ -1022,6 +967,8 @@ static void smaps_account(struct mem_size_stats *mss, struct page *page,
 	struct folio *folio = page_folio(page);
 	int i, nr = compound ? compound_nr(page) : 1;
 	unsigned long size = nr * PAGE_SIZE;
+	bool exclusive;
+	int mapcount;
 
 	/*
 	 * First accumulate quantities that depend only on |size| and the type
@@ -1062,18 +1009,29 @@ static void smaps_account(struct mem_size_stats *mss, struct page *page,
 				      dirty, locked, present);
 		return;
 	}
+
+	if (IS_ENABLED(CONFIG_NO_PAGE_MAPCOUNT)) {
+		mapcount = folio_average_page_mapcount(folio);
+		exclusive = !folio_maybe_mapped_shared(folio);
+	}
+
 	/*
 	 * We obtain a snapshot of the mapcount. Without holding the folio lock
 	 * this snapshot can be slightly wrong as we cannot always read the
 	 * mapcount atomically.
 	 */
 	for (i = 0; i < nr; i++, page++) {
-		int mapcount = folio_precise_page_mapcount(folio, page);
 		unsigned long pss = PAGE_SIZE << PSS_SHIFT;
+
+		if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT)) {
+			mapcount = folio_precise_page_mapcount(folio, page);
+			exclusive = mapcount < 2;
+		}
+
 		if (mapcount >= 2)
 			pss /= mapcount;
 		smaps_page_accumulate(mss, folio, PAGE_SIZE, pss,
-				dirty, locked, mapcount < 2);
+				dirty, locked, exclusive);
 	}
 }
 
@@ -1165,12 +1123,10 @@ static void smaps_pmd_entry(pmd_t *pmd, unsigned long addr,
 	bool present = false;
 	struct folio *folio;
 
-	if (pmd_none(*pmd))
-		return;
 	if (pmd_present(*pmd)) {
 		page = vm_normal_page_pmd(vma, addr, *pmd);
 		present = true;
-	} else if (unlikely(thp_migration_supported())) {
+	} else if (unlikely(thp_migration_supported() && is_swap_pmd(*pmd))) {
 		swp_entry_t entry = pmd_to_swp_entry(*pmd);
 
 		if (is_pfn_swap_entry(entry))
@@ -1298,7 +1254,7 @@ static void show_smap_vma_flags(struct seq_file *m, struct vm_area_struct *vma)
 #ifdef CONFIG_HAVE_ARCH_USERFAULTFD_MINOR
 		[ilog2(VM_UFFD_MINOR)]	= "ui",
 #endif /* CONFIG_HAVE_ARCH_USERFAULTFD_MINOR */
-#ifdef CONFIG_X86_USER_SHADOW_STACK
+#ifdef CONFIG_ARCH_HAS_USER_SHADOW_STACK
 		[ilog2(VM_SHADOW_STACK)] = "ss",
 #endif
 #if defined(CONFIG_64BIT) || defined(CONFIG_PPC32)
@@ -1352,7 +1308,7 @@ static int smaps_hugetlb_range(pte_t *pte, unsigned long hmask,
 
 	if (folio) {
 		/* We treat non-present entries as "maybe shared". */
-		if (!present || folio_likely_mapped_shared(folio) ||
+		if (!present || folio_maybe_mapped_shared(folio) ||
 		    hugetlb_pmd_shared(pte))
 			mss->shared_hugetlb += huge_page_size(hstate_vma(vma));
 		else
@@ -1425,26 +1381,21 @@ get_smaps_shmem_walk_ops(struct proc_maps_private *priv)
 
 #endif /* CONFIG_PER_VMA_LOCK */
 
-/**
- * smap_gather_stats_range() - Gather mem stats from a portion of the @vma.
- * @priv: proc maps private state.
- * @vma: The VMA to gather stats for.
- * @mss: The accumulated stats.
- * @start: The address from which to start.
+/*
+ * Gather mem stats from @vma with the indicated beginning
+ * address @start, and keep them in @mss.
  *
- * This gathers stats for the portion of the VMA starting at the @start
- * address.
+ * Use vm_start of @vma as the beginning address if @start is 0.
  */
-static void smap_gather_stats_range(struct proc_maps_private *priv,
-		struct vm_area_struct *vma,
-		struct mem_size_stats *mss, unsigned long start)
+static void smap_gather_stats(struct proc_maps_private *priv,
+			      struct vm_area_struct *vma,
+			      struct mem_size_stats *mss, unsigned long start)
 {
 	const struct mm_walk_ops *ops = get_smaps_walk_ops(priv);
-	const bool is_partial = start > vma->vm_start;
 	unsigned long end = VMA_PAD_START(vma);
 
 	/* Invalid start */
-	if (start < vma->vm_start || start >= end)
+	if (start >= end)
 		return;
 
 	if (vma == get_gate_vma(priv->lock_ctx.mm))
@@ -1455,16 +1406,19 @@ static void smap_gather_stats_range(struct proc_maps_private *priv,
 
 	if (vma->vm_file && shmem_mapping(vma->vm_file->f_mapping)) {
 		/*
-		 * CoW mappings might map anon folios that do not belong to
-		 * shmem. Perform a less efficient page table walk in this
-		 * situation, unless we know that the shmem object (or the
-		 * part mapped by our VMA) has no swapped out pages at all.
+		 * For shared or readonly shmem mappings we know that all
+		 * swapped out pages belong to the shmem object, and we can
+		 * obtain the swap value much more efficiently. For private
+		 * writable mappings, we might have COW pages that are
+		 * not affected by the parent swapped out pages of the shmem
+		 * object, so we have to distinguish them during the page walk.
+		 * Unless we know that the shmem object (or the part mapped by
+		 * our VMA) has no swapped out pages at all.
 		 */
-		const unsigned long shmem_swapped = shmem_swap_usage(vma);
-		const bool is_cow = (vma->vm_flags & VM_MAYWRITE) &&
-				    !(vma->vm_flags & VM_SHARED);
+		unsigned long shmem_swapped = shmem_swap_usage(vma);
 
-		if (is_partial || (shmem_swapped && is_cow) ||
+		if (!start && (!shmem_swapped || (vma->vm_flags & VM_SHARED) ||
+					!(vma->vm_flags & VM_WRITE)) &&
 					/*
 					 * Only if we don't have padding can we use the fast path
 					 * shmem_inode_info->swapped for shmem_swapped.
@@ -1472,31 +1426,19 @@ static void smap_gather_stats_range(struct proc_maps_private *priv,
 					 * Else we'll walk the page table to calculate
 					 * shmem_swapped, (excluding the padding region).
 					 */
-					end != vma->vm_end) {
-			ops = get_smaps_shmem_walk_ops(priv);
-		} else {
+					end == vma->vm_end) {
 			mss->swap += shmem_swapped;
+		} else {
+			ops = get_smaps_shmem_walk_ops(priv);
 		}
 	}
 
-	walk_page_range_vma(vma, start, end, ops, mss);
+	if (!start)
+		walk_page_range_vma(vma, vma->vm_start, end, ops, mss);
+	else
+		walk_page_range(vma->vm_mm, start, end, ops, mss);
 
 	reacquire_rcu(priv);
-}
-
-/**
- * smap_gather_stats() - Gather mem stats from the entire @vma.
- * @priv: proc maps private state.
- * @vma: The VMA to gather stats for.
- * @mss: The accumulated stats.
- *
- * This gathers stats for the whole of the VMA.
- */
-static void smap_gather_stats(struct proc_maps_private *priv,
-		struct vm_area_struct *vma,
-		struct mem_size_stats *mss)
-{
-	smap_gather_stats_range(priv, vma, mss, vma->vm_start);
 }
 
 #define SEQ_PUT_DEC(str, val) \
@@ -1554,7 +1496,7 @@ static int show_smap(struct seq_file *m, void *v)
 	if (!vma_data_pages(vma))
 		goto show_pad;
 
-	smap_gather_stats(priv, vma, &mss);
+	smap_gather_stats(priv, vma, &mss, 0);
 
 	show_map_vma(m, vma);
 
@@ -1566,8 +1508,8 @@ static int show_smap(struct seq_file *m, void *v)
 	__show_smap(m, &mss, false);
 
 	seq_printf(m, "THPeligible:    %8u\n",
-		   !!thp_vma_allowable_orders(vma, vma->vm_flags,
-			   TVA_SMAPS | TVA_ENFORCE_SYSFS, THP_ORDERS_ALL));
+		   !!thp_vma_allowable_orders(vma, vma->vm_flags, TVA_SMAPS,
+					      THP_ORDERS_ALL));
 
 	if (arch_pkeys_enabled())
 		seq_printf(m, "ProtectionKey:  %8u\n", vma_pkey(vma));
@@ -1582,15 +1524,12 @@ show_pad:
 static int show_smaps_rollup(struct seq_file *m, void *v)
 {
 	struct proc_maps_private *priv = m->private;
-	struct proc_maps_locking_ctx *lock_ctx = &priv->lock_ctx;
-	struct mm_struct *mm = lock_ctx->mm;
 	struct mem_size_stats mss = {};
-	unsigned long last_vma_end = 0;
-	unsigned long vma_start = 0;
+	struct mm_struct *mm = priv->lock_ctx.mm;
 	struct vm_area_struct *vma;
-	loff_t pos = 0;
+	unsigned long vma_start = 0, last_vma_end = 0;
 	int ret = 0;
-	int nr_contended = 0;
+	VMA_ITERATOR(vmi, mm, 0);
 
 	priv->task = get_proc_task(priv->inode);
 	if (!priv->task)
@@ -1601,69 +1540,89 @@ static int show_smaps_rollup(struct seq_file *m, void *v)
 		goto out_put_task;
 	}
 
-	hold_task_mempolicy(priv);
-	ret = lock_vma_range(m, lock_ctx);
+	ret = lock_ctx_mm(&priv->lock_ctx);
 	if (ret)
-		goto out_rel_mpol;
+		goto out_put_mm;
 
-	vma_iter_init(&priv->iter, mm, 0);
-	vma = proc_get_vma(m, &pos);
+	hold_task_mempolicy(priv);
+	vma = vma_next(&vmi);
+
 	if (unlikely(!vma))
 		goto empty_set;
 
-	if (!IS_ERR(vma))
-		vma_start = vma->vm_start;
-
-	while (vma) {
-		if (IS_ERR(vma)) {
-			ret = PTR_ERR(vma);
-			goto out_unlock;
-		}
-
-		if (vma->vm_start < last_vma_end) {
-			/*
-			 * After retaking the lock, already reported VMA grew
-			 * or got merged with the next one and we found it
-			 * again. Gather stats for the remaining portion by
-			 * starting at last_vma_end.
-			 */
-			smap_gather_stats_range(priv, vma, &mss, last_vma_end);
-		} else {
-			/* Found next unreported VMA, start from its beginning */
-			smap_gather_stats(priv, vma, &mss);
-		}
+	vma_start = vma->vm_start;
+	do {
+		smap_gather_stats(priv, vma, &mss, 0);
 		last_vma_end = vma->vm_end;
 
 		/*
-		 * If the VMA lock is not taken, we hold the often contended
-		 * mmap lock. This can happen if we had to fall back to the
-		 * mmap lock.
-		 *
-		 * To relieve pressure, check if it is indeed contended, then
-		 * temporarily release it.
+		 * Release mmap_lock temporarily if someone wants to
+		 * access it for write request.
 		 */
-		if (is_mmap_lock_contended(lock_ctx)) {
+		if (mmap_lock_is_contended(mm)) {
+			vma_iter_invalidate(&vmi);
 			unlock_ctx_mm(&priv->lock_ctx);
-			nr_contended++;
-			trace_android_vh_smaps_rollup_contended(mm->map_count,
-					nr_contended, &ret);
-			if (ret)
-				goto out_rel_mpol;
+			ret = lock_ctx_mm(&priv->lock_ctx);
+			if (ret) {
+				release_task_mempolicy(priv);
+				goto out_put_mm;
+			}
+
 			/*
-			 * Even though we previously fell back to mmap lock,
-			 * we try taking VMA lock for the next VMA, since it
-			 * might not be under modification. In the worst case
-			 * we will fall back to mmap lock again.
+			 * After dropping the lock, there are four cases to
+			 * consider. See the following example for explanation.
+			 *
+			 *   +------+------+-----------+
+			 *   | VMA1 | VMA2 | VMA3      |
+			 *   +------+------+-----------+
+			 *   |      |      |           |
+			 *  4k     8k     16k         400k
+			 *
+			 * Suppose we drop the lock after reading VMA2 due to
+			 * contention, then we get:
+			 *
+			 *	last_vma_end = 16k
+			 *
+			 * 1) VMA2 is freed, but VMA3 exists:
+			 *
+			 *    vma_next(vmi) will return VMA3.
+			 *    In this case, just continue from VMA3.
+			 *
+			 * 2) VMA2 still exists:
+			 *
+			 *    vma_next(vmi) will return VMA3.
+			 *    In this case, just continue from VMA3.
+			 *
+			 * 3) No more VMAs can be found:
+			 *
+			 *    vma_next(vmi) will return NULL.
+			 *    No more things to do, just break.
+			 *
+			 * 4) (last_vma_end - 1) is the middle of a vma (VMA'):
+			 *
+			 *    vma_next(vmi) will return VMA' whose range
+			 *    contains last_vma_end.
+			 *    Iterate VMA' from last_vma_end.
 			 */
-			ret = lock_vma_range(m, lock_ctx);
-			if (ret)
-				goto out_rel_mpol;
-			/* Resume from the last position. */
-			pos = last_vma_end;
-			vma_iter_init(&priv->iter, mm, pos);
+			vma = vma_next(&vmi);
+			/* Case 3 above */
+			if (!vma)
+				break;
+
+			/* Case 1 and 2 above */
+			if (vma->vm_start >= last_vma_end) {
+				smap_gather_stats(priv, vma, &mss, 0);
+				last_vma_end = vma->vm_end;
+				continue;
+			}
+
+			/* Case 4 above */
+			if (vma->vm_end > last_vma_end) {
+				smap_gather_stats(priv, vma, &mss, last_vma_end);
+				last_vma_end = vma->vm_end;
+			}
 		}
-		vma = proc_get_vma(m, &pos);
-	}
+	} for_each_vma(vmi, vma);
 
 empty_set:
 	show_vma_header_prefix(m, vma_start, last_vma_end, 0, 0, 0, 0);
@@ -1672,10 +1631,10 @@ empty_set:
 
 	__show_smap(m, &mss, true);
 
-out_unlock:
-	unlock_vma_range(lock_ctx);
-out_rel_mpol:
 	release_task_mempolicy(priv);
+	unlock_ctx_mm(&priv->lock_ctx);
+
+out_put_mm:
 	mmput(mm);
 out_put_task:
 	put_task_struct(priv->task);
@@ -1775,7 +1734,7 @@ static inline bool pte_is_pinned(struct vm_area_struct *vma, unsigned long addr,
 		return false;
 	if (!is_cow_mapping(vma->vm_flags))
 		return false;
-	if (likely(!test_bit(MMF_HAS_PINNED, &vma->vm_mm->flags)))
+	if (likely(!mm_flags_test(MMF_HAS_PINNED, vma->vm_mm)))
 		return false;
 	folio = vm_normal_folio(vma, addr, pte);
 	if (!folio)
@@ -2052,6 +2011,13 @@ static int add_to_pagemap(pagemap_entry_t *pme, struct pagemapread *pm)
 	return 0;
 }
 
+static bool __folio_page_mapped_exclusively(struct folio *folio, struct page *page)
+{
+	if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT))
+		return folio_precise_page_mapcount(folio, page) == 1;
+	return !folio_maybe_mapped_shared(folio);
+}
+
 static int pagemap_pte_hole(unsigned long start, unsigned long end,
 			    __always_unused int depth, struct mm_walk *walk)
 {
@@ -2142,7 +2108,7 @@ static pagemap_entry_t pte_to_pagemap_entry(struct pagemapread *pm,
 		if (!folio_test_anon(folio))
 			flags |= PM_FILE;
 		if ((flags & PM_PRESENT) &&
-		    folio_precise_page_mapcount(folio, page) == 1)
+		    __folio_page_mapped_exclusively(folio, page))
 			flags |= PM_MMAP_EXCLUSIVE;
 	}
 	if (vma->vm_flags & VM_SOFTDIRTY)
@@ -2172,9 +2138,6 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 		if (vma->vm_flags & VM_SOFTDIRTY)
 			flags |= PM_SOFT_DIRTY;
 
-		if (pmd_none(pmd))
-			goto populate_pagemap;
-
 		if (pmd_present(pmd)) {
 			page = pmd_page(pmd);
 
@@ -2187,7 +2150,7 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 				frame = pmd_pfn(pmd) + idx;
 		}
 #ifdef CONFIG_ARCH_ENABLE_THP_MIGRATION
-		else {
+		else if (is_swap_pmd(pmd)) {
 			swp_entry_t entry = pmd_to_swp_entry(pmd);
 			unsigned long offset;
 
@@ -2215,13 +2178,12 @@ static int pagemap_pmd_range(pmd_t *pmdp, unsigned long addr, unsigned long end,
 				flags |= PM_FILE;
 		}
 
-populate_pagemap:
 		for (; addr != end; addr += PAGE_SIZE, idx++) {
 			u64 cur_flags = flags;
 			pagemap_entry_t pme;
 
 			if (folio && (flags & PM_PRESENT) &&
-			    folio_precise_page_mapcount(folio, page + idx) == 1)
+			    __folio_page_mapped_exclusively(folio, page))
 				cur_flags |= PM_MMAP_EXCLUSIVE;
 
 			pme = make_pme(frame, cur_flags);
@@ -2273,12 +2235,14 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 	struct pagemapread *pm = walk->private;
 	struct vm_area_struct *vma = walk->vma;
 	u64 flags = 0, frame = 0;
+	spinlock_t *ptl;
 	int err = 0;
 	pte_t pte;
 
 	if (vma->vm_flags & VM_SOFTDIRTY)
 		flags |= PM_SOFT_DIRTY;
 
+	ptl = huge_pte_lock(hstate_vma(vma), walk->mm, ptep);
 	pte = huge_ptep_get(walk->mm, addr, ptep);
 	if (pte_present(pte)) {
 		struct folio *folio = page_folio(pte_page(pte));
@@ -2286,7 +2250,7 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 		if (!folio_test_anon(folio))
 			flags |= PM_FILE;
 
-		if (!folio_likely_mapped_shared(folio) &&
+		if (!folio_maybe_mapped_shared(folio) &&
 		    !hugetlb_pmd_shared(ptep))
 			flags |= PM_MMAP_EXCLUSIVE;
 
@@ -2306,11 +2270,12 @@ static int pagemap_hugetlb_range(pte_t *ptep, unsigned long hmask,
 
 		err = add_to_pagemap(&pme, pm);
 		if (err)
-			return err;
+			break;
 		if (pm->show_pfn && (flags & PM_PRESENT))
 			frame++;
 	}
 
+	spin_unlock(ptl);
 	cond_resched();
 
 	return err;
@@ -2526,7 +2491,8 @@ static int pagemap_release(struct inode *inode, struct file *file)
 #define PM_SCAN_CATEGORIES	(PAGE_IS_WPALLOWED | PAGE_IS_WRITTEN |	\
 				 PAGE_IS_FILE |	PAGE_IS_PRESENT |	\
 				 PAGE_IS_SWAPPED | PAGE_IS_PFNZERO |	\
-				 PAGE_IS_HUGE | PAGE_IS_SOFT_DIRTY)
+				 PAGE_IS_HUGE | PAGE_IS_SOFT_DIRTY |	\
+				 PAGE_IS_GUARD)
 #define PM_SCAN_FLAGS		(PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC)
 
 struct pagemap_scan_private {
@@ -2542,19 +2508,6 @@ static unsigned long pagemap_page_category(struct pagemap_scan_private *p,
 					   unsigned long addr, pte_t pte)
 {
 	unsigned long categories = 0;
-
-	if (pte_none(pte)) {
-		/*
-		 * An unpopulated pte carries no uffd-wp marker, i.e. it is not
-		 * write-protected, the same condition under which the present
-		 * and swap cases below report PAGE_IS_WRITTEN. Report it here
-		 * too so this generic path agrees with the PAGE_IS_WRITTEN fast
-		 * path in pagemap_scan_pmd_entry(), which reports pte_none as
-		 * written and, under PM_SCAN_WP_MATCHING, arms a marker. The
-		 * fast path applies no VMA test, so neither does this.
-		 */
-		return PAGE_IS_WRITTEN;
-	}
 
 	if (pte_present(pte)) {
 		struct page *page;
@@ -2580,12 +2533,14 @@ static unsigned long pagemap_page_category(struct pagemap_scan_private *p,
 		if (!pte_swp_uffd_wp_any(pte))
 			categories |= PAGE_IS_WRITTEN;
 
-		if (p->masks_of_interest & PAGE_IS_FILE) {
-			swp = pte_to_swp_entry(pte);
-			if (is_pfn_swap_entry(swp) &&
-			    !folio_test_anon(pfn_swap_entry_folio(swp)))
-				categories |= PAGE_IS_FILE;
-		}
+		swp = pte_to_swp_entry(pte);
+		if (is_guard_swp_entry(swp))
+			categories |= PAGE_IS_GUARD;
+		else if ((p->masks_of_interest & PAGE_IS_FILE) &&
+			 is_pfn_swap_entry(swp) &&
+			 !folio_test_anon(pfn_swap_entry_folio(swp)))
+			categories |= PAGE_IS_FILE;
+
 		if (pte_swp_soft_dirty(pte))
 			categories |= PAGE_IS_SOFT_DIRTY;
 	}
@@ -2618,9 +2573,6 @@ static unsigned long pagemap_thp_category(struct pagemap_scan_private *p,
 {
 	unsigned long categories = PAGE_IS_HUGE;
 
-	if (pmd_none(pmd))
-		return categories;
-
 	if (pmd_present(pmd)) {
 		struct page *page;
 
@@ -2638,7 +2590,7 @@ static unsigned long pagemap_thp_category(struct pagemap_scan_private *p,
 			categories |= PAGE_IS_PFNZERO;
 		if (pmd_soft_dirty(pmd))
 			categories |= PAGE_IS_SOFT_DIRTY;
-	} else {
+	} else if (is_swap_pmd(pmd)) {
 		swp_entry_t swp;
 
 		categories |= PAGE_IS_SWAPPED;
@@ -2716,19 +2668,15 @@ static void make_uffd_wp_huge_pte(struct vm_area_struct *vma,
 
 	psize = huge_page_size(hstate_vma(vma));
 
-	if (is_hugetlb_entry_migration(ptent)) {
+	if (is_hugetlb_entry_migration(ptent))
 		set_huge_pte_at(vma->vm_mm, addr, ptep,
 				pte_swp_mkuffd_wp(ptent), psize);
-	} else if (!huge_pte_none(ptent)) {
-		pte_t old_pte, new_pte;
-
-		old_pte = huge_ptep_modify_prot_start(vma, addr, ptep);
-		new_pte = huge_pte_mkuffd_wp(old_pte);
-		huge_ptep_modify_prot_commit(vma, addr, ptep, old_pte, new_pte);
-	} else {
+	else if (!huge_pte_none(ptent))
+		huge_ptep_modify_prot_commit(vma, addr, ptep, ptent,
+					     huge_pte_mkuffd_wp(ptent));
+	else
 		set_huge_pte_at(vma->vm_mm, addr, ptep,
 				make_pte_marker(PTE_MARKER_UFFD_WP), psize);
-	}
 }
 #endif /* CONFIG_HUGETLB_PAGE */
 
@@ -2941,21 +2889,18 @@ static int pagemap_scan_pmd_entry(pmd_t *pmd, unsigned long start,
 	spinlock_t *ptl;
 	int ret;
 
-	arch_enter_lazy_mmu_mode();
-
 	ret = pagemap_scan_thp_entry(pmd, start, end, walk);
-	if (ret != -ENOENT) {
-		arch_leave_lazy_mmu_mode();
+	if (ret != -ENOENT)
 		return ret;
-	}
 
 	ret = 0;
 	start_pte = pte = pte_offset_map_lock(vma->vm_mm, pmd, start, &ptl);
 	if (!pte) {
-		arch_leave_lazy_mmu_mode();
 		walk->action = ACTION_AGAIN;
 		return 0;
 	}
+
+	arch_enter_lazy_mmu_mode();
 
 	if ((p->arg.flags & PM_SCAN_WP_MATCHING) && !p->vec_out) {
 		/* Fast path for performing exclusive WP */
@@ -3025,8 +2970,8 @@ flush_and_return:
 	if (flush_end)
 		flush_tlb_range(vma, start, addr);
 
-	pte_unmap_unlock(start_pte, ptl);
 	arch_leave_lazy_mmu_mode();
+	pte_unmap_unlock(start_pte, ptl);
 
 	cond_resched();
 	return ret;
@@ -3072,7 +3017,7 @@ static int pagemap_scan_hugetlb_entry(pte_t *ptep, unsigned long hmask,
 	if (~categories & PAGE_IS_WRITTEN)
 		goto out_unlock;
 
-	if (end != start + huge_page_size(hstate_vma(vma))) {
+	if (end != start + HPAGE_SIZE) {
 		/* Partial HugeTLB page WP isn't possible. */
 		pagemap_scan_backout_range(p, start, end);
 		p->arg.walk_end = start;
@@ -3089,62 +3034,8 @@ out_unlock:
 
 	return ret;
 }
-
-/*
- * Write-protect the unpopulated hugetlb entries covering [addr, end) by
- * installing uffd-wp markers inline, exactly as pagemap_scan_hugetlb_entry()
- * does for populated entries.
- *
- * walk_hugetlb_range() currently calls ->pte_hole() once per huge page, so the
- * loop normally runs a single iteration; it is written to cover the full range
- * in case the walker ever coalesces adjacent holes.
- *
- * The obvious route -- uffd_wp_range() -> hugetlb_change_protection() --
- * cannot be used here: it takes hugetlb_vma_lock_write(), but the page-table
- * walker (walk_hugetlb_range()) already holds hugetlb_vma_lock_read() on the
- * same VMA, so the scanning thread would deadlock against itself. PMD sharing
- * is disabled on uffd-wp VMAs (hugetlb_unshare_all_pmds() at registration), so
- * the vma lock guards nothing that matters for these entries anyway.
- */
-static int pagemap_scan_hugetlb_hole_wp(struct vm_area_struct *vma,
-					unsigned long addr, unsigned long end)
-{
-	struct hstate *h = hstate_vma(vma);
-	unsigned long psize = huge_page_size(h);
-	struct mm_struct *mm = vma->vm_mm;
-	spinlock_t *ptl;
-	pte_t *ptep;
-	pte_t pte;
-
-	for (addr = ALIGN_DOWN(addr, psize); addr < end; addr += psize) {
-		ptep = huge_pte_alloc(mm, vma, addr, psize);
-		if (!ptep)
-			return -ENOMEM;
-
-		i_mmap_lock_write(vma->vm_file->f_mapping);
-		ptl = huge_pte_lock(h, mm, ptep);
-		pte = huge_ptep_get(mm, addr, ptep);
-		make_uffd_wp_huge_pte(vma, addr, ptep, pte);
-		/*
-		 * A none entry has no cached translation, so installing the
-		 * marker needs no TLB flush. Flush only if a fault populated
-		 * the entry between huge_pte_alloc() and the page table lock.
-		 */
-		if (!huge_pte_none(pte))
-			flush_hugetlb_tlb_range(vma, addr, addr + psize);
-		spin_unlock(ptl);
-		i_mmap_unlock_write(vma->vm_file->f_mapping);
-	}
-
-	return 0;
-}
 #else
 #define pagemap_scan_hugetlb_entry NULL
-static int pagemap_scan_hugetlb_hole_wp(struct vm_area_struct *vma,
-					unsigned long addr, unsigned long end)
-{
-	return 0;
-}
 #endif
 
 static int pagemap_scan_pte_hole(unsigned long addr, unsigned long end,
@@ -3152,38 +3043,19 @@ static int pagemap_scan_pte_hole(unsigned long addr, unsigned long end,
 {
 	struct pagemap_scan_private *p = walk->private;
 	struct vm_area_struct *vma = walk->vma;
-	unsigned long categories;
 	int ret, err;
 
-	if (!vma)
+	if (!vma || !pagemap_scan_is_interesting_page(p->cur_vma_category, p))
 		return 0;
 
-	/*
-	 * In a uffd-wp VMA an unpopulated range is treated as written:
-	 * uffd-wp registration populates page tables and installs markers
-	 * with WP_UNPOPULATED, so a missing marker means the range was
-	 * zapped. See the pte_none() handling in pagemap_page_category().
-	 *
-	 * hugetlb differs, see pagemap_hugetlb_category().
-	 */
-	categories = p->cur_vma_category;
-	if (userfaultfd_wp(vma) && !is_vm_hugetlb_page(vma))
-		categories |= PAGE_IS_WRITTEN;
-
-	if (!pagemap_scan_is_interesting_page(categories, p))
-		return 0;
-
-	ret = pagemap_scan_output(categories, p, addr, &end);
+	ret = pagemap_scan_output(p->cur_vma_category, p, addr, &end);
 	if (addr == end)
 		return ret;
 
 	if (~p->arg.flags & PM_SCAN_WP_MATCHING)
 		return ret;
 
-	if (is_vm_hugetlb_page(vma))
-		err = pagemap_scan_hugetlb_hole_wp(vma, addr, end);
-	else
-		err = uffd_wp_range(vma, addr, end - addr, true);
+	err = uffd_wp_range(vma, addr, end - addr, true);
 	if (err < 0)
 		ret = err;
 
@@ -3302,18 +3174,15 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
 	size_t n_ranges_out = 0;
 	int ret;
 
-	if (!mmget_not_zero(mm))
-		return -ESRCH;
-
 	ret = pagemap_scan_get_args(&p.arg, uarg);
 	if (ret)
-		goto out_mmput;
+		return ret;
 
 	p.masks_of_interest = p.arg.category_mask | p.arg.category_anyof_mask |
 			      p.arg.return_mask;
 	ret = pagemap_scan_init_bounce_buffer(&p);
 	if (ret)
-		goto out_mmput;
+		return ret;
 
 	for (walk_start = p.arg.start; walk_start < p.arg.end;
 			walk_start = p.arg.walk_end) {
@@ -3368,8 +3237,6 @@ static long do_pagemap_scan(struct mm_struct *mm, unsigned long uarg)
 		ret = -EFAULT;
 
 	kfree(p.vec_buf);
-out_mmput:
-	mmput(mm);
 	return ret;
 }
 
@@ -3383,11 +3250,11 @@ static long do_pagemap_cmd(struct file *file, unsigned int cmd,
 		return do_pagemap_scan(mm, arg);
 
 	default:
-		return -ENOIOCTLCMD;
+		return -EINVAL;
 	}
 }
 
-loff_t __pagemap_lseek(struct file *file, loff_t offset, int orig)
+static loff_t __pagemap_lseek(struct file *file, loff_t offset, int orig)
 {
 	unsigned long nr_subpages = __PAGE_SIZE / PAGE_SIZE;
 	loff_t ret;
@@ -3443,7 +3310,12 @@ static void gather_stats(struct page *page, struct numa_maps *md, int pte_dirty,
 			unsigned long nr_pages)
 {
 	struct folio *folio = page_folio(page);
-	int count = folio_precise_page_mapcount(folio, page);
+	int count;
+
+	if (IS_ENABLED(CONFIG_PAGE_MAPCOUNT))
+		count = folio_precise_page_mapcount(folio, page);
+	else
+		count = folio_average_page_mapcount(folio);
 
 	md->pages += nr_pages;
 	if (pte_dirty || folio_test_dirty(folio))
@@ -3559,17 +3431,22 @@ static int gather_pte_stats(pmd_t *pmd, unsigned long addr,
 static int gather_hugetlb_stats(pte_t *pte, unsigned long hmask,
 		unsigned long addr, unsigned long end, struct mm_walk *walk)
 {
-	pte_t huge_pte = huge_ptep_get(walk->mm, addr, pte);
+	pte_t huge_pte;
 	struct numa_maps *md;
 	struct page *page;
+	spinlock_t *ptl;
 
+	ptl = huge_pte_lock(hstate_vma(walk->vma), walk->mm, pte);
+	huge_pte = huge_ptep_get(walk->mm, addr, pte);
 	if (!pte_present(huge_pte))
-		return 0;
+		goto out;
 
 	page = pte_page(huge_pte);
 
 	md = walk->private;
 	gather_stats(page, md, pte_dirty(huge_pte), 1);
+out:
+	spin_unlock(ptl);
 	return 0;
 }
 

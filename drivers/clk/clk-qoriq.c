@@ -9,6 +9,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <dt-bindings/clock/fsl,qoriq-clockgen.h>
+#include <linux/cleanup.h>
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
 #include <linux/clkdev.h>
@@ -906,11 +907,13 @@ static const struct clockgen_pll_div *get_pll_div(struct clockgen *cg,
 	return &cg->pll[pll].div[div];
 }
 
-static struct clk * __init __printf(7, 8)
-create_mux_common(struct clockgen *cg, struct mux_hwclock *hwc,
-		  const struct clk_ops *ops, unsigned long min_rate,
-		  unsigned long max_rate, unsigned long pct80_rate,
-		  const char *fmt, ...)
+static struct clk * __init create_mux_common(struct clockgen *cg,
+					     struct mux_hwclock *hwc,
+					     const struct clk_ops *ops,
+					     unsigned long min_rate,
+					     unsigned long max_rate,
+					     unsigned long pct80_rate,
+					     const char *fmt, int idx)
 {
 	struct clk_init_data init = {};
 	struct clk *clk;
@@ -918,11 +921,8 @@ create_mux_common(struct clockgen *cg, struct mux_hwclock *hwc,
 	const char *parent_names[NUM_MUX_PARENTS];
 	char name[32];
 	int i, j;
-	va_list args;
 
-	va_start(args, fmt);
-	vsnprintf(name, sizeof(name), fmt, args);
-	va_end(args);
+	snprintf(name, sizeof(name), fmt, idx);
 
 	for (i = 0, j = 0; i < NUM_MUX_PARENTS; i++) {
 		unsigned long rate;
@@ -1066,11 +1066,8 @@ static void __init _clockgen_init(struct device_node *np, bool legacy);
 static void __init legacy_init_clockgen(struct device_node *np)
 {
 	if (!clockgen.node) {
-		struct device_node *parent_np;
-
-		parent_np = of_get_parent(np);
+		struct device_node *parent_np __free(device_node) = of_get_parent(np);
 		_clockgen_init(parent_np, true);
-		of_node_put(parent_np);
 	}
 }
 

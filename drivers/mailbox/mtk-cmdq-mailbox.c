@@ -434,14 +434,14 @@ static int cmdq_mbox_send_data(struct mbox_chan *chan, void *data)
 		if (curr_pa == end_pa - CMDQ_INST_SIZE ||
 		    curr_pa == end_pa) {
 			/* set to this task directly */
-			gce_addr = cmdq_convert_gce_addr(task->pa_base, cmdq->pdata);
-			writel(gce_addr, thread->base + CMDQ_THR_CURR_ADDR);
+			writel(task->pa_base >> cmdq->pdata->shift,
+			       thread->base + CMDQ_THR_CURR_ADDR);
 		} else {
 			cmdq_task_insert_into_thread(task);
 			smp_mb(); /* modify jump before enable thread */
 		}
-		gce_addr = cmdq_convert_gce_addr(task->pa_base + pkt->cmd_buf_size, cmdq->pdata);
-		writel(gce_addr, thread->base + CMDQ_THR_END_ADDR);
+		writel((task->pa_base + pkt->cmd_buf_size) >> cmdq->pdata->shift,
+		       thread->base + CMDQ_THR_END_ADDR);
 		cmdq_thread_resume(thread);
 	}
 	list_move_tail(&task->list_entry, &thread->task_busy_list);
@@ -506,10 +506,8 @@ static int cmdq_mbox_flush(struct mbox_chan *chan, unsigned long timeout)
 	int ret;
 
 	ret = pm_runtime_get_sync(cmdq->mbox.dev);
-	if (ret < 0) {
-		pm_runtime_put_noidle(cmdq->mbox.dev);
+	if (ret < 0)
 		return ret;
-	}
 
 	spin_lock_irqsave(&thread->chan->lock, flags);
 	if (list_empty(&thread->task_busy_list))
@@ -545,9 +543,6 @@ wait:
 				      enable, enable == 0, 1, timeout)) {
 		dev_err(cmdq->mbox.dev, "Fail to wait GCE thread 0x%x done\n",
 			(u32)(thread->base - cmdq->base));
-
-		pm_runtime_mark_last_busy(cmdq->mbox.dev);
-		pm_runtime_put_autosuspend(cmdq->mbox.dev);
 
 		return -EFAULT;
 	}
@@ -801,7 +796,7 @@ MODULE_DEVICE_TABLE(of, cmdq_of_ids);
 
 static struct platform_driver cmdq_drv = {
 	.probe = cmdq_probe,
-	.remove_new = cmdq_remove,
+	.remove = cmdq_remove,
 	.driver = {
 		.name = "mtk_cmdq",
 		.pm = &cmdq_pm_ops,

@@ -643,11 +643,8 @@ static int bcm63xx_spi_suspend(struct device *dev)
 {
 	struct spi_controller *host = dev_get_drvdata(dev);
 	struct bcm63xx_spi *bs = spi_controller_get_devdata(host);
-	int ret;
 
-	ret = spi_controller_suspend(host);
-	if (ret)
-		return ret;
+	spi_controller_suspend(host);
 
 	clk_disable_unprepare(bs->clk);
 
@@ -664,11 +661,7 @@ static int bcm63xx_spi_resume(struct device *dev)
 	if (ret)
 		return ret;
 
-	ret = spi_controller_resume(host);
-	if (ret) {
-		clk_disable_unprepare(bs->clk);
-		return ret;
-	}
+	spi_controller_resume(host);
 
 	return 0;
 }
@@ -683,7 +676,7 @@ static struct platform_driver bcm63xx_spi_driver = {
 	},
 	.id_table	= bcm63xx_spi_dev_match,
 	.probe		= bcm63xx_spi_probe,
-	.remove_new	= bcm63xx_spi_remove,
+	.remove		= bcm63xx_spi_remove,
 };
 
 module_platform_driver(bcm63xx_spi_driver);

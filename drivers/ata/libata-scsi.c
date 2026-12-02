@@ -37,6 +37,8 @@
 #include "libata.h"
 #include "libata-transport.h"
 
+#define ATA_SCSI_RBUF_SIZE	2048
+
 static DEFINE_SPINLOCK(ata_scsi_rbuf_lock);
 static u8 ata_scsi_rbuf[ATA_SCSI_RBUF_SIZE];
 
@@ -214,17 +216,21 @@ void ata_scsi_set_sense(struct ata_device *dev, struct scsi_cmnd *cmd,
 	scsi_build_sense(cmd, d_sense, sk, asc, ascq);
 }
 
-void ata_scsi_set_sense_information(struct ata_device *dev,
-				    struct scsi_cmnd *cmd,
-				    const struct ata_taskfile *tf)
+static void ata_scsi_set_sense_information(struct ata_queued_cmd *qc)
 {
 	u64 information;
 
-	information = ata_tf_read_block(tf, dev);
+	if (!(qc->flags & ATA_QCFLAG_RTF_FILLED)) {
+		ata_dev_dbg(qc->dev,
+			    "missing result TF: can't set INFORMATION sense field\n");
+		return;
+	}
+
+	information = ata_tf_read_block(&qc->result_tf, qc->dev);
 	if (information == U64_MAX)
 		return;
 
-	scsi_set_sense_information(cmd->sense_buffer,
+	scsi_set_sense_information(qc->scsicmd->sense_buffer,
 				   SCSI_SENSE_BUFFERSIZE, information);
 }
 
@@ -257,18 +263,12 @@ static void ata_scsi_set_passthru_sense_fields(struct ata_queued_cmd *qc)
 
 		/* descriptor format */
 		len = sb[7];
-		desc = (char *)scsi_sense_desc_find(sb, SCSI_SENSE_BUFFERSIZE, 9);
+		desc = (char *)scsi_sense_desc_find(sb, len + 8, 9);
 		if (!desc) {
-			/*
-			 * The descriptor is written at sb[8 + len] and is 14
-			 * bytes long, so it needs len + 22 bytes of buffer.
-			 */
-			if (len + 22 > SCSI_SENSE_BUFFERSIZE)
+			if (SCSI_SENSE_BUFFERSIZE < len + 14)
 				return;
 			sb[7] = len + 14;
 			desc = sb + 8 + len;
-		} else if (desc - sb > SCSI_SENSE_BUFFERSIZE - 14) {
-			return;
 		}
 		desc[0] = 9;
 		desc[1] = 12;
@@ -351,7 +351,7 @@ EXPORT_SYMBOL_GPL(ata_common_sdev_groups);
 /**
  *	ata_std_bios_param - generic bios head/sector/cylinder calculator used by sd.
  *	@sdev: SCSI device for which BIOS geometry is to be determined
- *	@bdev: block device associated with @sdev
+ *	@unused: gendisk associated with @sdev
  *	@capacity: capacity of SCSI device
  *	@geom: location to which geometry will be output
  *
@@ -366,7 +366,7 @@ EXPORT_SYMBOL_GPL(ata_common_sdev_groups);
  *	RETURNS:
  *	Zero.
  */
-int ata_std_bios_param(struct scsi_device *sdev, struct block_device *bdev,
+int ata_std_bios_param(struct scsi_device *sdev, struct gendisk *unused,
 		       sector_t capacity, int geom[])
 {
 	geom[0] = 255;
@@ -973,8 +973,7 @@ static void ata_gen_passthru_sense(struct ata_queued_cmd *qc)
  *	ata_gen_ata_sense - generate a SCSI fixed sense block
  *	@qc: Command that we are erroring out
  *
- *	Generate sense block for a failed ATA command @qc.  Descriptor
- *	format is used to accommodate LBA48 block address.
+ *	Generate sense block for a failed ATA command @qc.
  *
  *	LOCKING:
  *	None.
@@ -984,8 +983,6 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *qc)
 	struct ata_device *dev = qc->dev;
 	struct scsi_cmnd *cmd = qc->scsicmd;
 	struct ata_taskfile *tf = &qc->result_tf;
-	unsigned char *sb = cmd->sense_buffer;
-	u64 block;
 	u8 sense_key, asc, ascq;
 
 	if (ata_dev_disabled(dev)) {
@@ -1016,11 +1013,6 @@ static void ata_gen_ata_sense(struct ata_queued_cmd *qc)
 		ata_to_sense_error(tf->status, tf->error,
 				   &sense_key, &asc, &ascq);
 		ata_scsi_set_sense(dev, cmd, sense_key, asc, ascq);
-
-		block = ata_tf_read_block(&qc->result_tf, dev);
-		if (block != U64_MAX)
-			scsi_set_sense_information(sb, SCSI_SENSE_BUFFERSIZE,
-						   block);
 		return;
 	}
 
@@ -1143,7 +1135,7 @@ int ata_scsi_dev_config(struct scsi_device *sdev, struct queue_limits *lim,
 }
 
 /**
- *	ata_scsi_slave_alloc - Early setup of SCSI device
+ *	ata_scsi_sdev_init - Early setup of SCSI device
  *	@sdev: SCSI device to examine
  *
  *	This is called from scsi_alloc_sdev() when the scsi device
@@ -1153,7 +1145,7 @@ int ata_scsi_dev_config(struct scsi_device *sdev, struct queue_limits *lim,
  *	Defined by SCSI layer.  We don't really care.
  */
 
-int ata_scsi_slave_alloc(struct scsi_device *sdev)
+int ata_scsi_sdev_init(struct scsi_device *sdev)
 {
 	struct ata_port *ap = ata_shost_to_port(sdev->host);
 	struct device_link *link;
@@ -1176,10 +1168,10 @@ int ata_scsi_slave_alloc(struct scsi_device *sdev)
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(ata_scsi_slave_alloc);
+EXPORT_SYMBOL_GPL(ata_scsi_sdev_init);
 
 /**
- *	ata_scsi_device_configure - Set SCSI device attributes
+ *	ata_scsi_sdev_configure - Set SCSI device attributes
  *	@sdev: SCSI device to examine
  *	@lim: queue limits
  *
@@ -1191,8 +1183,7 @@ EXPORT_SYMBOL_GPL(ata_scsi_slave_alloc);
  *	Defined by SCSI layer.  We don't really care.
  */
 
-int ata_scsi_device_configure(struct scsi_device *sdev,
-		struct queue_limits *lim)
+int ata_scsi_sdev_configure(struct scsi_device *sdev, struct queue_limits *lim)
 {
 	struct ata_port *ap = ata_shost_to_port(sdev->host);
 	struct ata_device *dev = __ata_scsi_find_dev(ap, sdev);
@@ -1202,10 +1193,10 @@ int ata_scsi_device_configure(struct scsi_device *sdev,
 
 	return 0;
 }
-EXPORT_SYMBOL_GPL(ata_scsi_device_configure);
+EXPORT_SYMBOL_GPL(ata_scsi_sdev_configure);
 
 /**
- *	ata_scsi_slave_destroy - SCSI device is about to be destroyed
+ *	ata_scsi_sdev_destroy - SCSI device is about to be destroyed
  *	@sdev: SCSI device to be destroyed
  *
  *	@sdev is about to be destroyed for hot/warm unplugging.  If
@@ -1218,7 +1209,7 @@ EXPORT_SYMBOL_GPL(ata_scsi_device_configure);
  *	LOCKING:
  *	Defined by SCSI layer.  We don't really care.
  */
-void ata_scsi_slave_destroy(struct scsi_device *sdev)
+void ata_scsi_sdev_destroy(struct scsi_device *sdev)
 {
 	struct ata_port *ap = ata_shost_to_port(sdev->host);
 	unsigned long flags;
@@ -1238,7 +1229,7 @@ void ata_scsi_slave_destroy(struct scsi_device *sdev)
 
 	kfree(sdev->dma_drain_buf);
 }
-EXPORT_SYMBOL_GPL(ata_scsi_slave_destroy);
+EXPORT_SYMBOL_GPL(ata_scsi_sdev_destroy);
 
 /**
  *	ata_scsi_start_stop_xlat - Translate SCSI START STOP UNIT command
@@ -1344,17 +1335,8 @@ static unsigned int ata_scsi_flush_xlat(struct ata_queued_cmd *qc)
  */
 static void scsi_6_lba_len(const u8 *cdb, u64 *plba, u32 *plen)
 {
-	u64 lba = 0;
-	u32 len;
-
-	lba |= ((u64)(cdb[1] & 0x1f)) << 16;
-	lba |= ((u64)cdb[2]) << 8;
-	lba |= ((u64)cdb[3]);
-
-	len = cdb[4];
-
-	*plba = lba;
-	*plen = len;
+	*plba = get_unaligned_be24(&cdb[1]) & 0x1fffff;
+	*plen = cdb[4];
 }
 
 /**
@@ -1677,9 +1659,8 @@ static void ata_qc_done(struct ata_queued_cmd *qc)
 
 void ata_scsi_deferred_qc_work(struct work_struct *work)
 {
-	struct ata_link *link =
-		container_of(work, struct ata_link, deferred_qc_work);
-	struct ata_port *ap = link->ap;
+	struct ata_port *ap =
+		container_of(work, struct ata_port, deferred_qc_work);
 	struct ata_queued_cmd *qc;
 	unsigned long flags;
 
@@ -1690,97 +1671,42 @@ void ata_scsi_deferred_qc_work(struct work_struct *work)
 	 * such case, we should not need any more deferring the qc, so warn if
 	 * qc_defer() says otherwise.
 	 */
-	qc = link->deferred_qc;
+	qc = ap->deferred_qc;
 	if (qc && !ata_port_eh_scheduled(ap)) {
 		WARN_ON_ONCE(ap->ops->qc_defer(qc));
-		link->deferred_qc = NULL;
+		ap->deferred_qc = NULL;
 		ata_qc_issue(qc);
 	}
 
 	spin_unlock_irqrestore(ap->lock, flags);
 }
 
-enum scsi_timeout_action ata_scsi_requeue_deferred_qc(struct ata_port *ap,
-					struct scsi_cmnd *timedout_scmd)
+void ata_scsi_requeue_deferred_qc(struct ata_port *ap)
 {
-	enum scsi_timeout_action action = SCSI_EH_NOT_HANDLED;
-	struct ata_queued_cmd *qc;
-	struct ata_link *link;
-	u32 host_byte;
+	struct ata_queued_cmd *qc = ap->deferred_qc;
+	struct scsi_cmnd *scmd;
 
 	lockdep_assert_held(ap->lock);
 
 	/*
-	 * If we have deferred QCs when a reset, a timeout or an NCQ command
-	 * fails, do not try to be smart about what to do with the deferred
-	 * commands and simply terminate them and let the SCSI layer decide
-	 * what to do.
+	 * If we have a deferred qc when a reset occurs or NCQ commands fail,
+	 * do not try to be smart about what to do with this deferred command
+	 * and simply retry it by completing it with DID_SOFT_ERROR.
 	 */
-	ata_for_each_link(link, ap, PMP_FIRST) {
-		qc = link->deferred_qc;
-		if (!qc)
-			continue;
+	if (!qc)
+		return;
 
-		/*
-		 * Clear the deferred QC so that the deferred work does not try
-		 * to issue it.
-		 */
-		link->deferred_qc = NULL;
-		cancel_work(&link->deferred_qc_work);
-
-		/*
-		 * We are going to complete some scsi command, either with
-		 * DID_TIME_OUT if the command timed out while waiting for being
-		 * issued, or with DID_REQUEUE if another command timed out or
-		 * we had a failed command. However, the block layer may re-issue
-		 * these commands immediately, keeping the scsi host busy and
-		 * thus preventing the SCSI EH task from running.
-		 * So schedule EH on the port to prevent accepting new commands
-		 * until everything is sorted out with the error or timeout that
-		 * got us here in the first place. Note that we set EH pending
-		 * on the port before calling ata_port_schedule_eh() so that we
-		 * do not reenter this function from ata_eh_set_pending() with
-		 * timedout_scmd being NULL and erroneously retry deferred QCs
-		 * that have timed out on other links.
-		 */
-		if (!ata_port_eh_scheduled(ap)) {
-			ap->pflags |= ATA_PFLAG_EH_PENDING;
-			ata_port_schedule_eh(ap);
-		}
-
-		/*
-		 * If we are being called from scsi_timeout(), then we have a
-		 * non-NULL timedout_scmd. If the timed out command is for a
-		 * deferred QC, terminate that deferred QC with DID_TIME_OUT and
-		 * requeue all other deferred QCs. In this case we need to
-		 * return SCSI_EH_DONE, because the timed out command was
-		 * handled.
-		 * If the timed out command is not for a deferred QC, we need to
-		 * requeue all deferred QCs, and return SCSI_EH_NOT_HANDLED so
-		 * that the timed out command gets added to the EH work queue
-		 * with scsi_eh_scmd_add(), for later handling with libata EH
-		 * ata_scsi_cmd_error_handler().
-		 * If timedout_scmd is NULL, we simply need to requeue all
-		 * deferred QCs and the return value does not matter as we were
-		 * not called from scsi_timeout().
-		 */
-		if (timedout_scmd && qc->scsicmd == timedout_scmd) {
-			host_byte = DID_TIME_OUT;
-			action = SCSI_EH_DONE;
-		} else {
-			host_byte = DID_REQUEUE;
-		}
-		qc->scsicmd->result = host_byte << 16;
-		ata_qc_done(qc);
-	}
-
-	return action;
+	scmd = qc->scsicmd;
+	ap->deferred_qc = NULL;
+	cancel_work(&ap->deferred_qc_work);
+	ata_qc_free(qc);
+	scmd->result = (DID_SOFT_ERROR << 16);
+	scsi_done(scmd);
 }
 
-static void ata_scsi_schedule_deferred_qc(struct ata_link *link)
+static void ata_scsi_schedule_deferred_qc(struct ata_port *ap)
 {
-	struct ata_queued_cmd *qc = link->deferred_qc;
-	struct ata_port *ap = link->ap;
+	struct ata_queued_cmd *qc = ap->deferred_qc;
 
 	lockdep_assert_held(ap->lock);
 
@@ -1793,44 +1719,16 @@ static void ata_scsi_schedule_deferred_qc(struct ata_link *link)
 		return;
 
 	if (ata_port_eh_scheduled(ap)) {
-		ata_scsi_requeue_deferred_qc(ap, NULL);
+		ata_scsi_requeue_deferred_qc(ap);
 		return;
 	}
 	if (!ap->ops->qc_defer(qc))
-		queue_work(system_highpri_wq, &link->deferred_qc_work);
+		queue_work(system_highpri_wq, &ap->deferred_qc_work);
 }
-
-static enum scsi_timeout_action
-ata_scsi_retry_deferred_qc(struct ata_port *ap, struct scsi_cmnd *scmd)
-{
-	enum scsi_timeout_action action;
-	unsigned long flags;
-
-	spin_lock_irqsave(ap->lock, flags);
-	action = ata_scsi_requeue_deferred_qc(ap, scmd);
-	spin_unlock_irqrestore(ap->lock, flags);
-
-	return action;
-}
-
-enum scsi_timeout_action ata_scsi_eh_timed_out(struct scsi_cmnd *scmd)
-{
-	struct ata_port *ap = ata_shost_to_port(scmd->device->host);
-
-	/*
-	 * ata_scsi_cmd_error_handler() takes care of commands that timed out
-	 * while executing. However, if we have deferred QCs while a timeout
-	 * triggers, we must requeue these commands for retry so that we do not
-	 * unnecessarily delay starting the SCSI EH task until these deferred
-	 * commands also time out.
-	 */
-	return ata_scsi_retry_deferred_qc(ap, scmd);
-}
-EXPORT_SYMBOL_GPL(ata_scsi_eh_timed_out);
 
 static void ata_scsi_qc_complete(struct ata_queued_cmd *qc)
 {
-	struct ata_link *link = qc->dev->link;
+	struct ata_port *ap = qc->ap;
 	struct scsi_cmnd *cmd = qc->scsicmd;
 	u8 *cdb = cmd->cmnd;
 	bool have_sense = qc->flags & ATA_QCFLAG_SENSE_VALID;
@@ -1853,29 +1751,30 @@ static void ata_scsi_qc_complete(struct ata_queued_cmd *qc)
 		ata_scsi_set_passthru_sense_fields(qc);
 		if (is_ck_cond_request)
 			set_status_byte(qc->scsicmd, SAM_STAT_CHECK_CONDITION);
-	} else if (is_error && !have_sense) {
-		ata_gen_ata_sense(qc);
+	} else if (is_error) {
+		if (!have_sense)
+			ata_gen_ata_sense(qc);
+		ata_scsi_set_sense_information(qc);
 	}
 
 	ata_qc_done(qc);
 
-	ata_scsi_schedule_deferred_qc(link);
+	ata_scsi_schedule_deferred_qc(ap);
 }
 
 static int ata_scsi_qc_issue(struct ata_port *ap, struct ata_queued_cmd *qc)
 {
-	struct ata_link *link = qc->dev->link;
 	int ret;
 
 	if (!ap->ops->qc_defer)
-		goto issue_qc;
+		goto issue;
 
 	/*
 	 * If we already have a deferred qc, then rely on the SCSI layer to
 	 * requeue and defer all incoming commands until the deferred qc is
 	 * processed, once all on-going commands complete.
 	 */
-	if (link->deferred_qc) {
+	if (ap->deferred_qc) {
 		ata_qc_free(qc);
 		return SCSI_MLQUEUE_DEVICE_BUSY;
 	}
@@ -1887,46 +1786,38 @@ static int ata_scsi_qc_issue(struct ata_port *ap, struct ata_queued_cmd *qc)
 		break;
 	case ATA_DEFER_LINK:
 		ret = SCSI_MLQUEUE_DEVICE_BUSY;
-		goto defer_qc;
-	case ATA_DEFER_LINK_EXCL:
-		/*
-		 * Drivers making use of ap->excl_link cannot store the QC in
-		 * link->deferred_qc, because the ap->excl_link handling is
-		 * incompatible with the link->deferred_qc workqueue handling.
-		 */
-		ret = SCSI_MLQUEUE_DEVICE_BUSY;
-		goto free_qc;
+		break;
 	case ATA_DEFER_PORT:
 		ret = SCSI_MLQUEUE_HOST_BUSY;
-		goto free_qc;
+		break;
 	default:
 		WARN_ON_ONCE(1);
 		ret = SCSI_MLQUEUE_HOST_BUSY;
-		goto free_qc;
+		break;
 	}
 
-issue_qc:
+	if (ret) {
+		/*
+		 * We must defer this qc: if this is not an NCQ command, keep
+		 * this qc as a deferred one and report to the SCSI layer that
+		 * we issued it so that it is not requeued. The deferred qc will
+		 * be issued with the port deferred_qc_work once all on-going
+		 * commands complete.
+		 */
+		if (!ata_is_ncq(qc->tf.protocol)) {
+			ap->deferred_qc = qc;
+			return 0;
+		}
+
+		/* Force a requeue of the command to defer its execution. */
+		ata_qc_free(qc);
+		return ret;
+	}
+
+issue:
 	ata_qc_issue(qc);
+
 	return 0;
-
-defer_qc:
-	/*
-	 * We must defer this qc: if this is not an NCQ command, keep
-	 * this qc as a deferred one and report to the SCSI layer that
-	 * we issued it so that it is not requeued. The deferred qc will
-	 * be issued with the port deferred_qc_work once all on-going
-	 * commands complete.
-	 */
-	if (!ata_is_ncq(qc->tf.protocol)) {
-		link->deferred_qc = qc;
-		return 0;
-	}
-
-free_qc:
-	/* Force a requeue of the command to defer its execution. */
-	ata_qc_free(qc);
-
-	return ret;
 }
 
 /**
@@ -1989,18 +1880,6 @@ static int ata_scsi_translate(struct ata_device *dev, struct scsi_cmnd *cmd,
 	if (xlat_func(qc))
 		goto done;
 
-	/*
-	 * A data-out request may contain pages pinned without write access.
-	 * Reject a translated data-in command before issuing it, since its
-	 * completion handler may write to the buffer even if the device fails.
-	 */
-	if (unlikely(cmd->sc_data_direction == DMA_TO_DEVICE &&
-		     ata_is_data(qc->tf.protocol) &&
-		     !(qc->tf.flags & ATA_TFLAG_WRITE))) {
-		ata_scsi_set_sense(dev, cmd, ABORTED_COMMAND, 0x4b, 0x0a);
-		goto done;
-	}
-
 	return ata_scsi_qc_issue(ap, qc);
 
 done:
@@ -2032,24 +1911,13 @@ static void ata_scsi_rbuf_fill(struct ata_device *dev, struct scsi_cmnd *cmd,
 	unsigned long flags;
 	unsigned int len;
 
-	/* A data-out request may contain pages pinned without write access. */
-	if (cmd->sc_data_direction == DMA_TO_DEVICE) {
-		ata_scsi_set_sense(dev, cmd, ABORTED_COMMAND, 0x4b, 0x0a);
-		return;
-	}
-
 	spin_lock_irqsave(&ata_scsi_rbuf_lock, flags);
 
 	memset(ata_scsi_rbuf, 0, ATA_SCSI_RBUF_SIZE);
 	len = actor(dev, cmd, ata_scsi_rbuf);
 	if (len) {
-		if (WARN_ON(len > ATA_SCSI_RBUF_SIZE)) {
-			ata_scsi_set_sense(dev, cmd, ABORTED_COMMAND, 0, 0);
-			spin_unlock_irqrestore(&ata_scsi_rbuf_lock, flags);
-			return;
-		}
 		sg_copy_from_buffer(scsi_sglist(cmd), scsi_sg_count(cmd),
-				    ata_scsi_rbuf, len);
+				    ata_scsi_rbuf, ATA_SCSI_RBUF_SIZE);
 		cmd->result = SAM_STAT_GOOD;
 		if (scsi_bufflen(cmd) > len)
 			scsi_set_resid(cmd, scsi_bufflen(cmd) - len);
@@ -3048,19 +2916,7 @@ static void atapi_qc_complete(struct ata_queued_cmd *qc)
 		if (qc->cdb[0] == ALLOW_MEDIUM_REMOVAL && qc->dev->sdev)
 			qc->dev->sdev->locked = 0;
 
-		/*
-		 * Report CHECK CONDITION unless the command was terminated
-		 * with a host byte set. Only set the status byte, so that the
-		 * SCSI midlayer internal byte, which scsi_check_sense() may
-		 * have set from the sense data, is preserved.
-		 */
-		if (get_host_byte(cmd) == DID_OK)
-			set_status_byte(cmd, SAM_STAT_CHECK_CONDITION);
-		ata_qc_done(qc);
-		return;
-	}
-
-	if (cmd->result) {
+		qc->scsicmd->result = SAM_STAT_CHECK_CONDITION;
 		ata_qc_done(qc);
 		return;
 	}
@@ -3094,13 +2950,6 @@ static unsigned int atapi_xlat(struct ata_queued_cmd *qc)
 	memcpy(qc->cdb, scmd->cmnd, scmd->cmd_len);
 
 	qc->complete_fn = atapi_qc_complete;
-
-	/* atapi_fixup_inquiry() writes to the buffer on successful completion. */
-	if (scmd->sc_data_direction == DMA_TO_DEVICE &&
-	    scmd->cmnd[0] == INQUIRY) {
-		ata_scsi_set_sense(dev, scmd, ABORTED_COMMAND, 0x4b, 0x0a);
-		return 1;
-	}
 
 	qc->tf.flags |= ATA_TFLAG_ISADDR | ATA_TFLAG_DEVICE;
 	if (scmd->sc_data_direction == DMA_TO_DEVICE) {
@@ -3511,11 +3360,6 @@ static unsigned int ata_scsi_pass_thru(struct ata_queued_cmd *qc)
 	if (is_multi_taskfile(tf)) {
 		unsigned int multi_count = 1 << (cdb[1] >> 5);
 
-		if (!dev->multi_count) {
-			ata_scsi_set_sense(dev, scmd, ABORTED_COMMAND, 0, 0);
-			return 1;
-		}
-
 		/* compare the passed through multi_count
 		 * with the cached multi_count of libata
 		 */
@@ -3588,13 +3432,17 @@ static unsigned int ata_scsi_pass_thru(struct ata_queued_cmd *qc)
 static size_t ata_format_dsm_trim_descr(struct scsi_cmnd *cmd, u32 trmax,
 					u64 sector, u32 count)
 {
-	size_t len = ATA_SECT_SIZE;
+	struct scsi_device *sdp = cmd->device;
+	size_t len = sdp->sector_size;
 	size_t r;
 	__le64 *buf;
 	u32 i = 0;
 	unsigned long flags;
 
-	BUILD_BUG_ON(ATA_SECT_SIZE > ATA_SCSI_RBUF_SIZE);
+	WARN_ON(len > ATA_SCSI_RBUF_SIZE);
+
+	if (len > ATA_SCSI_RBUF_SIZE)
+		len = ATA_SCSI_RBUF_SIZE;
 
 	spin_lock_irqsave(&ata_scsi_rbuf_lock, flags);
 	buf = ((void *)ata_scsi_rbuf);
@@ -3629,11 +3477,13 @@ static unsigned int ata_scsi_write_same_xlat(struct ata_queued_cmd *qc)
 {
 	struct ata_taskfile *tf = &qc->tf;
 	struct scsi_cmnd *scmd = qc->scsicmd;
+	struct scsi_device *sdp = scmd->device;
+	size_t len = sdp->sector_size;
 	struct ata_device *dev = qc->dev;
 	const u8 *cdb = scmd->cmnd;
 	u64 block;
 	u32 n_block;
-	const u32 trmax = ATA_MAX_TRIM_RNUM;
+	const u32 trmax = len >> 3;
 	u32 size;
 	u16 fp;
 	u8 bp = 0xff;
@@ -3677,13 +3527,13 @@ static unsigned int ata_scsi_write_same_xlat(struct ata_queued_cmd *qc)
 		goto invalid_param_len;
 
 	/*
-	 * The TRIM descriptor is a single 512-byte page, which is the maximum
-	 * WRITE SAME length advertised in the Block Limits VPD page. For DATA
-	 * SET MANAGEMENT TRIM the COUNT field (aka nsect) is the number of
-	 * 512-byte blocks to be transferred.
+	 * size must match sector size in bytes
+	 * For DATA SET MANAGEMENT TRIM in ACS-2 nsect (aka count)
+	 * is defined as number of 512 byte blocks to be transferred.
 	 */
+
 	size = ata_format_dsm_trim_descr(scmd, trmax, block, n_block);
-	if (size != ATA_SECT_SIZE)
+	if (size != len)
 		goto invalid_param_len;
 
 	if (ata_ncq_enabled(dev) && ata_fpdma_dsm_supported(dev)) {
@@ -3709,12 +3559,6 @@ static unsigned int ata_scsi_write_same_xlat(struct ata_queued_cmd *qc)
 		     ATA_TFLAG_WRITE;
 
 	ata_qc_set_pc_nbytes(qc);
-	/*
-	 * The DSM TRIM payload is a single 512-byte page, which may be smaller
-	 * than the WRITE SAME data-out buffer (one logical block); only
-	 * transfer that page so the length matches the COUNT field.
-	 */
-	qc->nbytes = size;
 
 	return 0;
 
@@ -4908,24 +4752,23 @@ void ata_scsi_scan_host(struct ata_port *ap, int sync)
  *	ata_scsi_offline_dev - offline attached SCSI device
  *	@dev: ATA device to offline attached SCSI device for
  *
- *	This function is called from ata_eh_hotplug() and responsible
- *	for taking the SCSI device attached to @dev offline.  This
- *	function is called with host lock which protects dev->sdev
- *	against clearing.
+ *	This function is called from ata_eh_detach_dev() and is responsible for
+ *	taking the SCSI device attached to @dev offline.  This function is
+ *	called with host lock which protects dev->sdev against clearing.
  *
  *	LOCKING:
  *	spin_lock_irqsave(host lock)
  *
  *	RETURNS:
- *	1 if attached SCSI device exists, 0 otherwise.
+ *	true if attached SCSI device exists, false otherwise.
  */
-int ata_scsi_offline_dev(struct ata_device *dev)
+bool ata_scsi_offline_dev(struct ata_device *dev)
 {
 	if (dev->sdev) {
 		scsi_device_set_state(dev->sdev, SDEV_OFFLINE);
-		return 1;
+		return true;
 	}
-	return 0;
+	return false;
 }
 
 /**

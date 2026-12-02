@@ -53,7 +53,7 @@ static void ip6_datagram_flow_key_init(struct flowi6 *fl6,
 	fl6->fl6_dport = inet->inet_dport;
 	fl6->fl6_sport = inet->inet_sport;
 	fl6->flowlabel = ip6_make_flowinfo(np->tclass, np->flow_label);
-	fl6->flowi6_uid = sk->sk_uid;
+	fl6->flowi6_uid = sk_uid(sk);
 
 	if (!oif)
 		oif = np->sticky_pktinfo.ipi6_ifindex;
@@ -127,7 +127,7 @@ void ip6_datagram_release_cb(struct sock *sk)
 
 	rcu_read_lock();
 	dst = __sk_dst_get(sk);
-	if (!dst || !dst->obsolete ||
+	if (!dst || !READ_ONCE(dst->obsolete) ||
 	    dst->ops->check(dst, inet6_sk(sk)->dst_cookie)) {
 		rcu_read_unlock();
 		return;
@@ -148,7 +148,6 @@ int __ip6_datagram_connect(struct sock *sk, struct sockaddr *uaddr,
 	__be32			fl6_flowlabel = 0;
 	__be32			old_fl6_flowlabel;
 	__be16			old_dport;
-	int			old_bound_dev_if;
 	int			addr_type;
 	int			err;
 
@@ -219,8 +218,6 @@ ipv4_connected:
 		goto out;
 	}
 
-	old_bound_dev_if = sk->sk_bound_dev_if;
-
 	if (__ipv6_addr_needs_scope_id(addr_type)) {
 		if (addr_len >= sizeof(struct sockaddr_in6) &&
 		    usin->sin6_scope_id) {
@@ -263,7 +260,6 @@ ipv4_connected:
 		sk->sk_v6_daddr = old_daddr;
 		np->flow_label = old_fl6_flowlabel;
 		inet->inet_dport = old_dport;
-		WRITE_ONCE(sk->sk_bound_dev_if, old_bound_dev_if);
 		goto out;
 	}
 
@@ -621,18 +617,6 @@ void ip6_datagram_recv_common_ctl(struct sock *sk, struct msghdr *msg,
 	}
 }
 
-static u16 ipv6_get_exthdr_len(const struct sk_buff *skb, const u8 *ptr)
-{
-	u16 len;
-
-	if (ptr + 2 > skb_tail_pointer(skb))
-		return 0;
-
-	len = (ptr[1] + 1) << 3;
-
-	return (len <= skb_tail_pointer(skb) - ptr) ? len : 0;
-}
-
 void ip6_datagram_recv_specific_ctl(struct sock *sk, struct msghdr *msg,
 				    struct sk_buff *skb)
 {
@@ -659,10 +643,7 @@ void ip6_datagram_recv_specific_ctl(struct sock *sk, struct msghdr *msg,
 	/* HbH is allowed only once */
 	if (np->rxopt.bits.hopopts && (opt->flags & IP6SKB_HOPBYHOP)) {
 		u8 *ptr = nh + sizeof(struct ipv6hdr);
-		u16 len = ipv6_get_exthdr_len(skb, ptr);
-
-		if (len)
-			put_cmsg(msg, SOL_IPV6, IPV6_HOPOPTS, len, ptr);
+		put_cmsg(msg, SOL_IPV6, IPV6_HOPOPTS, (ptr[1]+1)<<3, ptr);
 	}
 
 	if (opt->lastopt &&
@@ -683,37 +664,26 @@ void ip6_datagram_recv_specific_ctl(struct sock *sk, struct msghdr *msg,
 			unsigned int len;
 			u8 *ptr = nh + off;
 
-			if (ptr + 2 > skb_tail_pointer(skb))
-				return;
-
 			switch (nexthdr) {
 			case IPPROTO_DSTOPTS:
 				nexthdr = ptr[0];
-				len = ipv6_get_exthdr_len(skb, ptr);
-				if (!len)
-					return;
+				len = (ptr[1] + 1) << 3;
 				if (np->rxopt.bits.dstopts)
 					put_cmsg(msg, SOL_IPV6, IPV6_DSTOPTS, len, ptr);
 				break;
 			case IPPROTO_ROUTING:
 				nexthdr = ptr[0];
-				len = ipv6_get_exthdr_len(skb, ptr);
-				if (!len)
-					return;
+				len = (ptr[1] + 1) << 3;
 				if (np->rxopt.bits.srcrt)
 					put_cmsg(msg, SOL_IPV6, IPV6_RTHDR, len, ptr);
 				break;
 			case IPPROTO_AH:
 				nexthdr = ptr[0];
 				len = (ptr[1] + 2) << 2;
-				if (ptr + len > skb_tail_pointer(skb))
-					return;
 				break;
 			default:
 				nexthdr = ptr[0];
-				len = ipv6_get_exthdr_len(skb, ptr);
-				if (!len)
-					return;
+				len = (ptr[1] + 1) << 3;
 				break;
 			}
 
@@ -735,31 +705,19 @@ void ip6_datagram_recv_specific_ctl(struct sock *sk, struct msghdr *msg,
 	}
 	if (np->rxopt.bits.ohopopts && (opt->flags & IP6SKB_HOPBYHOP)) {
 		u8 *ptr = nh + sizeof(struct ipv6hdr);
-		u16 len = ipv6_get_exthdr_len(skb, ptr);
-
-		if (len)
-			put_cmsg(msg, SOL_IPV6, IPV6_2292HOPOPTS, len, ptr);
+		put_cmsg(msg, SOL_IPV6, IPV6_2292HOPOPTS, (ptr[1]+1)<<3, ptr);
 	}
 	if (np->rxopt.bits.odstopts && opt->dst0) {
 		u8 *ptr = nh + opt->dst0;
-		u16 len = ipv6_get_exthdr_len(skb, ptr);
-
-		if (len)
-			put_cmsg(msg, SOL_IPV6, IPV6_2292DSTOPTS, len, ptr);
+		put_cmsg(msg, SOL_IPV6, IPV6_2292DSTOPTS, (ptr[1]+1)<<3, ptr);
 	}
 	if (np->rxopt.bits.osrcrt && opt->srcrt) {
 		struct ipv6_rt_hdr *rthdr = (struct ipv6_rt_hdr *)(nh + opt->srcrt);
-		u16 len = ipv6_get_exthdr_len(skb, (u8 *)rthdr);
-
-		if (len)
-			put_cmsg(msg, SOL_IPV6, IPV6_2292RTHDR, len, rthdr);
+		put_cmsg(msg, SOL_IPV6, IPV6_2292RTHDR, (rthdr->hdrlen+1) << 3, rthdr);
 	}
 	if (np->rxopt.bits.odstopts && opt->dst1) {
 		u8 *ptr = nh + opt->dst1;
-		u16 len = ipv6_get_exthdr_len(skb, ptr);
-
-		if (len)
-			put_cmsg(msg, SOL_IPV6, IPV6_2292DSTOPTS, len, ptr);
+		put_cmsg(msg, SOL_IPV6, IPV6_2292DSTOPTS, (ptr[1]+1)<<3, ptr);
 	}
 	if (np->rxopt.bits.rxorigdstaddr) {
 		struct sockaddr_in6 sin6;
@@ -1116,9 +1074,9 @@ void __ip6_dgram_sock_seq_show(struct seq_file *seq, struct sock *sp,
 		   sk_wmem_alloc_get(sp),
 		   rqueue,
 		   0, 0L, 0,
-		   from_kuid_munged(seq_user_ns(seq), sock_i_uid(sp)),
+		   from_kuid_munged(seq_user_ns(seq), sk_uid(sp)),
 		   0,
 		   sock_i_ino(sp),
 		   refcount_read(&sp->sk_refcnt), sp,
-		   atomic_read(&sp->sk_drops));
+		   sk_drops_read(sp));
 }

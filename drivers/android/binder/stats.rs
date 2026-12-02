@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
-// Copyright (C) 2024 Google LLC.
+// Copyright (C) 2025 Google LLC.
 
 //! Keep track of statistics for binder_logs.
 
@@ -20,6 +20,7 @@ pub(crate) struct BinderStats {
 
 impl BinderStats {
     pub(crate) const fn new() -> Self {
+        #[expect(clippy::declare_interior_mutable_const)]
         const ZERO: AtomicU32 = AtomicU32::new(0);
 
         Self {

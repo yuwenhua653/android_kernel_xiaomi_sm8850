@@ -27,31 +27,6 @@ static int
 cifs_ses_add_channel(struct cifs_ses *ses,
 		     struct cifs_server_iface *iface);
 
-bool
-is_server_using_iface(struct TCP_Server_Info *server,
-		      struct cifs_server_iface *iface)
-{
-	struct sockaddr_in *i4 = (struct sockaddr_in *)&iface->sockaddr;
-	struct sockaddr_in6 *i6 = (struct sockaddr_in6 *)&iface->sockaddr;
-	struct sockaddr_in *s4 = (struct sockaddr_in *)&server->dstaddr;
-	struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&server->dstaddr;
-
-	if (server->dstaddr.ss_family != iface->sockaddr.ss_family)
-		return false;
-	if (server->dstaddr.ss_family == AF_INET) {
-		if (s4->sin_addr.s_addr != i4->sin_addr.s_addr)
-			return false;
-	} else if (server->dstaddr.ss_family == AF_INET6) {
-		if (memcmp(&s6->sin6_addr, &i6->sin6_addr,
-			   sizeof(i6->sin6_addr)) != 0)
-			return false;
-	} else {
-		/* unknown family.. */
-		return false;
-	}
-	return true;
-}
-
 bool is_ses_using_iface(struct cifs_ses *ses, struct cifs_server_iface *iface)
 {
 	int i;
@@ -175,9 +150,9 @@ int cifs_try_adding_channels(struct cifs_ses *ses)
 	int old_chan_count, new_chan_count;
 	int left;
 	int rc = 0;
-	int tries = 0, attempts;
+	int tries = 0;
 	size_t iface_weight = 0, iface_min_speed = 0;
-	struct cifs_server_iface *iface = NULL, *candidate = NULL;
+	struct cifs_server_iface *iface = NULL, *niface = NULL;
 	struct cifs_server_iface *last_iface = NULL;
 
 	spin_lock(&ses->chan_lock);
@@ -223,89 +198,67 @@ int cifs_try_adding_channels(struct cifs_ses *ses)
 			break;
 		}
 
+		if (!iface)
+			iface = list_first_entry(&ses->iface_list, struct cifs_server_iface,
+						 iface_head);
 		last_iface = list_last_entry(&ses->iface_list, struct cifs_server_iface,
 					     iface_head);
 		iface_min_speed = last_iface->speed;
-		spin_unlock(&ses->iface_lock);
 
-		attempts = 0;
-		while (left > 0) {
-			spin_lock(&ses->iface_lock);
+		list_for_each_entry_safe_from(iface, niface, &ses->iface_list,
+				    iface_head) {
+			/* do not mix rdma and non-rdma interfaces */
+			if (iface->rdma_capable != ses->server->rdma)
+				continue;
 
-			/*
-			 * iface_lock must be dropped while opening a channel,
-			 * and a concurrent interface refresh may remove and
-			 * free entries during that window, so no list entry
-			 * may be kept across it without a reference.  Scan
-			 * the list from the beginning each time and only pass
-			 * a referenced candidate to cifs_ses_add_channel();
-			 * weight_fulfilled tracks the progress so that no
-			 * iface is selected beyond its weight.
-			 */
-			candidate = NULL;
-			list_for_each_entry(iface, &ses->iface_list, iface_head) {
-				/* do not mix rdma and non-rdma interfaces */
-				if (iface->rdma_capable != ses->server->rdma)
-					continue;
+			/* skip ifaces that are unusable */
+			if (!iface->is_active ||
+			    (is_ses_using_iface(ses, iface) &&
+			     !iface->rss_capable))
+				continue;
 
-				/* skip ifaces that are unusable */
-				if (!iface->is_active ||
-				    (is_ses_using_iface(ses, iface) &&
-				     !iface->rss_capable))
-					continue;
+			/* check if we already allocated enough channels */
+			iface_weight = iface->speed / iface_min_speed;
 
-				/* check if we already allocated enough channels */
-				iface_weight = iface->speed / iface_min_speed;
+			if (iface->weight_fulfilled >= iface_weight)
+				continue;
 
-				if (iface->weight_fulfilled >= iface_weight)
-					continue;
-
-				/* take ref before unlock */
-				kref_get(&iface->refcount);
-				candidate = iface;
-				break;
-			}
-
-			if (!candidate) {
-				/* no usable iface. reset weight_fulfilled and start over */
-				list_for_each_entry(iface, &ses->iface_list, iface_head)
-					iface->weight_fulfilled = 0;
-				spin_unlock(&ses->iface_lock);
-				break;
-			}
-
-			attempts++;
-			if (attempts > 3 * ses->chan_max) {
-				kref_put(&candidate->refcount, release_iface);
-				spin_unlock(&ses->iface_lock);
-				break;
-			}
+			/* take ref before unlock */
+			kref_get(&iface->refcount);
 
 			spin_unlock(&ses->iface_lock);
-			rc = cifs_ses_add_channel(ses, candidate);
+			rc = cifs_ses_add_channel(ses, iface);
 			spin_lock(&ses->iface_lock);
 
 			if (rc) {
 				cifs_dbg(VFS, "failed to open extra channel on iface:%pIS rc=%d\n",
-					 &candidate->sockaddr,
+					 &iface->sockaddr,
 					 rc);
+				kref_put(&iface->refcount, release_iface);
 				/* failure to add chan should increase weight */
-				candidate->weight_fulfilled++;
-				kref_put(&candidate->refcount, release_iface);
-				spin_unlock(&ses->iface_lock);
+				iface->weight_fulfilled++;
 				continue;
 			}
 
-			candidate->num_channels++;
-			candidate->weight_fulfilled++;
+			iface->num_channels++;
+			iface->weight_fulfilled++;
 			cifs_info("successfully opened new channel on iface:%pIS\n",
-				 &candidate->sockaddr);
-			spin_unlock(&ses->iface_lock);
-
-			left--;
-			new_chan_count++;
+				 &iface->sockaddr);
 			break;
 		}
+
+		/* reached end of list. reset weight_fulfilled and start over */
+		if (list_entry_is_head(iface, &ses->iface_list, iface_head)) {
+			list_for_each_entry(iface, &ses->iface_list, iface_head)
+				iface->weight_fulfilled = 0;
+			spin_unlock(&ses->iface_lock);
+			iface = NULL;
+			continue;
+		}
+		spin_unlock(&ses->iface_lock);
+
+		left--;
+		new_chan_count++;
 	}
 
 	return new_chan_count - old_chan_count;
@@ -369,10 +322,7 @@ done:
 	spin_unlock(&ses->chan_lock);
 }
 
-/*
- * update the iface for the channel if necessary.
- * Must be called with chan_lock held.
- */
+/* update the iface for the channel if necessary. */
 void
 cifs_chan_update_iface(struct cifs_ses *ses, struct TCP_Server_Info *server)
 {
@@ -526,11 +476,11 @@ cifs_ses_add_channel(struct cifs_ses *ses,
 
 	if (iface->sockaddr.ss_family == AF_INET)
 		cifs_dbg(FYI, "adding channel to ses %p (speed:%zu bps rdma:%s ip:%pI4)\n",
-			 ses, iface->speed, iface->rdma_capable ? "yes" : "no",
+			 ses, iface->speed, str_yes_no(iface->rdma_capable),
 			 &ipv4->sin_addr);
 	else
 		cifs_dbg(FYI, "adding channel to ses %p (speed:%zu bps rdma:%s ip:%pI6)\n",
-			 ses, iface->speed, iface->rdma_capable ? "yes" : "no",
+			 ses, iface->speed, str_yes_no(iface->rdma_capable),
 			 &ipv6->sin6_addr);
 
 	/*
@@ -563,6 +513,7 @@ cifs_ses_add_channel(struct cifs_ses *ses,
 	ctx->password = ses->password;
 	ctx->sectype = ses->sectype;
 	ctx->sign = ses->sign;
+	ctx->unicode = ses->unicode;
 
 	/* UNC and paths */
 	/* XXX: Use ses->server->hostname? */
@@ -633,7 +584,7 @@ cifs_ses_add_channel(struct cifs_ses *ses,
 	 * to sign packets before we generate the channel signing key
 	 * (we sign with the session key)
 	 */
-	rc = smb311_crypto_shash_allocate(chan->server);
+	rc = smb3_crypto_shash_allocate(chan->server);
 	if (rc) {
 		cifs_dbg(VFS, "%s: crypto alloc failed\n", __func__);
 		mutex_unlock(&ses->session_mutex);
@@ -648,13 +599,12 @@ cifs_ses_add_channel(struct cifs_ses *ses,
 
 out:
 	if (rc && chan->server) {
-		struct TCP_Server_Info *pserver;
+		cifs_put_tcp_session(chan->server, 0);
 
 		spin_lock(&ses->chan_lock);
-		pserver = chan->server;
 
 		/* we rely on all bits beyond chan_count to be clear */
-		cifs_chan_clear_need_reconnect(ses, pserver);
+		cifs_chan_clear_need_reconnect(ses, chan->server);
 		ses->chan_count--;
 		/*
 		 * chan_count should never reach 0 as at least the primary
@@ -662,7 +612,6 @@ out:
 		 */
 		WARN_ON(ses->chan_count < 1);
 		spin_unlock(&ses->chan_lock);
-		cifs_put_tcp_session(pserver, 0);
 	}
 
 	kfree(ctx->UNC);

@@ -1340,11 +1340,12 @@ void xt_compat_unlock(u_int8_t af)
 EXPORT_SYMBOL_GPL(xt_compat_unlock);
 #endif
 
-DEFINE_PER_CPU(seqcount_t, xt_recseq);
-EXPORT_PER_CPU_SYMBOL_GPL(xt_recseq);
-
 struct static_key xt_tee_enabled __read_mostly;
 EXPORT_SYMBOL_GPL(xt_tee_enabled);
+
+#ifdef CONFIG_NETFILTER_XTABLES_LEGACY
+DEFINE_PER_CPU(seqcount_t, xt_recseq);
+EXPORT_PER_CPU_SYMBOL_GPL(xt_recseq);
 
 static int xt_jumpstack_alloc(struct xt_table_info *i)
 {
@@ -1404,9 +1405,11 @@ struct xt_counters *xt_counters_alloc(unsigned int counters)
 }
 EXPORT_SYMBOL(xt_counters_alloc);
 
-static struct xt_table_info *
-do_replace_table(struct xt_table *table, unsigned int num_counters,
-		 struct xt_table_info *newinfo, int *error)
+struct xt_table_info *
+xt_replace_table(struct xt_table *table,
+	      unsigned int num_counters,
+	      struct xt_table_info *newinfo,
+	      int *error)
 {
 	struct xt_table_info *private;
 	unsigned int cpu;
@@ -1461,54 +1464,30 @@ do_replace_table(struct xt_table *table, unsigned int num_counters,
 		}
 	}
 
-	return private;
-}
-
-struct xt_table_info *
-xt_replace_table(struct xt_table *table, unsigned int num_counters,
-		 struct xt_table_info *newinfo,
-		 int *error)
-{
-	struct xt_table_info *private;
-
-	private = do_replace_table(table, num_counters, newinfo, error);
-	if (private)
-		audit_log_nfcfg(table->name, table->af, private->number,
-				AUDIT_XT_OP_REPLACE,
-				GFP_KERNEL);
-
+	audit_log_nfcfg(table->name, table->af, private->number,
+			!private->number ? AUDIT_XT_OP_REGISTER :
+					   AUDIT_XT_OP_REPLACE,
+			GFP_KERNEL);
 	return private;
 }
 EXPORT_SYMBOL_GPL(xt_replace_table);
 
 struct xt_table *xt_register_table(struct net *net,
 				   const struct xt_table *input_table,
-				   const struct nf_hook_ops *template_ops,
 				   struct xt_table_info *bootstrap,
 				   struct xt_table_info *newinfo)
 {
 	struct xt_pernet *xt_net = net_generic(net, xt_pernet_id);
-	struct xt_table *t, *table = NULL;
-	struct nf_hook_ops *ops = NULL;
 	struct xt_table_info *private;
-	unsigned int num_ops;
-	int ret = -EINVAL;
-
-	num_ops = hweight32(input_table->valid_hooks);
-	if (num_ops == 0)
-		goto out;
-
-	ret = -ENOMEM;
-	if (template_ops) {
-		ops = kmemdup_array(template_ops, num_ops, sizeof(*ops), GFP_KERNEL);
-		if (!ops)
-			goto out;
-	}
+	struct xt_table *t, *table;
+	int ret;
 
 	/* Don't add one object to multiple lists. */
 	table = kmemdup(input_table, sizeof(struct xt_table), GFP_KERNEL);
-	if (!table)
+	if (!table) {
+		ret = -ENOMEM;
 		goto out;
+	}
 
 	mutex_lock(&xt[table->af].mutex);
 	/* Don't autoload: we'd eat our tail... */
@@ -1522,7 +1501,7 @@ struct xt_table *xt_register_table(struct net *net,
 	/* Simplifies replace_table code. */
 	table->private = bootstrap;
 
-	if (!do_replace_table(table, 0, newinfo, &ret))
+	if (!xt_replace_table(table, 0, newinfo, &ret))
 		goto unlock;
 
 	private = table->private;
@@ -1531,37 +1510,14 @@ struct xt_table *xt_register_table(struct net *net,
 	/* save number of initial entries */
 	private->initial_entries = private->number;
 
-	if (ops) {
-		int i;
-
-		for (i = 0; i < num_ops; i++)
-			ops[i].priv = table;
-
-		ret = nf_register_net_hooks(net, ops, num_ops);
-		if (ret != 0) {
-			mutex_unlock(&xt[table->af].mutex);
-			/* nf_register_net_hooks() might have published a
-			 * base chain before internal error unwind.
-			 */
-			synchronize_rcu();
-			goto out;
-		}
-
-		table->ops = ops;
-	}
-
-	audit_log_nfcfg(table->name, table->af, private->number,
-			AUDIT_XT_OP_REGISTER, GFP_KERNEL);
-
 	list_add(&table->list, &xt_net->tables[table->af]);
 	mutex_unlock(&xt[table->af].mutex);
 	return table;
 
 unlock:
 	mutex_unlock(&xt[table->af].mutex);
-out:
 	kfree(table);
-	kfree(ops);
+out:
 	return ERR_PTR(ret);
 }
 EXPORT_SYMBOL_GPL(xt_register_table);
@@ -1582,6 +1538,7 @@ void *xt_unregister_table(struct xt_table *table)
 	return private;
 }
 EXPORT_SYMBOL_GPL(xt_unregister_table);
+#endif
 
 #ifdef CONFIG_PROC_FS
 static void *xt_table_seq_start(struct seq_file *seq, loff_t *pos)
@@ -1965,6 +1922,7 @@ void xt_proto_fini(struct net *net, u_int8_t af)
 }
 EXPORT_SYMBOL_GPL(xt_proto_fini);
 
+#ifdef CONFIG_NETFILTER_XTABLES_LEGACY
 /**
  * xt_percpu_counter_alloc - allocate x_tables rule counter
  *
@@ -2019,6 +1977,7 @@ void xt_percpu_counter_free(struct xt_counters *counters)
 		free_percpu((void __percpu *)pcnt);
 }
 EXPORT_SYMBOL_GPL(xt_percpu_counter_free);
+#endif
 
 static int __net_init xt_net_init(struct net *net)
 {
@@ -2051,8 +2010,10 @@ static int __init xt_init(void)
 	unsigned int i;
 	int rv;
 
-	for_each_possible_cpu(i) {
-		seqcount_init(&per_cpu(xt_recseq, i));
+	if (IS_ENABLED(CONFIG_NETFILTER_XTABLES_LEGACY)) {
+		for_each_possible_cpu(i) {
+			seqcount_init(&per_cpu(xt_recseq, i));
+		}
 	}
 
 	xt = kcalloc(NFPROTO_NUMPROTO, sizeof(struct xt_af), GFP_KERNEL);

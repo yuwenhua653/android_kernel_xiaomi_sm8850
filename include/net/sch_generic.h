@@ -762,7 +762,7 @@ void qdisc_offload_query_caps(struct net_device *dev,
 struct Qdisc *qdisc_alloc(struct netdev_queue *dev_queue,
 			  const struct Qdisc_ops *ops,
 			  struct netlink_ext_ack *extack);
-void qdisc_free_rcu(struct Qdisc *qdisc);
+void qdisc_free(struct Qdisc *qdisc);
 struct Qdisc *qdisc_create_dflt(struct netdev_queue *dev_queue,
 				const struct Qdisc_ops *ops, u32 parentid,
 				struct netlink_ext_ack *extack);
@@ -774,15 +774,6 @@ static inline bool skb_at_tc_ingress(const struct sk_buff *skb)
 {
 #ifdef CONFIG_NET_XGRESS
 	return skb->tc_at_ingress;
-#else
-	return false;
-#endif
-}
-
-static inline bool skb_at_tc_egress(const struct sk_buff *skb)
-{
-#ifdef CONFIG_NET_EGRESS
-	return skb->nf_skip_egress && !skb_at_tc_ingress(skb);
 #else
 	return false;
 #endif
@@ -983,17 +974,12 @@ static inline void qdisc_qstats_cpu_requeues_inc(struct Qdisc *sch)
 
 static inline void __qdisc_qstats_drop(struct Qdisc *sch, int count)
 {
-	WRITE_ONCE(sch->qstats.drops, sch->qstats.drops + count);
+	sch->qstats.drops += count;
 }
 
 static inline void qstats_drop_inc(struct gnet_stats_queue *qstats)
 {
-	WRITE_ONCE(qstats->drops, qstats->drops + 1);
-}
-
-static inline void qstats_cpu_drop_inc(struct gnet_stats_queue __percpu *qstats)
-{
-	this_cpu_inc(qstats->drops);
+	qstats->drops++;
 }
 
 static inline void qstats_overlimit_inc(struct gnet_stats_queue *qstats)
@@ -1031,14 +1017,6 @@ static inline void qdisc_qstats_qlen_backlog(struct Qdisc *sch,  __u32 *qlen,
 	gnet_stats_add_queue(&qstats, sch->cpu_qstats, &sch->qstats);
 	*qlen = qstats.qlen + qdisc_qlen(sch);
 	*backlog = qstats.backlog;
-}
-
-static inline void qdisc_tree_flush_backlog(struct Qdisc *sch)
-{
-	__u32 qlen, backlog;
-
-	qdisc_qstats_qlen_backlog(sch, &qlen, &backlog);
-	qdisc_tree_reduce_backlog(sch, qlen, backlog);
 }
 
 static inline void qdisc_purge_queue(struct Qdisc *sch)
@@ -1330,6 +1308,14 @@ static inline int qdisc_drop(struct sk_buff *skb, struct Qdisc *sch,
 	qdisc_qstats_drop(sch);
 
 	return NET_XMIT_DROP;
+}
+
+static inline int qdisc_drop_reason(struct sk_buff *skb, struct Qdisc *sch,
+				    struct sk_buff **to_free,
+				    enum skb_drop_reason reason)
+{
+	tcf_set_drop_reason(skb, reason);
+	return qdisc_drop(skb, sch, to_free);
 }
 
 static inline int qdisc_drop_all(struct sk_buff *skb, struct Qdisc *sch,

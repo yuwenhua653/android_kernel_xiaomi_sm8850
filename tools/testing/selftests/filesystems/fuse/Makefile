@@ -1,11 +1,15 @@
-# SPDX-License-Identifier: GPL-2.0
-CFLAGS += -D_FILE_OFFSET_BITS=64 -Wall -Werror -I../.. -I../../../../.. -I../../../../include
-LDLIBS := -lpthread -lelf
-TEST_GEN_PROGS := fuse_test fuse_daemon fuse_bpf_android_test
+# SPDX-License-Identifier: GPL-2.0-or-later
+
+CFLAGS += -Wall -O2 -g $(KHDR_INCLUDES) -D_FILE_OFFSET_BITS=64 -I../.. -I../../../../.. -I../../../../include
+
+TEST_GEN_PROGS := fusectl_test fuse_test fuse_daemon
 TEST_GEN_FILES := \
 	test_bpf.bpf \
 	fd_bpf.bpf \
 	fd.sh \
+	fuse_mnt
+
+LDLIBS := -lpthread -lelf
 
 EXTRA_CLEAN := *.bpf
 BPF_FLAGS = -Wall -Werror -O2 -g -emit-llvm \
@@ -17,13 +21,21 @@ BPF_FLAGS = -Wall -Werror -O2 -g -emit-llvm \
 
 include ../../lib.mk
 
-# Put after include ../../lib.mk since that changes $(TEST_GEN_PROGS)
-# Otherwise you get multiple targets, this becomes the default, and it's a mess
-EXTRA_SOURCES := bpf_loader.c
-$(filter-out $(OUTPUT)/fuse_bpf_android_test,$(TEST_GEN_PROGS)) : $(EXTRA_SOURCES)
+VAR_CFLAGS := $(shell pkg-config fuse --cflags 2>/dev/null)
+ifeq ($(VAR_CFLAGS),)
+VAR_CFLAGS := -D_FILE_OFFSET_BITS=64 -I/usr/include/fuse
+endif
 
-$(OUTPUT)/fuse_bpf_android_test: CFLAGS += -I$(top_srcdir)/include/uapi
-$(OUTPUT)/fuse_bpf_android_test: LDLIBS := -lpthread
+VAR_LDLIBS := $(shell pkg-config fuse --libs 2>/dev/null)
+ifeq ($(VAR_LDLIBS),)
+VAR_LDLIBS := -lfuse -pthread
+endif
+
+$(OUTPUT)/fuse_mnt: CFLAGS += $(VAR_CFLAGS)
+$(OUTPUT)/fuse_mnt: LDLIBS += $(VAR_LDLIBS)
+
+EXTRA_SOURCES := bpf_loader.c
+$(TEST_GEN_PROGS) : $(EXTRA_SOURCES)
 
 $(OUTPUT)/%.ir: %.c
 	clang $(BPF_FLAGS) -c $< -o $@
@@ -34,4 +46,3 @@ $(OUTPUT)/%.bpf: $(OUTPUT)/%.ir
 $(OUTPUT)/fd.sh: fd.txt
 	cp $< $@
 	chmod 755 $@
-

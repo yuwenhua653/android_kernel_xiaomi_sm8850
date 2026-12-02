@@ -44,8 +44,8 @@ static unsigned int	rds_exthdr_size[__RDS_EXTHDR_MAX] = {
 [RDS_EXTHDR_VERSION]	= sizeof(struct rds_ext_header_version),
 [RDS_EXTHDR_RDMA]	= sizeof(struct rds_ext_header_rdma),
 [RDS_EXTHDR_RDMA_DEST]	= sizeof(struct rds_ext_header_rdma_dest),
-[RDS_EXTHDR_NPATHS]	= sizeof(u16),
-[RDS_EXTHDR_GEN_NUM]	= sizeof(u32),
+[RDS_EXTHDR_NPATHS]	= sizeof(__be16),
+[RDS_EXTHDR_GEN_NUM]	= sizeof(__be32),
 };
 
 void rds_message_addref(struct rds_message *rm)
@@ -180,19 +180,6 @@ static void rds_message_purge(struct rds_message *rm)
 		kref_put(&rm->atomic.op_rdma_mr->r_kref, __rds_put_mr_final);
 }
 
-static void rds_message_unpin_worker(struct work_struct *work)
-{
-	struct rds_message *rm = container_of(work, struct rds_message,
-					      m_unpin_work);
-
-	if (rm->rdma.op_unpin_deferred)
-		rds_rdma_op_unpin_pages(&rm->rdma);
-	if (rm->atomic.op_unpin_deferred)
-		rds_atomic_op_unpin_page(&rm->atomic);
-
-	kfree(rm);
-}
-
 void rds_message_put(struct rds_message *rm)
 {
 	rdsdebug("put rm %p ref %d\n", rm, refcount_read(&rm->m_refcount));
@@ -200,20 +187,7 @@ void rds_message_put(struct rds_message *rm)
 	if (refcount_dec_and_test(&rm->m_refcount)) {
 		BUG_ON(!list_empty(&rm->m_sock_item));
 		BUG_ON(!list_empty(&rm->m_conn_item));
-
 		rds_message_purge(rm);
-
-		/* A final put in atomic context cannot dirty the ops'
-		 * user pages on unpin, so rds_rdma_free_op() and
-		 * rds_atomic_free_op() deferred it.  Finish the unpin,
-		 * and the free, from process context.
-		 */
-		if (rm->rdma.op_unpin_deferred ||
-		    rm->atomic.op_unpin_deferred) {
-			INIT_WORK(&rm->m_unpin_work, rds_message_unpin_worker);
-			queue_work(rds_wq, &rm->m_unpin_work);
-			return;
-		}
 
 		kfree(rm);
 	}
@@ -391,9 +365,7 @@ struct rds_message *rds_message_map_pages(unsigned long *page_addrs, unsigned in
 	for (i = 0; i < rm->data.op_nents; ++i) {
 		sg_set_page(&rm->data.op_sg[i],
 				virt_to_page((void *)page_addrs[i]),
-				i == rm->data.op_nents - 1
-					? total_len - (i * PAGE_SIZE)
-					: PAGE_SIZE, 0);
+				PAGE_SIZE, 0);
 	}
 
 	return rm;
@@ -436,7 +408,6 @@ static int rds_message_zcopy_from_user(struct rds_message *rm, struct iov_iter *
 
 			for (i = 0; i < rm->data.op_nents; i++)
 				put_page(sg_page(&rm->data.op_sg[i]));
-			rm->data.op_nents = 0;
 			mmp = &rm->data.op_mmp_znotifier->z_mmp;
 			mm_unaccount_pinned_pages(mmp);
 			ret = -EFAULT;

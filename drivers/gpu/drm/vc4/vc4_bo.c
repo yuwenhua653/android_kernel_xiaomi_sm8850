@@ -679,7 +679,7 @@ void vc4_bo_dec_usecnt(struct vc4_bo *bo)
 
 static void vc4_bo_cache_time_timer(struct timer_list *t)
 {
-	struct vc4_dev *vc4 = from_timer(vc4, t, bo_cache.time_timer);
+	struct vc4_dev *vc4 = timer_container_of(vc4, t, bo_cache.time_timer);
 
 	schedule_work(&vc4->bo_cache.time_work);
 }
@@ -733,13 +733,9 @@ static int vc4_gem_object_mmap(struct drm_gem_object *obj, struct vm_area_struct
 {
 	struct vc4_bo *bo = to_vc4_bo(obj);
 
-	if (bo->validated_shader) {
-		if (vma->vm_flags & VM_WRITE) {
-			DRM_DEBUG("mmapping of shader BOs for writing not allowed.\n");
-			return -EINVAL;
-		}
-
-		vm_flags_clear(vma, VM_MAYWRITE);
+	if (bo->validated_shader && (vma->vm_flags & VM_WRITE)) {
+		DRM_DEBUG("mmapping of shader BOs for writing not allowed.\n");
+		return -EINVAL;
 	}
 
 	mutex_lock(&bo->madv_lock);
@@ -1050,11 +1046,10 @@ static void vc4_bo_cache_destroy(struct drm_device *dev, void *unused)
 	struct vc4_dev *vc4 = to_vc4_dev(dev);
 	int i;
 
-	timer_shutdown_sync(&vc4->bo_cache.time_timer);
+	timer_delete(&vc4->bo_cache.time_timer);
 	cancel_work_sync(&vc4->bo_cache.time_work);
 
 	vc4_bo_cache_purge(dev);
-	kfree(vc4->bo_cache.size_list);
 
 	for (i = 0; i < vc4->num_labels; i++) {
 		if (vc4->bo_labels[i].num_allocated) {

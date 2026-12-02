@@ -6,7 +6,6 @@
  * Author: Kishon Vijay Abraham I <kishon@ti.com>
  */
 
-#include <linux/atomic.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -70,20 +69,7 @@ enum epf_ntb_bar {
 	NTB_BAR_NUM,
 };
 
-enum epf_irq_slot {
-	EPF_IRQ_LINK = 0,
-	EPF_IRQ_RESERVED_DB, /* Historically skipped slot */
-	EPF_IRQ_DB_START,
-};
-
 #define NTB_EPF_MAX_MW_COUNT	(NTB_BAR_NUM - BAR_MW1)
-
-struct ntb_epf_dev;
-
-struct ntb_epf_irq_ctx {
-	struct ntb_epf_dev *ndev;
-	unsigned int irq_no;
-};
 
 struct ntb_epf_dev {
 	struct ntb_dev ntb;
@@ -104,9 +90,8 @@ struct ntb_epf_dev {
 	unsigned int self_spad;
 	unsigned int peer_spad;
 
-	atomic64_t db_val;
+	int db_val;
 	u64 db_valid_mask;
-	struct ntb_epf_irq_ctx irq_ctx[NTB_EPF_MAX_DB_COUNT + 1];
 };
 
 #define ntb_ndev(__ntb) container_of(__ntb, struct ntb_epf_dev, ntb)
@@ -330,29 +315,16 @@ static int ntb_epf_link_disable(struct ntb_dev *ntb)
 
 static irqreturn_t ntb_epf_vec_isr(int irq, void *dev)
 {
-	struct ntb_epf_irq_ctx *ctx = dev;
-	struct ntb_epf_dev *ndev = ctx->ndev;
-	unsigned int db_vector;
-	unsigned int irq_no = ctx->irq_no;
+	struct ntb_epf_dev *ndev = dev;
+	int irq_no;
 
-	if (irq_no == EPF_IRQ_LINK) {
+	irq_no = irq - pci_irq_vector(ndev->ntb.pdev, 0);
+	ndev->db_val = irq_no + 1;
+
+	if (irq_no == 0)
 		ntb_link_event(&ndev->ntb);
-	} else if (irq_no == EPF_IRQ_RESERVED_DB) {
-		dev_warn_ratelimited(ndev->dev,
-				     "Unexpected reserved doorbell slot IRQ received\n");
-	} else {
-		db_vector = irq_no - EPF_IRQ_DB_START;
-		if (ndev->db_count < NTB_EPF_MIN_DB_COUNT ||
-		    db_vector >= ndev->db_count - 1) {
-			dev_warn_ratelimited(ndev->dev,
-					     "Unexpected doorbell vector %u (db_count %u)\n",
-					     db_vector, ndev->db_count);
-			return IRQ_HANDLED;
-		}
-
-		atomic64_or(BIT_ULL(db_vector), &ndev->db_val);
-		ntb_db_event(&ndev->ntb, db_vector);
-	}
+	else
+		ntb_db_event(&ndev->ntb, irq_no);
 
 	return IRQ_HANDLED;
 }
@@ -378,30 +350,31 @@ static int ntb_epf_init_isr(struct ntb_epf_dev *ndev, int msi_min, int msi_max)
 		argument &= ~MSIX_ENABLE;
 	}
 
-	ndev->db_count = irq - 1;
 	for (i = 0; i < irq; i++) {
-		ndev->irq_ctx[i].ndev = ndev;
-		ndev->irq_ctx[i].irq_no = i;
 		ret = request_irq(pci_irq_vector(pdev, i), ntb_epf_vec_isr,
-				  0, "ntb_epf", &ndev->irq_ctx[i]);
+				  0, "ntb_epf", ndev);
 		if (ret) {
 			dev_err(dev, "Failed to request irq\n");
-			goto err_free_irq;
+			goto err_request_irq;
 		}
 	}
+
+	ndev->db_count = irq - 1;
 
 	ret = ntb_epf_send_command(ndev, CMD_CONFIGURE_DOORBELL,
 				   argument | irq);
 	if (ret) {
 		dev_err(dev, "Failed to configure doorbell\n");
-		goto err_free_irq;
+		goto err_configure_db;
 	}
 
 	return 0;
 
-err_free_irq:
-	while (i--)
-		free_irq(pci_irq_vector(pdev, i), &ndev->irq_ctx[i]);
+err_configure_db:
+	for (i = 0; i < ndev->db_count + 1; i++)
+		free_irq(pci_irq_vector(pdev, i), ndev);
+
+err_request_irq:
 	pci_free_irq_vectors(pdev);
 
 	return ret;
@@ -526,7 +499,7 @@ static u64 ntb_epf_db_read(struct ntb_dev *ntb)
 {
 	struct ntb_epf_dev *ndev = ntb_ndev(ntb);
 
-	return atomic64_read(&ndev->db_val);
+	return ndev->db_val;
 }
 
 static int ntb_epf_db_clear_mask(struct ntb_dev *ntb, u64 db_bits)
@@ -538,7 +511,7 @@ static int ntb_epf_db_clear(struct ntb_dev *ntb, u64 db_bits)
 {
 	struct ntb_epf_dev *ndev = ntb_ndev(ntb);
 
-	atomic64_and(~db_bits, &ndev->db_val);
+	ndev->db_val = 0;
 
 	return 0;
 }
@@ -579,12 +552,6 @@ static int ntb_epf_init_dev(struct ntb_epf_dev *ndev)
 	struct device *dev = ndev->dev;
 	int ret;
 
-	ndev->mw_count = readl(ndev->ctrl_reg + NTB_EPF_MW_COUNT);
-	if (ndev->mw_count > NTB_EPF_MAX_MW_COUNT) {
-		dev_err(dev, "Unsupported MW count: %u\n", ndev->mw_count);
-		return -EINVAL;
-	}
-
 	/* One Link interrupt and rest doorbell interrupt */
 	ret = ntb_epf_init_isr(ndev, NTB_EPF_MIN_DB_COUNT + 1,
 			       NTB_EPF_MAX_DB_COUNT + 1);
@@ -593,12 +560,14 @@ static int ntb_epf_init_dev(struct ntb_epf_dev *ndev)
 		return ret;
 	}
 
-	/*
-	 * ndev->db_count includes an extra skipped slot due to the legacy
-	 * doorbell layout, hence -1.
-	 */
-	ndev->db_valid_mask = BIT_ULL(ndev->db_count - 1) - 1;
+	ndev->db_valid_mask = BIT_ULL(ndev->db_count) - 1;
+	ndev->mw_count = readl(ndev->ctrl_reg + NTB_EPF_MW_COUNT);
 	ndev->spad_count = readl(ndev->ctrl_reg + NTB_EPF_SPAD_COUNT);
+
+	if (ndev->mw_count > NTB_EPF_MAX_MW_COUNT) {
+		dev_err(dev, "Unsupported MW count: %u\n", ndev->mw_count);
+		return -EINVAL;
+	}
 
 	return 0;
 }
@@ -677,8 +646,7 @@ static void ntb_epf_deinit_pci(struct ntb_epf_dev *ndev)
 	struct pci_dev *pdev = ndev->ntb.pdev;
 
 	pci_iounmap(pdev, ndev->ctrl_reg);
-	if (ndev->barno_map[BAR_PEER_SPAD] != ndev->barno_map[BAR_CONFIG])
-		pci_iounmap(pdev, ndev->peer_spad_reg);
+	pci_iounmap(pdev, ndev->peer_spad_reg);
 	pci_iounmap(pdev, ndev->db_reg);
 
 	pci_release_regions(pdev);
@@ -694,7 +662,7 @@ static void ntb_epf_cleanup_isr(struct ntb_epf_dev *ndev)
 	ntb_epf_send_command(ndev, CMD_TEARDOWN_DOORBELL, ndev->db_count + 1);
 
 	for (i = 0; i < ndev->db_count + 1; i++)
-		free_irq(pci_irq_vector(pdev, i), &ndev->irq_ctx[i]);
+		free_irq(pci_irq_vector(pdev, i), ndev);
 	pci_free_irq_vectors(pdev);
 }
 
@@ -779,6 +747,16 @@ static const enum pci_barno mx8_map[NTB_BAR_NUM] = {
 	[BAR_MW4]	= NO_BAR
 };
 
+static const enum pci_barno rcar_barno[NTB_BAR_NUM] = {
+	[BAR_CONFIG]	= BAR_0,
+	[BAR_PEER_SPAD]	= BAR_0,
+	[BAR_DB]	= BAR_4,
+	[BAR_MW1]	= BAR_2,
+	[BAR_MW2]	= NO_BAR,
+	[BAR_MW3]	= NO_BAR,
+	[BAR_MW4]	= NO_BAR,
+};
+
 static const struct pci_device_id ntb_epf_pci_tbl[] = {
 	{
 		PCI_DEVICE(PCI_VENDOR_ID_TI, PCI_DEVICE_ID_TI_J721E),
@@ -789,6 +767,11 @@ static const struct pci_device_id ntb_epf_pci_tbl[] = {
 		PCI_DEVICE(PCI_VENDOR_ID_FREESCALE, 0x0809),
 		.class = PCI_CLASS_MEMORY_RAM << 8, .class_mask = 0xffff00,
 		.driver_data = (kernel_ulong_t)mx8_map,
+	},
+	{
+		PCI_DEVICE(PCI_VENDOR_ID_RENESAS, 0x0030),
+		.class = PCI_CLASS_MEMORY_RAM << 8, .class_mask = 0xffff00,
+		.driver_data = (kernel_ulong_t)rcar_barno,
 	},
 	{ },
 };

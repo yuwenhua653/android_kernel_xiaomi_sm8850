@@ -8,7 +8,6 @@
 #include <linux/module.h>
 #include <linux/kallsyms.h>
 #include <linux/security.h>
-#include <linux/seq_buf.h>
 #include <linux/mutex.h>
 #include <linux/slab.h>
 #include <linux/stacktrace.h>
@@ -94,6 +93,7 @@ typedef u64 (*hist_field_fn_t) (struct hist_field *field,
 #define HIST_FIELD_OPERANDS_MAX	2
 #define HIST_FIELDS_MAX		(TRACING_MAP_FIELDS_MAX + TRACING_MAP_VARS_MAX)
 #define HIST_ACTIONS_MAX	8
+#define HIST_CONST_DIGITS_MAX	21
 #define HIST_DIV_SHIFT		20  /* For optimizing division by constants */
 
 enum field_op_id {
@@ -114,6 +114,7 @@ enum hist_field_fn {
 	HIST_FIELD_FN_BUCKET,
 	HIST_FIELD_FN_TIMESTAMP,
 	HIST_FIELD_FN_CPU,
+	HIST_FIELD_FN_COMM,
 	HIST_FIELD_FN_STRING,
 	HIST_FIELD_FN_DYNSTRING,
 	HIST_FIELD_FN_RELDYNSTRING,
@@ -162,6 +163,7 @@ struct hist_field {
 	struct hist_field		*operands[HIST_FIELD_OPERANDS_MAX];
 	struct hist_trigger_data	*hist_data;
 	enum hist_field_fn		fn_num;
+	unsigned int			ref;
 	unsigned int			size;
 	unsigned int			offset;
 	unsigned int                    is_signed;
@@ -282,7 +284,7 @@ static u64 hist_field_log2(struct hist_field *hist_field,
 
 	u64 val = hist_fn_call(operand, elt, buffer, rbe, event);
 
-	return order_base_2(val);
+	return (u64) ilog2(roundup_pow_of_two(val));
 }
 
 static u64 hist_field_bucket(struct hist_field *hist_field,
@@ -459,7 +461,7 @@ static u64 hist_field_unary_minus(struct hist_field *hist_field,
 {									\
 	type *addr = (type *)(event + hist_field->field->offset);	\
 									\
-	return (u64)*addr;						\
+	return (u64)(unsigned long)*addr;				\
 }
 
 DEFINE_HIST_FIELD_FN(s64);
@@ -505,6 +507,7 @@ enum hist_field_flags {
 	HIST_FIELD_FL_CONST		= 1 << 18,
 	HIST_FIELD_FL_PERCENT		= 1 << 19,
 	HIST_FIELD_FL_GRAPH		= 1 << 20,
+	HIST_FIELD_FL_COMM		= 1 << 21,
 };
 
 struct var_defs {
@@ -541,7 +544,7 @@ struct field_var {
 };
 
 struct field_var_hist {
-	struct trace_event_file		*file;
+	struct hist_trigger_data	*hist_data;
 	char				*cmd;
 };
 
@@ -821,7 +824,7 @@ static inline void trace_synth(struct synth_event *event, u64 *var_ref_vals,
 {
 	struct tracepoint *tp = event->tp;
 
-	if (unlikely(atomic_read(&tp->key.enabled) > 0)) {
+	if (unlikely(static_key_enabled(&tp->key))) {
 		struct tracepoint_func *probe_func_ptr;
 		synth_probe_func_t probe_func;
 		void *__data;
@@ -865,7 +868,7 @@ static u64 hist_field_timestamp(struct hist_field *hist_field,
 	struct hist_trigger_data *hist_data = hist_field->hist_data;
 	struct trace_array *tr = hist_data->event_file->tr;
 
-	u64 ts = tracing_event_time_stamp(buffer, rbe);
+	u64 ts = ring_buffer_event_time_stamp(buffer, rbe);
 
 	if (hist_data->attrs->ts_in_usecs && trace_clock_in_ns(tr))
 		ts = ns2usecs(ts);
@@ -882,6 +885,15 @@ static u64 hist_field_cpu(struct hist_field *hist_field,
 	int cpu = smp_processor_id();
 
 	return cpu;
+}
+
+static u64 hist_field_comm(struct hist_field *hist_field,
+			  struct tracing_map_elt *elt,
+			  struct trace_buffer *buffer,
+			  struct ring_buffer_event *rbe,
+			  void *event)
+{
+	return (u64)(unsigned long)current->comm;
 }
 
 /**
@@ -1337,29 +1349,25 @@ static const char *hist_field_name(struct hist_field *field,
 		field_name = hist_field_name(field->operands[0], ++level);
 	else if (field->flags & HIST_FIELD_FL_CPU)
 		field_name = "common_cpu";
+	else if (field->flags & HIST_FIELD_FL_COMM)
+		field_name = "common_comm";
 	else if (field->flags & HIST_FIELD_FL_EXPR ||
 		 field->flags & HIST_FIELD_FL_VAR_REF) {
 		if (field->system) {
 			static char full_name[MAX_FILTER_STR_VAL];
-			static char *fmt;
-			int len;
 
-			fmt = field->flags & HIST_FIELD_FL_VAR_REF ? "%s.%s.$%s" : "%s.%s.%s";
-
-			len = snprintf(full_name, sizeof(full_name), fmt,
-				       field->system, field->event_name,
-				       field->name);
-			if (len < sizeof(full_name))
-				field_name = full_name;
+			strcat(full_name, field->system);
+			strcat(full_name, ".");
+			strcat(full_name, field->event_name);
+			strcat(full_name, ".");
+			strcat(full_name, field->name);
+			field_name = full_name;
 		} else
 			field_name = field->name;
 	} else if (field->flags & HIST_FIELD_FL_TIMESTAMP)
 		field_name = "common_timestamp";
 	else if (field->flags & HIST_FIELD_FL_STACKTRACE) {
-		if (field->field)
-			field_name = field->field->name;
-		else
-			field_name = "common_stacktrace";
+		field_name = "common_stacktrace";
 	} else if (field->flags & HIST_FIELD_FL_HITCOUNT)
 		field_name = "hitcount";
 
@@ -1601,7 +1609,7 @@ static inline void save_comm(char *comm, struct task_struct *task)
 		return;
 	}
 
-	strncpy(comm, task->comm, TASK_COMM_LEN);
+	strscpy(comm, task->comm, TASK_COMM_LEN);
 }
 
 static void hist_elt_data_free(struct hist_elt_data *elt_data)
@@ -1724,97 +1732,85 @@ static const char *get_hist_field_flags(struct hist_field *hist_field)
 	return flags_str;
 }
 
-static bool expr_field_str(struct hist_field *field, struct seq_buf *s)
+static void expr_field_str(struct hist_field *field, char *expr)
 {
-	const char *field_name;
+	if (field->flags & HIST_FIELD_FL_VAR_REF)
+		strcat(expr, "$");
+	else if (field->flags & HIST_FIELD_FL_CONST) {
+		char str[HIST_CONST_DIGITS_MAX];
 
-	if (field->flags & HIST_FIELD_FL_VAR_REF) {
-		if (!field->system)
-			seq_buf_putc(s, '$');
-	} else if (field->flags & HIST_FIELD_FL_CONST)
-		seq_buf_printf(s, "%llu", field->constant);
+		snprintf(str, HIST_CONST_DIGITS_MAX, "%llu", field->constant);
+		strcat(expr, str);
+	}
 
-	field_name = hist_field_name(field, 0);
-	if (!field_name)
-		return false;
-
-	seq_buf_puts(s, field_name);
+	strcat(expr, hist_field_name(field, 0));
 
 	if (field->flags && !(field->flags & HIST_FIELD_FL_VAR_REF)) {
 		const char *flags_str = get_hist_field_flags(field);
 
-		if (flags_str)
-			seq_buf_printf(s, ".%s", flags_str);
+		if (flags_str) {
+			strcat(expr, ".");
+			strcat(expr, flags_str);
+		}
 	}
-
-	if (field->buckets)
-		seq_buf_printf(s, "=%lu", field->buckets);
-
-	return !seq_buf_has_overflowed(s);
 }
 
 static char *expr_str(struct hist_field *field, unsigned int level)
 {
-	char *expr __free(kfree) = NULL;
-	struct seq_buf s;
+	char *expr;
 
 	if (level > 1)
-		return ERR_PTR(-EINVAL);
+		return NULL;
 
 	expr = kzalloc(MAX_FILTER_STR_VAL, GFP_KERNEL);
 	if (!expr)
-		return ERR_PTR(-ENOMEM);
-
-	seq_buf_init(&s, expr, MAX_FILTER_STR_VAL);
+		return NULL;
 
 	if (!field->operands[0]) {
-		if (!expr_field_str(field, &s))
-			return ERR_PTR(-E2BIG);
-
-		return_ptr(expr);
+		expr_field_str(field, expr);
+		return expr;
 	}
 
 	if (field->operator == FIELD_OP_UNARY_MINUS) {
 		char *subexpr;
 
+		strcat(expr, "-(");
 		subexpr = expr_str(field->operands[0], ++level);
-		if (IS_ERR(subexpr))
-			return subexpr;
+		if (!subexpr) {
+			kfree(expr);
+			return NULL;
+		}
+		strcat(expr, subexpr);
+		strcat(expr, ")");
 
-		seq_buf_printf(&s, "-(%s)", subexpr);
 		kfree(subexpr);
 
-		if (seq_buf_has_overflowed(&s))
-			return ERR_PTR(-E2BIG);
-
-		return_ptr(expr);
+		return expr;
 	}
 
-	if (!expr_field_str(field->operands[0], &s))
-		return ERR_PTR(-E2BIG);
+	expr_field_str(field->operands[0], expr);
 
 	switch (field->operator) {
 	case FIELD_OP_MINUS:
-		seq_buf_putc(&s, '-');
+		strcat(expr, "-");
 		break;
 	case FIELD_OP_PLUS:
-		seq_buf_putc(&s, '+');
+		strcat(expr, "+");
 		break;
 	case FIELD_OP_DIV:
-		seq_buf_putc(&s, '/');
+		strcat(expr, "/");
 		break;
 	case FIELD_OP_MULT:
-		seq_buf_putc(&s, '*');
+		strcat(expr, "*");
 		break;
 	default:
-		return ERR_PTR(-EINVAL);
+		kfree(expr);
+		return NULL;
 	}
 
-	if (seq_buf_has_overflowed(&s) ||
-	    !expr_field_str(field->operands[1], &s))
-		return ERR_PTR(-E2BIG);
+	expr_field_str(field->operands[1], expr);
 
-	return_ptr(expr);
+	return expr;
 }
 
 /*
@@ -1908,8 +1904,16 @@ out:
 	return field_op;
 }
 
+static void get_hist_field(struct hist_field *hist_field)
+{
+	hist_field->ref++;
+}
+
 static void __destroy_hist_field(struct hist_field *hist_field)
 {
+	if (--hist_field->ref > 1)
+		return;
+
 	kfree(hist_field->var.name);
 	kfree(hist_field->name);
 
@@ -1955,6 +1959,8 @@ static struct hist_field *create_hist_field(struct hist_trigger_data *hist_data,
 	hist_field = kzalloc(sizeof(struct hist_field), GFP_KERNEL);
 	if (!hist_field)
 		return NULL;
+
+	hist_field->ref = 1;
 
 	hist_field->hist_data = hist_data;
 
@@ -2019,6 +2025,13 @@ static struct hist_field *create_hist_field(struct hist_trigger_data *hist_data,
 		hist_field->fn_num = HIST_FIELD_FN_CPU;
 		hist_field->size = sizeof(int);
 		hist_field->type = "unsigned int";
+		goto out;
+	}
+
+	if (flags & HIST_FIELD_FL_COMM) {
+		hist_field->fn_num = HIST_FIELD_FN_COMM;
+		hist_field->size = MAX_FILTER_STR_VAL;
+		hist_field->type = "char[]";
 		goto out;
 	}
 
@@ -2204,8 +2217,10 @@ static struct hist_field *create_var_ref(struct hist_trigger_data *hist_data,
 	for (i = 0; i < hist_data->n_var_refs; i++) {
 		ref_field = hist_data->var_refs[i];
 		if (ref_field->var.idx == var_field->var.idx &&
-		    ref_field->var.hist_data == var_field->hist_data)
+		    ref_field->var.hist_data == var_field->hist_data) {
+			get_hist_field(ref_field);
 			return ref_field;
+		}
 	}
 	/* Sanity check to avoid out-of-bound write on 'hist_data->var_refs' */
 	if (hist_data->n_var_refs >= TRACING_MAP_VARS_MAX)
@@ -2213,7 +2228,7 @@ static struct hist_field *create_var_ref(struct hist_trigger_data *hist_data,
 	ref_field = create_hist_field(var_field->hist_data, NULL, flags, NULL);
 	if (ref_field) {
 		if (init_var_ref(ref_field, var_field, system, event_name)) {
-			__destroy_hist_field(ref_field);
+			destroy_hist_field(ref_field, 0);
 			return NULL;
 		}
 
@@ -2309,7 +2324,6 @@ parse_field(struct hist_trigger_data *hist_data, struct trace_event_file *file,
 	struct ftrace_event_field *field = NULL;
 	char *field_name, *modifier, *str;
 	struct trace_array *tr = file->tr;
-	bool stack_modifier = false;
 
 	modifier = str = kstrdup(field_str, GFP_KERNEL);
 	if (!modifier)
@@ -2332,10 +2346,9 @@ parse_field(struct hist_trigger_data *hist_data, struct trace_event_file *file,
 			*flags |= HIST_FIELD_FL_EXECNAME;
 		else if (strcmp(modifier, "syscall") == 0)
 			*flags |= HIST_FIELD_FL_SYSCALL;
-		else if (strcmp(modifier, "stacktrace") == 0) {
+		else if (strcmp(modifier, "stacktrace") == 0)
 			*flags |= HIST_FIELD_FL_STACKTRACE;
-			stack_modifier = true;
-		} else if (strcmp(modifier, "log2") == 0)
+		else if (strcmp(modifier, "log2") == 0)
 			*flags |= HIST_FIELD_FL_LOG2;
 		else if (strcmp(modifier, "usecs") == 0)
 			*flags |= HIST_FIELD_FL_TIMESTAMP_USECS;
@@ -2376,9 +2389,11 @@ parse_field(struct hist_trigger_data *hist_data, struct trace_event_file *file,
 			hist_data->attrs->ts_in_usecs = true;
 	} else if (strcmp(field_name, "common_stacktrace") == 0) {
 		*flags |= HIST_FIELD_FL_STACKTRACE;
-	} else if (strcmp(field_name, "common_cpu") == 0)
+	} else if (strcmp(field_name, "common_cpu") == 0) {
 		*flags |= HIST_FIELD_FL_CPU;
-	else if (strcmp(field_name, "hitcount") == 0)
+	} else if (strcmp(field_name, "common_comm") == 0) {
+		*flags |= HIST_FIELD_FL_COMM | HIST_FIELD_FL_STRING;
+	} else if (strcmp(field_name, "hitcount") == 0)
 		*flags |= HIST_FIELD_FL_HITCOUNT;
 	else {
 		field = trace_find_event_field(file->event_call, field_name);
@@ -2394,7 +2409,8 @@ parse_field(struct hist_trigger_data *hist_data, struct trace_event_file *file,
 				*flags |= HIST_FIELD_FL_CPU;
 			} else if (field && field->filter_type == FILTER_STACKTRACE) {
 				*flags |= HIST_FIELD_FL_STACKTRACE;
-				field = NULL;
+			} else if (field && field->filter_type == FILTER_COMM) {
+				*flags |= HIST_FIELD_FL_COMM | HIST_FIELD_FL_STRING;
 			} else {
 				hist_err(tr, HIST_ERR_FIELD_NOT_FOUND,
 					 errpos(field_name));
@@ -2402,12 +2418,6 @@ parse_field(struct hist_trigger_data *hist_data, struct trace_event_file *file,
 				goto out;
 			}
 		}
-	}
-
-	if (stack_modifier &&
-	    (!field || field->filter_type != FILTER_STACKTRACE)) {
-		hist_err(tr, HIST_ERR_BAD_FIELD_MODIFIER, errpos(field_str));
-		field = ERR_PTR(-EINVAL);
 	}
  out:
 	kfree(str);
@@ -2615,11 +2625,6 @@ static struct hist_field *parse_unary(struct hist_trigger_data *hist_data,
 	expr->is_signed = operand1->is_signed;
 	expr->operator = FIELD_OP_UNARY_MINUS;
 	expr->name = expr_str(expr, 0);
-	if (IS_ERR(expr->name)) {
-		ret = PTR_ERR(expr->name);
-		expr->name = NULL;
-		goto free;
-	}
 	expr->type = kstrdup_const(operand1->type, GFP_KERNEL);
 	if (!expr->type) {
 		ret = -ENOMEM;
@@ -2832,11 +2837,6 @@ static struct hist_field *parse_expr(struct hist_trigger_data *hist_data,
 		destroy_hist_field(operand1, 0);
 
 		expr->name = expr_str(expr, 0);
-		if (IS_ERR(expr->name)) {
-			ret = PTR_ERR(expr->name);
-			expr->name = NULL;
-			goto free_expr;
-		}
 	} else {
 		/* The operand sizes should be the same, so just pick one */
 		expr->size = operand1->size;
@@ -2850,11 +2850,6 @@ static struct hist_field *parse_expr(struct hist_trigger_data *hist_data,
 		}
 
 		expr->name = expr_str(expr, 0);
-		if (IS_ERR(expr->name)) {
-			ret = PTR_ERR(expr->name);
-			expr->name = NULL;
-			goto free_expr;
-		}
 	}
 
 	return expr;
@@ -2963,22 +2958,13 @@ find_synthetic_field_var(struct hist_trigger_data *target_hist_data,
 {
 	struct hist_field *event_var;
 	char *synthetic_name;
-	struct seq_buf s;
 
 	synthetic_name = kzalloc(MAX_FILTER_STR_VAL, GFP_KERNEL);
 	if (!synthetic_name)
 		return ERR_PTR(-ENOMEM);
 
-	seq_buf_init(&s, synthetic_name, MAX_FILTER_STR_VAL);
-	seq_buf_printf(&s, "synthetic_%s", field_name);
-
-	/* Terminate synthetic_name with a NUL. */
-	seq_buf_str(&s);
-
-	if (seq_buf_has_overflowed(&s)) {
-		kfree(synthetic_name);
-		return ERR_PTR(-E2BIG);
-	}
+	strcpy(synthetic_name, "synthetic_");
+	strcat(synthetic_name, field_name);
 
 	event_var = find_event_var(target_hist_data, system, event_name, synthetic_name);
 
@@ -3024,7 +3010,6 @@ create_field_var_hist(struct hist_trigger_data *target_hist_data,
 	struct hist_field *key_field;
 	struct hist_field *event_var;
 	char *saved_filter;
-	struct seq_buf s;
 	char *cmd;
 	int ret;
 
@@ -3069,34 +3054,28 @@ create_field_var_hist(struct hist_trigger_data *target_hist_data,
 		return ERR_PTR(-ENOMEM);
 	}
 
-	seq_buf_init(&s, cmd, MAX_FILTER_STR_VAL);
-
 	/* Use the same keys as the compatible histogram */
-	seq_buf_puts(&s, "keys=");
+	strcat(cmd, "keys=");
 
 	for_each_hist_key_field(i, hist_data) {
 		key_field = hist_data->fields[i];
 		if (!first)
-			seq_buf_putc(&s, ',');
-		expr_field_str(key_field, &s);
+			strcat(cmd, ",");
+		strcat(cmd, key_field->field->name);
 		first = false;
 	}
 
 	/* Create the synthetic field variable specification */
-	seq_buf_printf(&s, ":synthetic_%s=%s", field_name, field_name);
+	strcat(cmd, ":synthetic_");
+	strcat(cmd, field_name);
+	strcat(cmd, "=");
+	strcat(cmd, field_name);
 
 	/* Use the same filter as the compatible histogram */
 	saved_filter = find_trigger_filter(hist_data, file);
-	if (saved_filter)
-		seq_buf_printf(&s, " if %s", saved_filter);
-
-	/* Terminate cmd with a NUL. */
-	seq_buf_str(&s);
-
-	if (seq_buf_has_overflowed(&s)) {
-		kfree(cmd);
-		kfree(var_hist);
-		return ERR_PTR(-E2BIG);
+	if (saved_filter) {
+		strcat(cmd, " if ");
+		strcat(cmd, saved_filter);
 	}
 
 	var_hist->cmd = kstrdup(cmd, GFP_KERNEL);
@@ -3106,8 +3085,8 @@ create_field_var_hist(struct hist_trigger_data *target_hist_data,
 		return ERR_PTR(-ENOMEM);
 	}
 
-	/* Needed to remove the histogram when the target goes away */
-	var_hist->file = file;
+	/* Save the compatible histogram information */
+	var_hist->hist_data = hist_data;
 
 	/* Create the new histogram with our variable */
 	ret = event_hist_trigger_parse(&trigger_hist_cmd, file,
@@ -3122,17 +3101,19 @@ create_field_var_hist(struct hist_trigger_data *target_hist_data,
 
 	kfree(cmd);
 
-	n = target_hist_data->n_field_var_hists;
-	target_hist_data->field_var_hists[n] = var_hist;
-	target_hist_data->n_field_var_hists++;
-
 	/* If we can't find the variable, something went wrong */
 	event_var = find_synthetic_field_var(target_hist_data, subsys_name,
 					     event_name, field_name);
 	if (IS_ERR_OR_NULL(event_var)) {
+		kfree(var_hist->cmd);
+		kfree(var_hist);
 		hist_err(tr, HIST_ERR_SYNTH_VAR_NOT_FOUND, errpos(field_name));
 		return ERR_PTR(-EINVAL);
 	}
+
+	n = target_hist_data->n_field_var_hists;
+	target_hist_data->field_var_hists[n] = var_hist;
+	target_hist_data->n_field_var_hists++;
 
 	return event_var;
 }
@@ -3258,6 +3239,7 @@ static struct hist_field *create_var(struct hist_trigger_data *hist_data,
 		goto out;
 	}
 
+	var->ref = 1;
 	var->flags = HIST_FIELD_FL_VAR;
 	var->var.idx = idx;
 	var->var.hist_data = var->hist_data = hist_data;
@@ -3457,7 +3439,7 @@ static bool cond_snapshot_update(struct trace_array *tr, void *cond_data)
 	elt_data = context->elt->private_data;
 	track_elt_data = track_data->elt.private_data;
 	if (elt_data->comm)
-		strncpy(track_elt_data->comm, elt_data->comm, TASK_COMM_LEN);
+		strscpy(track_elt_data->comm, elt_data->comm, TASK_COMM_LEN);
 
 	track_data->updated = true;
 
@@ -4298,7 +4280,8 @@ static int __create_val_field(struct hist_trigger_data *hist_data,
 			goto err;
 	} else {
 		/* Value */
-		if (hist_field->flags & (HIST_FIELD_FL_BUCKET | HIST_FIELD_FL_LOG2 |
+		if (hist_field->flags & (HIST_FIELD_FL_GRAPH | HIST_FIELD_FL_PERCENT |
+					 HIST_FIELD_FL_BUCKET | HIST_FIELD_FL_LOG2 |
 					 HIST_FIELD_FL_SYM | HIST_FIELD_FL_SYM_OFFSET |
 					 HIST_FIELD_FL_SYSCALL | HIST_FIELD_FL_STACKTRACE))
 			goto err;
@@ -4315,7 +4298,6 @@ static int __create_val_field(struct hist_trigger_data *hist_data,
 	return ret;
  err:
 	hist_err(file->tr, HIST_ERR_BAD_FIELD_MODIFIER, errpos(field_str));
-	destroy_hist_field(hist_field, 0);
 	return -EINVAL;
 }
 
@@ -4385,6 +4367,8 @@ static u64 hist_fn_call(struct hist_field *hist_field,
 		return hist_field_timestamp(hist_field, elt, buffer, rbe, event);
 	case HIST_FIELD_FN_CPU:
 		return hist_field_cpu(hist_field, elt, buffer, rbe, event);
+	case HIST_FIELD_FN_COMM:
+		return hist_field_comm(hist_field, elt, buffer, rbe, event);
 	case HIST_FIELD_FN_STRING:
 		return hist_field_string(hist_field, elt, buffer, rbe, event);
 	case HIST_FIELD_FN_DYNSTRING:
@@ -5272,22 +5256,25 @@ static inline void add_to_key(char *compound_key, void *key,
 	size_t size = key_field->size;
 
 	if (key_field->flags & HIST_FIELD_FL_STRING) {
-		struct ftrace_event_field *field;
 
-		field = key_field->field;
-		if (field->filter_type == FILTER_DYN_STRING ||
-		    field->filter_type == FILTER_RDYN_STRING)
-			size = *(u32 *)(rec + field->offset) >> 16;
-		else if (field->filter_type == FILTER_STATIC_STRING)
-			size = field->size;
+		if (key_field->flags & HIST_FIELD_FL_COMM) {
+			size = strlen((char *)key);
+		} else {
+			struct ftrace_event_field *field;
+
+			field = key_field->field;
+			if (field->filter_type == FILTER_DYN_STRING ||
+			    field->filter_type == FILTER_RDYN_STRING)
+				size = *(u32 *)(rec + field->offset) >> 16;
+			else if (field->filter_type == FILTER_STATIC_STRING)
+				size = field->size;
+		}
 
 		/* ensure NULL-termination */
 		if (size > key_field->size - 1)
 			size = key_field->size - 1;
-
-		strncpy(compound_key + key_field->offset, (char *)key, size);
-	} else
-		memcpy(compound_key + key_field->offset, key, size);
+	}
+	memcpy(compound_key + key_field->offset, key, size);
 }
 
 static void
@@ -5672,7 +5659,7 @@ static int print_entries(struct seq_file *m,
 {
 	struct tracing_map_sort_entry **sort_entries = NULL;
 	struct tracing_map *map = hist_data->map;
-	int i, j, n_entries, ret;
+	int i, j, n_entries;
 	struct hist_val_stat *stats = NULL;
 	u64 val;
 
@@ -5681,8 +5668,6 @@ static int print_entries(struct seq_file *m,
 					     &sort_entries);
 	if (n_entries < 0)
 		return n_entries;
-
-	ret = n_entries;
 
 	/* Calculate the max and the total for each field if needed. */
 	for (j = 0; j < hist_data->n_vals; j++) {
@@ -5693,7 +5678,7 @@ static int print_entries(struct seq_file *m,
 			stats = kcalloc(hist_data->n_vals, sizeof(*stats),
 				       GFP_KERNEL);
 			if (!stats) {
-				ret = -ENOMEM;
+				n_entries = -ENOMEM;
 				goto out;
 			}
 		}
@@ -5714,7 +5699,7 @@ static int print_entries(struct seq_file *m,
 out:
 	tracing_map_destroy_sort_entries(sort_entries, n_entries);
 
-	return ret;
+	return n_entries;
 }
 
 static void hist_trigger_show(struct seq_file *m,
@@ -5727,7 +5712,7 @@ static void hist_trigger_show(struct seq_file *m,
 		seq_puts(m, "\n\n");
 
 	seq_puts(m, "# event histogram\n#\n# trigger info: ");
-	data->cmd_ops->print(m, data);
+	data->ops->print(m, data);
 	seq_puts(m, "#\n\n");
 
 	hist_data = data->private_data;
@@ -6049,7 +6034,7 @@ static void hist_trigger_debug_show(struct seq_file *m,
 		seq_puts(m, "\n\n");
 
 	seq_puts(m, "# event histogram\n#\n# trigger info: ");
-	data->cmd_ops->print(m, data);
+	data->ops->print(m, data);
 	seq_puts(m, "#\n\n");
 
 	hist_data = data->private_data;
@@ -6161,13 +6146,14 @@ static void hist_field_print(struct seq_file *m, struct hist_field *hist_field)
 
 	if (hist_field->flags & HIST_FIELD_FL_CPU)
 		seq_puts(m, "common_cpu");
+	if (hist_field->flags & HIST_FIELD_FL_COMM)
+		seq_puts(m, "common_comm");
 	else if (hist_field->flags & HIST_FIELD_FL_CONST)
 		seq_printf(m, "%llu", hist_field->constant);
 	else if (field_name) {
 		if (hist_field->flags & HIST_FIELD_FL_VAR_REF ||
 		    hist_field->flags & HIST_FIELD_FL_ALIAS)
-			if (!hist_field->system)
-				seq_putc(m, '$');
+			seq_putc(m, '$');
 		seq_printf(m, "%s", field_name);
 	} else if (hist_field->flags & HIST_FIELD_FL_TIMESTAMP)
 		seq_puts(m, "common_timestamp");
@@ -6327,7 +6313,7 @@ static void unregister_field_var_hists(struct hist_trigger_data *hist_data)
 	int ret;
 
 	for (i = 0; i < hist_data->n_field_var_hists; i++) {
-		file = hist_data->field_var_hists[i]->file;
+		file = hist_data->field_var_hists[i]->hist_data->event_file;
 		cmd = hist_data->field_var_hists[i]->cmd;
 		ret = event_hist_trigger_parse(&trigger_hist_cmd, file,
 					       "!hist", "hist", cmd);
@@ -6358,22 +6344,20 @@ static void event_hist_trigger_free(struct event_trigger_data *data)
 	free_hist_pad();
 }
 
+static const struct event_trigger_ops event_hist_trigger_ops = {
+	.trigger		= event_hist_trigger,
+	.print			= event_hist_trigger_print,
+	.init			= event_hist_trigger_init,
+	.free			= event_hist_trigger_free,
+};
+
 static int event_hist_trigger_named_init(struct event_trigger_data *data)
 {
-	int ret;
-
-	ret = event_hist_trigger_init(data->named_data);
-	if (ret < 0) {
-		kfree(data->cmd_ops);
-		data->cmd_ops = &trigger_hist_cmd;
-		return ret;
-	}
-
 	data->ref++;
 
 	save_named_trigger(data->named_data->name, data);
 
-	return 0;
+	return event_hist_trigger_init(data->named_data);
 }
 
 static void event_hist_trigger_named_free(struct event_trigger_data *data)
@@ -6385,12 +6369,22 @@ static void event_hist_trigger_named_free(struct event_trigger_data *data)
 
 	data->ref--;
 	if (!data->ref) {
-		struct event_command *cmd_ops = data->cmd_ops;
-
 		del_named_trigger(data);
 		trigger_data_free(data);
-		kfree(cmd_ops);
 	}
+}
+
+static const struct event_trigger_ops event_hist_trigger_named_ops = {
+	.trigger		= event_hist_trigger,
+	.print			= event_hist_trigger_print,
+	.init			= event_hist_trigger_named_init,
+	.free			= event_hist_trigger_named_free,
+};
+
+static const struct event_trigger_ops *event_hist_get_trigger_ops(char *cmd,
+								  char *param)
+{
+	return &event_hist_trigger_ops;
 }
 
 static void hist_clear(struct event_trigger_data *data)
@@ -6586,20 +6580,9 @@ static int hist_register_trigger(char *glob,
 		data->paused = true;
 
 	if (named_data) {
-		struct event_command *cmd_ops;
-
 		data->private_data = named_data->private_data;
 		set_named_trigger_data(data, named_data);
-		/* Copy the command ops and update some of the functions */
-		cmd_ops = kmalloc(sizeof(*cmd_ops), GFP_KERNEL);
-		if (!cmd_ops) {
-			ret = -ENOMEM;
-			goto out;
-		}
-		*cmd_ops = *data->cmd_ops;
-		cmd_ops->init = event_hist_trigger_named_init;
-		cmd_ops->free = event_hist_trigger_named_free;
-		data->cmd_ops = cmd_ops;
+		data->ops = &event_hist_trigger_named_ops;
 	}
 
 	if (hist_data->enable_timestamps) {
@@ -6614,8 +6597,8 @@ static int hist_register_trigger(char *glob,
 		tracing_set_filter_buffering(file->tr, true);
 	}
 
-	if (data->cmd_ops->init) {
-		ret = data->cmd_ops->init(data);
+	if (data->ops->init) {
+		ret = data->ops->init(data);
 		if (ret < 0) {
 			if (hist_data->enable_timestamps)
 				tracing_set_filter_buffering(file->tr, false);
@@ -6623,10 +6606,8 @@ static int hist_register_trigger(char *glob,
 		}
 	}
 
-	if (named_data) {
-		remove_hist_vars(hist_data);
+	if (named_data)
 		destroy_hist_data(hist_data);
-	}
  out:
 	return ret;
 }
@@ -6640,12 +6621,11 @@ static int hist_trigger_enable(struct event_trigger_data *data,
 
 	update_cond_flag(file);
 
-	/*
-	 * On failure the caller undoes the registration, and
-	 * hist_unregister_trigger() can only find the trigger here.
-	 */
-	if (trace_event_trigger_enable_disable(file, 1) < 0)
+	if (trace_event_trigger_enable_disable(file, 1) < 0) {
+		list_del_rcu(&data->list);
+		update_cond_flag(file);
 		ret--;
+	}
 
 	return ret;
 }
@@ -6723,13 +6703,13 @@ static void hist_unregister_trigger(char *glob,
 		}
 	}
 
+	if (test && test->ops->free)
+		test->ops->free(test);
+
 	if (hist_data->enable_timestamps) {
 		if (!hist_data->remove || test)
 			tracing_set_filter_buffering(file->tr, false);
 	}
-
-	if (test && test->cmd_ops->free)
-		test->cmd_ops->free(test);
 }
 
 static bool hist_file_check_refs(struct trace_event_file *file)
@@ -6755,6 +6735,7 @@ static void hist_unreg_all(struct trace_event_file *file)
 	struct event_trigger_data *test, *n;
 	struct hist_trigger_data *hist_data;
 	struct synth_event *se;
+	const char *se_name;
 
 	lockdep_assert_held(&event_mutex);
 
@@ -6767,15 +6748,16 @@ static void hist_unreg_all(struct trace_event_file *file)
 			list_del_rcu(&test->list);
 			trace_event_trigger_enable_disable(file, 0);
 
-			se = find_synth_event_call(file->event_call);
+			se_name = trace_event_name(file->event_call);
+			se = find_synth_event(se_name);
 			if (se)
 				se->ref--;
 
 			update_cond_flag(file);
 			if (hist_data->enable_timestamps)
 				tracing_set_filter_buffering(file->tr, false);
-			if (test->cmd_ops->free)
-				test->cmd_ops->free(test);
+			if (test->ops->free)
+				test->ops->free(test);
 		}
 	}
 }
@@ -6791,6 +6773,7 @@ static int event_hist_trigger_parse(struct event_command *cmd_ops,
 	struct hist_trigger_data *hist_data;
 	char *param, *filter, *p, *start;
 	struct synth_event *se;
+	const char *se_name;
 	bool remove;
 	int ret = 0;
 
@@ -6884,7 +6867,8 @@ static int event_hist_trigger_parse(struct event_command *cmd_ops,
 		}
 
 		event_trigger_unregister(cmd_ops, file, glob+1, trigger_data);
-		se = find_synth_event_call(file->event_call);
+		se_name = trace_event_name(file->event_call);
+		se = find_synth_event(se_name);
 		if (se)
 			se->ref--;
 		ret = 0;
@@ -6919,7 +6903,8 @@ static int event_hist_trigger_parse(struct event_command *cmd_ops,
 	if (ret)
 		goto out_unreg;
 
-	se = find_synth_event_call(file->event_call);
+	se_name = trace_event_name(file->event_call);
+	se = find_synth_event(se_name);
 	if (se)
 		se->ref++;
  out:
@@ -6929,16 +6914,12 @@ static int event_hist_trigger_parse(struct event_command *cmd_ops,
 	return ret;
  out_unreg:
 	event_trigger_unregister(cmd_ops, file, glob+1, trigger_data);
-	/* The unregister frees trigger_data, skip out_free */
-	goto out;
  out_free:
 	event_trigger_reset_filter(cmd_ops, trigger_data);
 
 	remove_hist_vars(hist_data);
 
 	trigger_data_free(trigger_data);
-
-	unregister_field_var_hists(hist_data);
 
 	destroy_hist_data(hist_data);
 	goto out;
@@ -6952,11 +6933,8 @@ static struct event_command trigger_hist_cmd = {
 	.reg			= hist_register_trigger,
 	.unreg			= hist_unregister_trigger,
 	.unreg_all		= hist_unreg_all,
+	.get_trigger_ops	= event_hist_get_trigger_ops,
 	.set_filter		= set_trigger_filter,
-	.trigger		= event_hist_trigger,
-	.print			= event_hist_trigger_print,
-	.init			= event_hist_trigger_init,
-	.free			= event_hist_trigger_free,
 };
 
 __init int register_trigger_hist_cmd(void)
@@ -6988,6 +6966,66 @@ hist_enable_trigger(struct event_trigger_data *data,
 	}
 }
 
+static void
+hist_enable_count_trigger(struct event_trigger_data *data,
+			  struct trace_buffer *buffer,  void *rec,
+			  struct ring_buffer_event *event)
+{
+	if (!data->count)
+		return;
+
+	if (data->count != -1)
+		(data->count)--;
+
+	hist_enable_trigger(data, buffer, rec, event);
+}
+
+static const struct event_trigger_ops hist_enable_trigger_ops = {
+	.trigger		= hist_enable_trigger,
+	.print			= event_enable_trigger_print,
+	.init			= event_trigger_init,
+	.free			= event_enable_trigger_free,
+};
+
+static const struct event_trigger_ops hist_enable_count_trigger_ops = {
+	.trigger		= hist_enable_count_trigger,
+	.print			= event_enable_trigger_print,
+	.init			= event_trigger_init,
+	.free			= event_enable_trigger_free,
+};
+
+static const struct event_trigger_ops hist_disable_trigger_ops = {
+	.trigger		= hist_enable_trigger,
+	.print			= event_enable_trigger_print,
+	.init			= event_trigger_init,
+	.free			= event_enable_trigger_free,
+};
+
+static const struct event_trigger_ops hist_disable_count_trigger_ops = {
+	.trigger		= hist_enable_count_trigger,
+	.print			= event_enable_trigger_print,
+	.init			= event_trigger_init,
+	.free			= event_enable_trigger_free,
+};
+
+static const struct event_trigger_ops *
+hist_enable_get_trigger_ops(char *cmd, char *param)
+{
+	const struct event_trigger_ops *ops;
+	bool enable;
+
+	enable = (strcmp(cmd, ENABLE_HIST_STR) == 0);
+
+	if (enable)
+		ops = param ? &hist_enable_count_trigger_ops :
+			&hist_enable_trigger_ops;
+	else
+		ops = param ? &hist_disable_count_trigger_ops :
+			&hist_disable_trigger_ops;
+
+	return ops;
+}
+
 static void hist_enable_unreg_all(struct trace_event_file *file)
 {
 	struct event_trigger_data *test, *n;
@@ -6997,8 +7035,8 @@ static void hist_enable_unreg_all(struct trace_event_file *file)
 			list_del_rcu(&test->list);
 			update_cond_flag(file);
 			trace_event_trigger_enable_disable(file, 0);
-			if (test->cmd_ops->free)
-				test->cmd_ops->free(test);
+			if (test->ops->free)
+				test->ops->free(test);
 		}
 	}
 }
@@ -7010,12 +7048,8 @@ static struct event_command trigger_hist_enable_cmd = {
 	.reg			= event_enable_register_trigger,
 	.unreg			= event_enable_unregister_trigger,
 	.unreg_all		= hist_enable_unreg_all,
+	.get_trigger_ops	= hist_enable_get_trigger_ops,
 	.set_filter		= set_trigger_filter,
-	.trigger		= hist_enable_trigger,
-	.count_func		= event_trigger_count,
-	.print			= event_enable_trigger_print,
-	.init			= event_trigger_init,
-	.free			= event_enable_trigger_free,
 };
 
 static struct event_command trigger_hist_disable_cmd = {
@@ -7025,12 +7059,8 @@ static struct event_command trigger_hist_disable_cmd = {
 	.reg			= event_enable_register_trigger,
 	.unreg			= event_enable_unregister_trigger,
 	.unreg_all		= hist_enable_unreg_all,
+	.get_trigger_ops	= hist_enable_get_trigger_ops,
 	.set_filter		= set_trigger_filter,
-	.trigger		= hist_enable_trigger,
-	.count_func		= event_trigger_count,
-	.print			= event_enable_trigger_print,
-	.init			= event_trigger_init,
-	.free			= event_enable_trigger_free,
 };
 
 static __init void unregister_trigger_hist_enable_disable_cmds(void)

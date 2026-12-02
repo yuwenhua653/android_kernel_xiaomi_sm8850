@@ -114,13 +114,8 @@ static void release_in_xmit(struct rds_conn_path *cp)
 	 * hot path and finding waiters is very rare.  We don't want to walk
 	 * the system-wide hashed waitqueue buckets in the fast path only to
 	 * almost never find waiters.
-	 *
-	 * wq_has_sleeper() supplies the full barrier that orders the wait
-	 * queue read after the bit clear; clear_bit_unlock() alone is only
-	 * a release and would let this check read a stale empty queue,
-	 * losing the wake-up.
 	 */
-	if (wq_has_sleeper(&cp->cp_waitq))
+	if (waitqueue_active(&cp->cp_waitq))
 		wake_up_all(&cp->cp_waitq);
 }
 
@@ -185,11 +180,8 @@ restart:
 	WRITE_ONCE(cp->cp_send_gen, send_gen);
 
 	/*
-	 * rds_conn_shutdown() sets the conn state and then acquires
-	 * RDS_IN_XMIT; we take the lock first and then check the state.
-	 * Ownership is decided by the atomic RMW on the cp_flags word:
-	 * if the teardown won the bit we back off here, and if we won
-	 * it the teardown waits until we release it.
+	 * rds_conn_shutdown() sets the conn state and then tests RDS_IN_XMIT,
+	 * we do the opposite to avoid races.
 	 */
 	if (!rds_conn_path_up(cp)) {
 		release_in_xmit(cp);
@@ -240,7 +232,7 @@ restart:
 		 * If not already working on one, grab the next message.
 		 *
 		 * cp_xmit_rm holds a ref while we're sending this message down
-		 * the connction.  We can use this ref while holding the
+		 * the connection.  We can use this ref while holding the
 		 * send_sem.. rds_send_reset() is serialized with it.
 		 */
 		if (!rm) {
@@ -288,21 +280,9 @@ restart:
 			    (rm->rdma.op_active &&
 			    test_bit(RDS_MSG_RETRANSMITTED, &rm->m_flags))) {
 				spin_lock_irqsave(&cp->cp_lock, flags);
-				if (test_and_clear_bit(RDS_MSG_ON_CONN,
-						       &rm->m_flags)) {
-					/* our ref is put after the batch */
-					list_move(&rm->m_conn_item,
-						  &to_be_dropped);
-					spin_unlock_irqrestore(&cp->cp_lock,
-							       flags);
-				} else {
-					/* already off the conn list; drop
-					 * the ref taken above ourselves
-					 */
-					spin_unlock_irqrestore(&cp->cp_lock,
-							       flags);
-					rds_message_put(rm);
-				}
+				if (test_and_clear_bit(RDS_MSG_ON_CONN, &rm->m_flags))
+					list_move(&rm->m_conn_item, &to_be_dropped);
+				spin_unlock_irqrestore(&cp->cp_lock, flags);
 				continue;
 			}
 
@@ -1359,7 +1339,7 @@ int rds_sendmsg(struct socket *sock, struct msghdr *msg, size_t payload_len)
 
 	ret = rds_cong_wait(conn->c_fcong, dport, nonblock, rs);
 	if (ret) {
-		WRITE_ONCE(rs->rs_seen_congestion, 1);
+		rs->rs_seen_congestion = 1;
 		goto out;
 	}
 	while (!rds_send_queue_rm(rs, conn, cpath, rm, rs->rs_bound_port,
@@ -1476,8 +1456,8 @@ rds_send_probe(struct rds_conn_path *cp, __be16 sport,
 
 	if (RDS_HS_PROBE(be16_to_cpu(sport), be16_to_cpu(dport)) &&
 	    cp->cp_conn->c_trans->t_mp_capable) {
-		u16 npaths = cpu_to_be16(RDS_MPATH_WORKERS);
-		u32 my_gen_num = cpu_to_be32(cp->cp_conn->c_my_gen_num);
+		__be16 npaths = cpu_to_be16(RDS_MPATH_WORKERS);
+		__be32 my_gen_num = cpu_to_be32(cp->cp_conn->c_my_gen_num);
 
 		rds_message_add_extension(&rm->m_inc.i_hdr,
 					  RDS_EXTHDR_NPATHS, &npaths,

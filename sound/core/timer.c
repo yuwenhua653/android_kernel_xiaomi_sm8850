@@ -409,8 +409,6 @@ static void remove_slave_links(struct snd_timer_instance *timeri,
 		list_del_init(&slave->ack_list);
 		list_del_init(&slave->active_list);
 	}
-	/* the close is done; a reopen must not see the mark */
-	timeri->flags &= ~SNDRV_TIMER_IFLG_DEAD;
 }
 
 /*
@@ -424,8 +422,6 @@ static void snd_timer_close_locked(struct snd_timer_instance *timeri,
 
 	if (timer) {
 		guard(spinlock_irq)(&timer->lock);
-		if (timeri->flags & SNDRV_TIMER_IFLG_DEAD)
-			return; /* already closed */
 		timeri->flags |= SNDRV_TIMER_IFLG_DEAD;
 	}
 
@@ -439,20 +435,10 @@ static void snd_timer_close_locked(struct snd_timer_instance *timeri,
 	snd_timer_stop(timeri);
 
 	if (timer) {
-		struct snd_timer_instance *slave;
-		bool busy;
-
 		timer->num_instances--;
-		/* unqueue then drain the slaves' callbacks before remove_slave_links() severs them */
+		/* wait, until the active callback is finished */
 		spin_lock_irq(&timer->lock);
-		list_for_each_entry(slave, &timeri->slave_list_head, open_list)
-			list_del_init(&slave->ack_list);
-		for (;;) {
-			busy = timeri->flags & SNDRV_TIMER_IFLG_CALLBACK;
-			list_for_each_entry(slave, &timeri->slave_list_head, open_list)
-				busy |= slave->flags & SNDRV_TIMER_IFLG_CALLBACK;
-			if (!busy)
-				break;
+		while (timeri->flags & SNDRV_TIMER_IFLG_CALLBACK) {
 			spin_unlock_irq(&timer->lock);
 			udelay(10);
 			spin_lock_irq(&timer->lock);
@@ -885,15 +871,12 @@ void snd_timer_interrupt(struct snd_timer * timer, unsigned long ticks_left)
 			ack_list_head = &timer->ack_list_head;
 		else
 			ack_list_head = &timer->sack_list_head;
-		/* don't requeue an instance whose callback is still running */
-		if (list_empty(&ti->ack_list) &&
-		    !(ti->flags & SNDRV_TIMER_IFLG_CALLBACK))
+		if (list_empty(&ti->ack_list))
 			list_add_tail(&ti->ack_list, ack_list_head);
 		list_for_each_entry(ts, &ti->slave_active_head, active_list) {
 			ts->pticks = ti->pticks;
 			ts->resolution = resolution;
-			if (list_empty(&ts->ack_list) &&
-			    !(ts->flags & SNDRV_TIMER_IFLG_CALLBACK))
+			if (list_empty(&ts->ack_list))
 				list_add_tail(&ts->ack_list, ack_list_head);
 		}
 	}
@@ -981,18 +964,18 @@ EXPORT_SYMBOL(snd_timer_new);
 
 static int snd_timer_free(struct snd_timer *timer)
 {
-	struct snd_timer_instance *ti, *n;
-
 	if (!timer)
 		return 0;
 
 	guard(mutex)(&register_mutex);
 	if (! list_empty(&timer->open_list_head)) {
-		list_for_each_entry_safe(ti, n, &timer->open_list_head, open_list) {
-			struct device *card_dev_to_put = NULL;
-
-			snd_timer_close_locked(ti, &card_dev_to_put);
-			put_device(card_dev_to_put);
+		struct list_head *p, *n;
+		struct snd_timer_instance *ti;
+		pr_warn("ALSA: timer %p is busy?\n", timer);
+		list_for_each_safe(p, n, &timer->open_list_head) {
+			list_del_init(p);
+			ti = list_entry(p, struct snd_timer_instance, open_list);
+			ti->timer = NULL;
 		}
 	}
 	list_del(&timer->device_list);
@@ -1135,8 +1118,8 @@ struct snd_timer_system_private {
 
 static void snd_timer_s_function(struct timer_list *t)
 {
-	struct snd_timer_system_private *priv = from_timer(priv, t,
-								tlist);
+	struct snd_timer_system_private *priv = timer_container_of(priv, t,
+								   tlist);
 	struct snd_timer *timer = priv->snd_timer;
 	unsigned long jiff = jiffies;
 	if (time_after(jiff, priv->last_expires))
@@ -1169,7 +1152,7 @@ static int snd_timer_s_stop(struct snd_timer * timer)
 	unsigned long jiff;
 
 	priv = (struct snd_timer_system_private *) timer->private_data;
-	del_timer(&priv->tlist);
+	timer_delete(&priv->tlist);
 	jiff = jiffies;
 	if (time_before(jiff, priv->last_expires))
 		timer->sticks = priv->last_expires - jiff;
@@ -1184,7 +1167,7 @@ static int snd_timer_s_close(struct snd_timer *timer)
 	struct snd_timer_system_private *priv;
 
 	priv = (struct snd_timer_system_private *)timer->private_data;
-	del_timer_sync(&priv->tlist);
+	timer_delete_sync(&priv->tlist);
 	return 0;
 }
 
@@ -1212,7 +1195,7 @@ static int snd_timer_register_system(void)
 	err = snd_timer_global_new("system", SNDRV_TIMER_GLOBAL_SYSTEM, &timer);
 	if (err < 0)
 		return err;
-	strcpy(timer->name, "system timer");
+	strscpy(timer->name, "system timer");
 	timer->hw = snd_timer_system;
 	priv = kzalloc(sizeof(*priv), GFP_KERNEL);
 	if (priv == NULL) {
@@ -1806,7 +1789,6 @@ static int snd_timer_user_params(struct file *file,
 	struct snd_timer *t;
 	int err;
 
-	guard(mutex)(&register_mutex);
 	tu = file->private_data;
 	if (!tu->timeri)
 		return -EBADFD;
@@ -2101,10 +2083,9 @@ static long snd_utimer_ioctl(struct file *file, unsigned int ioctl, unsigned lon
 }
 
 static const struct file_operations snd_utimer_fops = {
-	.llseek		=	noop_llseek,
-	.release	=	snd_utimer_release,
-	.unlocked_ioctl	=	snd_utimer_ioctl,
-	.compat_ioctl	=	snd_utimer_ioctl,
+	.llseek = noop_llseek,
+	.release = snd_utimer_release,
+	.unlocked_ioctl = snd_utimer_ioctl,
 };
 
 static int snd_utimer_start(struct snd_timer *t)
@@ -2456,15 +2437,16 @@ static __poll_t snd_timer_user_poll(struct file *file, poll_table * wait)
 #define snd_timer_user_ioctl_compat	NULL
 #endif
 
-static const struct file_operations snd_timer_f_ops = {
-	.owner		=	THIS_MODULE,
-	.read		=	snd_timer_user_read,
-	.open		=	snd_timer_user_open,
-	.release	=	snd_timer_user_release,
-	.poll		=	snd_timer_user_poll,
-	.unlocked_ioctl	=	snd_timer_user_ioctl,
-	.compat_ioctl	=	snd_timer_user_ioctl_compat,
-	.fasync		=	snd_timer_user_fasync,
+static const struct file_operations snd_timer_f_ops =
+{
+	.owner =	THIS_MODULE,
+	.read =		snd_timer_user_read,
+	.open =		snd_timer_user_open,
+	.release =	snd_timer_user_release,
+	.poll =		snd_timer_user_poll,
+	.unlocked_ioctl =	snd_timer_user_ioctl,
+	.compat_ioctl =	snd_timer_user_ioctl_compat,
+	.fasync = 	snd_timer_user_fasync,
 };
 
 /* unregister the system timer */

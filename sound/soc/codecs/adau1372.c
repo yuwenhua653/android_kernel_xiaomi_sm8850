@@ -11,6 +11,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/mod_devicetable.h>
 #include <linux/pm.h>
 #include <linux/slab.h>
 
@@ -798,7 +799,7 @@ static int adau1372_set_power(struct adau1372 *adau1372, bool enable)
 		if (ret)
 			return ret;
 		if (adau1372->pd_gpio)
-			gpiod_set_value_cansleep(adau1372->pd_gpio, 0);
+			gpiod_set_value(adau1372->pd_gpio, 0);
 
 		if (adau1372->switch_mode)
 			adau1372->switch_mode(adau1372->dev);
@@ -812,13 +813,9 @@ static int adau1372_set_power(struct adau1372 *adau1372, bool enable)
 		if (adau1372->use_pll) {
 			ret = adau1372_enable_pll(adau1372);
 			if (ret) {
-				if (!adau1372->pd_gpio)
-					regmap_update_bits(adau1372->regmap,
-							   ADAU1372_REG_CLK_CTRL,
-							   ADAU1372_CLK_CTRL_PLL_EN,
-							   0);
 				regcache_cache_only(adau1372->regmap, true);
-				gpiod_set_value_cansleep(adau1372->pd_gpio, 1);
+				if (adau1372->pd_gpio)
+					gpiod_set_value(adau1372->pd_gpio, 1);
 				clk_disable_unprepare(adau1372->mclk);
 				return ret;
 			}
@@ -835,7 +832,7 @@ static int adau1372_set_power(struct adau1372 *adau1372, bool enable)
 			 * map. No need to do any register writes to manually
 			 * turn things off.
 			 */
-			gpiod_set_value_cansleep(adau1372->pd_gpio, 1);
+			gpiod_set_value(adau1372->pd_gpio, 1);
 			regcache_mark_dirty(adau1372->regmap);
 		} else {
 			regmap_update_bits(adau1372->regmap, ADAU1372_REG_CLK_CTRL,
@@ -1002,17 +999,6 @@ int adau1372_probe(struct device *dev, struct regmap *regmap,
 
 	regmap_write(regmap, ADAU1372_REG_OP_STAGE_MUTE, 0x0);
 
-	/*
-	 * Set sane default values for the Output ASRC and DAC input muxes,
-	 * since the power-on reset defaults are invalid "Reserved" states.
-	 */
-	regmap_write(regmap, ADAU1372_REG_ASRCO_SOURCE_0_1,
-		     0x54); /* Decimator0, Decimator1 */
-	regmap_write(regmap, ADAU1372_REG_ASRCO_SOURCE_2_3,
-		     0x76); /* Decimator2, Decimator3 */
-	regmap_write(regmap, ADAU1372_REG_DAC_SOURCE,
-		     0xdc); /* Input ASRC0, Input ASRC1 */
-
 	regmap_write(regmap, 0x7, 0x01); /* CLOCK OUT */
 
 	return  devm_snd_soc_register_component(dev, &adau1372_driver, &adau1372_dai_driver, 1);
@@ -1088,6 +1074,13 @@ const struct regmap_config adau1372_regmap_config = {
 	.cache_type = REGCACHE_MAPLE,
 };
 EXPORT_SYMBOL_GPL(adau1372_regmap_config);
+
+const struct of_device_id adau1372_of_match[] = {
+	{ .compatible = "adi,adau1372" },
+	{ }
+};
+EXPORT_SYMBOL_GPL(adau1372_of_match);
+MODULE_DEVICE_TABLE(of, adau1372_of_match);
 
 MODULE_DESCRIPTION("ASoC ADAU1372 CODEC driver");
 MODULE_AUTHOR("Lars-Peter Clausen <lars@metafoo.de>");

@@ -202,8 +202,7 @@ static int qnx4_fill_super(struct super_block *s, struct fs_context *fc)
 		return -ENOMEM;
 	s->s_fs_info = qs;
 
-	if (!sb_set_blocksize(s, QNX4_BLOCK_SIZE))
-		return -EINVAL;
+	sb_set_blocksize(s, QNX4_BLOCK_SIZE);
 
 	s->s_op = &qnx4_sops;
 	s->s_magic = QNX4_SUPER_MAGIC;
@@ -433,4 +432,5 @@ module_init(init_qnx4_fs)
 module_exit(exit_qnx4_fs)
 MODULE_DESCRIPTION("QNX4 file system");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("ANDROID_GKI_VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
 

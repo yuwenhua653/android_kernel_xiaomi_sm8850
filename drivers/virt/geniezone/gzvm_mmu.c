@@ -3,8 +3,8 @@
  * Copyright (c) 2023 MediaTek Inc.
  */
 
+#include <linux/device.h>
 #include <linux/soc/mediatek/gzvm_drv.h>
-#include <trace/hooks/gzvm.h>
 
 static int cmp_ppages(struct rb_node *node, const struct rb_node *parent)
 {
@@ -85,6 +85,7 @@ static int pin_one_page(struct gzvm *vm, unsigned long hva, u64 gpa,
 	ppage->page = page;
 	ppage->ipa = gpa;
 
+	mutex_lock(&vm->mem_lock);
 	ret = gzvm_insert_ppage(vm, ppage);
 
 	/**
@@ -95,24 +96,13 @@ static int pin_one_page(struct gzvm *vm, unsigned long hva, u64 gpa,
 	 * allocated and pinned a page, while the subsequent VCPU attempts
 	 * to pin the same page again. As a result, we prompt the unpinning
 	 * and release of the allocated structure, followed by a return 0.
-	 * If the existing entry maps a different page (e.g. the HVA has been
-	 * remapped), fail with -EFAULT.
 	 */
 	if (ret == -EEXIST) {
-		struct gzvm_pinned_page *existing;
-		struct rb_node *node;
-
 		kfree(ppage);
 		unpin_user_pages(&page, 1);
-
-		node = rb_find((void *)gpa, &vm->pinned_pages, rb_ppage_cmp);
-		if (!node)
-			return -EFAULT;
-		existing = rb_entry(node, struct gzvm_pinned_page, node);
-		if (existing->page != page)
-			return -EFAULT;
 		ret = 0;
 	}
+	mutex_unlock(&vm->mem_lock);
 	*out_page = page;
 
 	return ret;
@@ -167,26 +157,14 @@ static int handle_single_demand_page(struct gzvm *vm, int memslot_id, u64 gfn)
 	int ret;
 	u64 pfn;
 
-	mutex_lock(&vm->mem_lock);
-
 	ret = gzvm_vm_allocate_guest_page(vm, &vm->memslot[memslot_id], gfn, &pfn);
-	if (unlikely(ret)) {
-		ret = -EFAULT;
-		goto err_unlock;
-	}
-
-	trace_android_vh_gzvm_handle_demand_page_pre(vm, memslot_id, pfn, gfn, 1);
+	if (unlikely(ret))
+		return -EFAULT;
 
 	ret = gzvm_arch_map_guest(vm->vm_id, memslot_id, pfn, gfn, 1);
-	if (unlikely(ret)) {
-		ret = -EFAULT;
-		goto err_unlock;
-	}
+	if (unlikely(ret))
+		return -EFAULT;
 
-	trace_android_vh_gzvm_handle_demand_page_post(vm, memslot_id, pfn, gfn, 1);
-
-err_unlock:
-	mutex_unlock(&vm->mem_lock);
 	return ret;
 }
 
@@ -210,7 +188,6 @@ static int handle_block_demand_page(struct gzvm *vm, int memslot_id, u64 gfn)
 		end_gfn = base_gfn + total_pages;
 
 	mutex_lock(&vm->demand_paging_lock);
-	mutex_lock(&vm->mem_lock);
 	for (; start_gfn < end_gfn; start_gfn += nr_entries)  {
 		/*
 		 * If the start/end gfn of this demand paging block is outside the
@@ -223,15 +200,14 @@ static int handle_block_demand_page(struct gzvm *vm, int memslot_id, u64 gfn)
 			ret = gzvm_vm_allocate_guest_page(vm, memslot, __gfn,
 							  &pfn);
 			if (unlikely(ret)) {
-				pr_notice("VM-%u failed to allocate page for GFN 0x%llx (%d)\n",
-					  vm->vm_id, __gfn, ret);
+				dev_err(vm->gzvm_drv->dev,
+					"VM-%u failed to allocate page for GFN 0x%llx (%d)\n",
+					vm->vm_id, __gfn, ret);
 				ret = -ERR_FAULT;
 				goto err_unlock;
 			}
 			vm->demand_page_buffer[i] = pfn;
 		}
-
-		trace_android_vh_gzvm_handle_demand_page_pre(vm, memslot_id, 0, gfn, nr_entries);
 
 		ret = gzvm_arch_map_guest_block(vm->vm_id, memslot_id,
 						start_gfn, nr_entries);
@@ -239,11 +215,8 @@ static int handle_block_demand_page(struct gzvm *vm, int memslot_id, u64 gfn)
 			ret = -EFAULT;
 			goto err_unlock;
 		}
-
-		trace_android_vh_gzvm_handle_demand_page_post(vm, memslot_id, 0, gfn, nr_entries);
 	}
 err_unlock:
-	mutex_unlock(&vm->mem_lock);
 	mutex_unlock(&vm->demand_paging_lock);
 	return ret;
 }

@@ -82,7 +82,6 @@ struct imx_mu_con_priv {
 	enum imx_mu_chan_type	type;
 	struct mbox_chan	*chan;
 	struct work_struct 	txdb_work;
-	bool			shutdown;
 };
 
 struct imx_mu_priv {
@@ -222,36 +221,6 @@ static u32 imx_mu_xcr_rmw(struct imx_mu_priv *priv, enum imx_mu_xcr type, u32 se
 	return val;
 }
 
-static void imx_mu_xcr_clr_shut(struct imx_mu_priv *priv, struct imx_mu_con_priv *cp,
-				enum imx_mu_xcr type, u32 clr)
-{
-	unsigned long flags;
-	u32 val;
-
-	spin_lock_irqsave(&priv->xcr_lock, flags);
-	cp->shutdown = true;
-
-	val = imx_mu_read(priv, priv->dcfg->xCR[type]);
-	val &= ~clr;
-	imx_mu_write(priv, val, priv->dcfg->xCR[type]);
-	spin_unlock_irqrestore(&priv->xcr_lock, flags);
-}
-
-static void imx_mu_xcr_set_act(struct imx_mu_priv *priv, struct imx_mu_con_priv *cp,
-			       enum imx_mu_xcr type, u32 set)
-{
-	unsigned long flags;
-	u32 val;
-
-	spin_lock_irqsave(&priv->xcr_lock, flags);
-	if (!cp->shutdown) {
-		val = imx_mu_read(priv, priv->dcfg->xCR[type]);
-		val |= set;
-		imx_mu_write(priv, val, priv->dcfg->xCR[type]);
-	}
-	spin_unlock_irqrestore(&priv->xcr_lock, flags);
-}
-
 static int imx_mu_generic_tx(struct imx_mu_priv *priv,
 			     struct imx_mu_con_priv *cp,
 			     void *data)
@@ -260,7 +229,6 @@ static int imx_mu_generic_tx(struct imx_mu_priv *priv,
 	u32 val;
 	int ret, count;
 
-	ret = 0;
 	switch (cp->type) {
 	case IMX_MU_TYPE_TX:
 		imx_mu_write(priv, *arg, priv->dcfg->xTR + cp->idx * 4);
@@ -293,7 +261,7 @@ static int imx_mu_generic_tx(struct imx_mu_priv *priv,
 		return -EINVAL;
 	}
 
-	return ret;
+	return 0;
 }
 
 static int imx_mu_generic_rx(struct imx_mu_priv *priv,
@@ -410,7 +378,7 @@ static int imx_mu_specific_rx(struct imx_mu_priv *priv, struct imx_mu_con_priv *
 		*data++ = imx_mu_read(priv, priv->dcfg->xRR + (i % num_rr) * 4);
 	}
 
-	imx_mu_xcr_set_act(priv, cp, IMX_MU_RCR, IMX_MU_xCR_RIEn(priv->dcfg->type, 0));
+	imx_mu_xcr_rmw(priv, IMX_MU_RCR, IMX_MU_xCR_RIEn(priv->dcfg->type, 0), 0);
 	mbox_chan_received_data(cp->chan, (void *)priv->msg);
 
 	return 0;
@@ -638,7 +606,6 @@ static int imx_mu_startup(struct mbox_chan *chan)
 		return ret;
 	}
 
-	cp->shutdown = false;
 	switch (cp->type) {
 	case IMX_MU_TYPE_RX:
 		imx_mu_xcr_rmw(priv, IMX_MU_RCR, IMX_MU_xCR_RIEn(priv->dcfg->type, cp->idx), 0);
@@ -673,13 +640,13 @@ static void imx_mu_shutdown(struct mbox_chan *chan)
 
 	switch (cp->type) {
 	case IMX_MU_TYPE_TX:
-		imx_mu_xcr_clr_shut(priv, cp, IMX_MU_TCR, IMX_MU_xCR_TIEn(priv->dcfg->type, cp->idx));
+		imx_mu_xcr_rmw(priv, IMX_MU_TCR, 0, IMX_MU_xCR_TIEn(priv->dcfg->type, cp->idx));
 		break;
 	case IMX_MU_TYPE_RX:
-		imx_mu_xcr_clr_shut(priv, cp, IMX_MU_RCR, IMX_MU_xCR_RIEn(priv->dcfg->type, cp->idx));
+		imx_mu_xcr_rmw(priv, IMX_MU_RCR, 0, IMX_MU_xCR_RIEn(priv->dcfg->type, cp->idx));
 		break;
 	case IMX_MU_TYPE_RXDB:
-		imx_mu_xcr_clr_shut(priv, cp, IMX_MU_GIER, IMX_MU_xCR_GIEn(priv->dcfg->type, cp->idx));
+		imx_mu_xcr_rmw(priv, IMX_MU_GIER, 0, IMX_MU_xCR_GIEn(priv->dcfg->type, cp->idx));
 		break;
 	case IMX_MU_TYPE_RST:
 		imx_mu_xcr_rmw(priv, IMX_MU_CR, IMX_MU_xCR_RST(priv->dcfg->type), 0);
@@ -825,7 +792,7 @@ static int imx_mu_init_generic(struct imx_mu_priv *priv)
 		cp->chan = &priv->mbox_chans[i];
 		priv->mbox_chans[i].con_priv = cp;
 		snprintf(cp->irq_desc, sizeof(cp->irq_desc),
-			 "%s[%i-%i]", dev_name(priv->dev), cp->type, cp->idx);
+			 "%s[%i-%u]", dev_name(priv->dev), cp->type, cp->idx);
 	}
 
 	priv->mbox.num_chans = IMX_MU_CHANS;
@@ -862,7 +829,7 @@ static int imx_mu_init_specific(struct imx_mu_priv *priv)
 		cp->chan = &priv->mbox_chans[i];
 		priv->mbox_chans[i].con_priv = cp;
 		snprintf(cp->irq_desc, sizeof(cp->irq_desc),
-			 "%s[%i-%i]", dev_name(priv->dev), cp->type, cp->idx);
+			 "%s[%i-%u]", dev_name(priv->dev), cp->type, cp->idx);
 	}
 
 	priv->mbox.num_chans = num_chans;
@@ -968,36 +935,38 @@ static int imx_mu_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, priv);
 
-	ret = devm_pm_runtime_enable(dev);
-	if (ret < 0)
+	ret = devm_mbox_controller_register(dev, &priv->mbox);
+	if (ret)
 		goto disable_clk;
+
+	of_platform_populate(dev->of_node, NULL, NULL, dev);
+
+	pm_runtime_enable(dev);
 
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret < 0)
-		goto disable_clk;
+		goto disable_runtime_pm;
 
 	ret = pm_runtime_put_sync(dev);
 	if (ret < 0)
-		goto disable_clk;
+		goto disable_runtime_pm;
 
 	clk_disable_unprepare(priv->clk);
-
-	ret = devm_mbox_controller_register(dev, &priv->mbox);
-	if (ret)
-		goto err_out;
-
-	devm_of_platform_populate(dev);
 
 	return 0;
 
+disable_runtime_pm:
+	pm_runtime_disable(dev);
 disable_clk:
 	clk_disable_unprepare(priv->clk);
-err_out:
 	return ret;
 }
 
 static void imx_mu_remove(struct platform_device *pdev)
 {
+	struct imx_mu_priv *priv = platform_get_drvdata(pdev);
+
+	pm_runtime_disable(priv->dev);
 }
 
 static const struct imx_mu_dcfg imx_mu_cfg_imx6sx = {
@@ -1164,7 +1133,7 @@ static const struct dev_pm_ops imx_mu_pm_ops = {
 
 static struct platform_driver imx_mu_driver = {
 	.probe		= imx_mu_probe,
-	.remove_new	= imx_mu_remove,
+	.remove		= imx_mu_remove,
 	.driver = {
 		.name	= "imx_mu",
 		.of_match_table = imx_mu_dt_ids,

@@ -2,7 +2,6 @@
 #ifndef _LINUX_SCHED_SIGNAL_H
 #define _LINUX_SCHED_SIGNAL_H
 
-#include <linux/cleanup.h>
 #include <linux/rculist.h>
 #include <linux/signal.h>
 #include <linux/sched.h>
@@ -138,8 +137,10 @@ struct signal_struct {
 #ifdef CONFIG_POSIX_TIMERS
 
 	/* POSIX.1b Interval Timers */
-	unsigned int		next_posix_timer_id;
+	unsigned int		timer_create_restore_ids:1;
+	atomic_t		next_posix_timer_id;
 	struct hlist_head	posix_timers;
+	struct hlist_head	ignored_posix_timers;
 
 	/* ITIMER_REAL timer for the process */
 	struct hrtimer real_timer;
@@ -349,9 +350,6 @@ extern void force_fatal_sig(int);
 extern void force_exit_sig(int);
 extern int send_sig(int, struct task_struct *, int);
 extern int zap_other_threads(struct task_struct *p);
-extern struct sigqueue *sigqueue_alloc(void);
-extern void sigqueue_free(struct sigqueue *);
-extern int send_sigqueue(struct sigqueue *, struct pid *, enum pid_type);
 extern int do_sigaction(int, struct k_sigaction *, struct k_sigaction *);
 
 static inline void clear_notify_signal(void)
@@ -391,36 +389,14 @@ static inline int task_sigpending(struct task_struct *p)
 	return unlikely(test_tsk_thread_flag(p,TIF_SIGPENDING));
 }
 
-/* Prevent TIF_NOTIFY_SIGNAL from interrupting this task. */
-static inline unsigned int no_notify_signal_save(void)
-{
-	unsigned int flags = current->flags;
-
-	current->flags |= PF_NO_NOTIFY_SIGNAL;
-	return flags;
-}
-
-/* Restore the previous PF_NO_NOTIFY_SIGNAL state. */
-static inline void no_notify_signal_restore(unsigned int flags)
-{
-	current_restore_flags(flags, PF_NO_NOTIFY_SIGNAL);
-}
-
-DEFINE_LOCK_GUARD_0(no_notify_signal,
-		    _T->flags = no_notify_signal_save(),
-		    no_notify_signal_restore(_T->flags),
-		    unsigned int flags)
-
 static inline int signal_pending(struct task_struct *p)
 {
 	/*
 	 * TIF_NOTIFY_SIGNAL isn't really a signal, but it requires the same
 	 * behavior in terms of ensuring that we break out of wait loops
-	 * so that notify signal callbacks can be processed. Not for a task
-	 * that asked not to be interrupted by it, see no_notify_signal_save().
+	 * so that notify signal callbacks can be processed.
 	 */
-	if (unlikely(test_tsk_thread_flag(p, TIF_NOTIFY_SIGNAL)) &&
-	    likely(!(READ_ONCE(p->flags) & PF_NO_NOTIFY_SIGNAL)))
+	if (unlikely(test_tsk_thread_flag(p, TIF_NOTIFY_SIGNAL)))
 		return 1;
 	return task_sigpending(p);
 }
@@ -591,7 +567,10 @@ static inline sigset_t *sigmask_to_save(void)
 	return res;
 }
 
-int kill_cad_pid(int sig, int priv);
+static inline int kill_cad_pid(int sig, int priv)
+{
+	return kill_pid(cad_pid, sig, priv);
+}
 
 /* These can be the second arg to send_sig_info/send_group_sig_info.  */
 #define SEND_SIG_NOINFO ((struct kernel_siginfo *) 0)
