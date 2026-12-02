@@ -89,3 +89,5 @@ The eight Evolution X merged DTBs agree on both complete routes, the HLOS voter,
 ### First phone milestone
 
 Cold-boot recovery with the matching kernel, DT images and early modules. Verify that `1d84000.ufshc` belongs to a translated IOMMU group, that link startup enumerates the SCSI LUNs without an SMMU fault, and that recovery can read `super`. Device enumeration, cold-boot storage I/O, wrapped-key operation and suspend/resume still need phone evidence.
+
+The [recovery UFS test](tools/testing/myron-ufs/README.md) builds a GKI-derived `6.18.32-myron-ufsrec` Image with the storage dependencies built in. It prepares four matching recovery-test partitions and records a read-only 64 KiB read of the GPT `super` partition, logical partition geometry and the translated DMA domain. The prepared kernel and early ramdisks were exercised on QEMU PCI UFS behind an SMMUv3 with valid geometry, a valid backup only, two corrupt copies and an identity domain. The Qualcomm hardware milestone remains open until a cold-boot phone trace is collected.

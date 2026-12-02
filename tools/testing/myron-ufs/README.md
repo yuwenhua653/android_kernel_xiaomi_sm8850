@@ -1,0 +1,73 @@
+# myron recovery UFS test
+
+The recovery kernel builds the Canoe UFS host, PHY, clocks, regulators, interconnects, SMMU and inline crypto engine into the arm64 Image. The storage test runs before the original Evolution X recovery init. It is intended for the Redmi K90 Pro Max (myron).
+
+## Build the payload
+
+On Linux with the Android kernel build dependencies, put Clang r584948c on PATH. Run the following commands from the kernel root.
+
+```sh
+export ARCH=arm64 LLVM=1 LOCALVERSION=
+out="$PWD/../out-myron-ufs-recovery"
+mkdir -p "$out"
+make O="$out" gki_defconfig
+scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" \
+    arch/arm64/configs/vendor/myron-early.config arch/arm64/configs/vendor/myron-ufs-recovery.config
+make O="$out" olddefconfig
+make -j"$(nproc)" O="$out" Image
+make -s O="$out" kernelrelease
+mkdir -p payload
+cp "$out/arch/arm64/boot/Image" payload/
+aarch64-linux-gnu-gcc -Os -static -o payload/myron-ufs-probe tools/testing/myron-ufs/probe.c
+```
+
+A static arm64 musl toolchain also works with the arm64 Linux UAPI headers. The tested release is `6.18.32-myron-ufsrec`. Copy the ROM-generated `dtb.img` and `dtbo.img` from the device revisions in the [board README](../../../README.myron.md). Use `payload/manifest.json` containing `release` and `sha256`, a mapping from the four payload filenames to their SHA-256 digests. Generate it in the directory containing `payload/`.
+
+```sh
+python3 - "$out/include/config/kernel.release" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+p = Path("payload")
+names = ("Image", "dtb.img", "dtbo.img", "myron-ufs-probe")
+sums = {n: hashlib.sha256((p/n).read_bytes()).hexdigest() for n in names}
+(p/"manifest.json").write_text(json.dumps({"release": Path(sys.argv[1]).read_text().strip(),
+                                         "sha256": sums}, indent=2) + "\n")
+PY
+```
+
+## Prepare the four slot images
+
+Use Linux or WSL, Python 3.9+, OpenSSL and LZ4. The host tools directory contains `mkbootimg/mkbootimg.py`, `mkbootimg/unpack_bootimg.py`, `mkbootimg/gki/generate_gki_certificate.py` and `avb/avbtool.py`. The tested LineageOS revisions are [android_system_tools_mkbootimg](https://github.com/LineageOS/android_system_tools_mkbootimg/tree/808ecd09666ffe0ff5800f02af693abce56eb395) and [android_external_avb](https://github.com/LineageOS/android_external_avb/tree/01ecfc9c3df4fbe3e785185742f3313252e70a18).
+
+Run the following from the distribution directory containing the scripts and payload. In a source checkout, supply the paths to the scripts, `--tools` and `--payload` as needed. Existing local images named `boot.img`, `vendor_boot.img`, `dtbo.img` and `recovery.img` can be used directly. To get verified originals from a rooted phone or root ADB recovery, run the snapshot command before preparing the images.
+
+```sh
+python3 device.py snapshot --out originals
+python3 prepare.py --images originals --out test-images --avb-key /path/to/the/rom-build-key.pem
+python3 device.py check --images originals --candidate test-images
+```
+
+The snapshot reads the four partitions of the running slot and compares each transfer against a second SHA-256 read on the phone. It records the slot and boot ID. The image preparer checks the myron build fingerprints, partition sizes, boot layout, board and overlay selection IDs, vendor ramdisk table and original signer. It replaces the boot kernel and both DT inputs, removes 6.12 modules from the early ramdisks and inserts the test in the dedicated recovery ramdisk. Each image is unpacked or parsed and its AVB footer verified. Top-level vbmeta and bootloader policy require separate evidence. Preserve the original four images for the same slot. Test this as a recovery boot on an unlocked development device with a known route back to bootloader fastboot.
+
+## What is measured
+
+The probe has a 70-second discovery window and a 90-second parent watchdog. Its child mounts devtmpfs, proc and sysfs in a private namespace. It resolves the UFS controller at 0x1d84000, checks the APSS MMU-500 phandle and the exact 0x60/0 stream tuple, requires a translated DMA domain and finds the SCSI LUNs and GPT partition named `super` under that same controller. It opens the block device read-only, verifies its major/minor, hashes its first 64 KiB and validates both Android logical partition geometry copies. One valid geometry is sufficient and both individual results are logged. No filesystem mount is needed for this read. The parent hands control to the original `/system/bin/init` when the probe finishes or times out. Subsequent Android recovery behavior follows the ROM.
+
+A missing dependency is reported as `WAIT` with the last discovery stage. On timeout the probe also records available deferred-probe reasons for the UFS host, PHY, SMMU and RPMh controller. Records use tag `MYRON_UFS_V1` in kmsg and pmsg. The board allocates 2 MiB each for the ramoops console and pmsg. If ADB is unavailable in the test boot, preserve RAM through a warm reboot, restore the four originals through fastboot, boot the matching original recovery and collect immediately. Firmware or further reboots can discard the previous records.
+
+```sh
+python3 device.py collect --out myron-ufs-log.zip
+```
+
+`PHONE_READ_CONFIRMED` requires an ordered trace from a single boot UUID, the matching release, Qualcomm host/stream/domain, SCSI LUN count, 65536-byte read, a valid geometry and a kernel log from startup with no observed storage/SMMU errors. A pmsg-only trace can establish the read while leaving the fault check open. The collector identifies live and previous boots separately. The operator records whether power was removed before the test and whether the recovery UI/ADB appeared. The read does not exercise encrypted userdata, full recovery or Android boot.
+
+## Reproduce the virtual UFS regression
+
+Run these tests on Linux with a QEMU build that includes the PCI UFS controller and SMMUv3. The tested version is 10.0.13.
+
+```sh
+python3 test_evidence.py
+python3 qemu_test.py --candidate test-images --out virtual-logs
+```
+
+QEMU boots the kernel and both compressed ramdisks extracted from the final images. Four cases exercise two valid geometry copies, recovery through the backup copy, two invalid copies and an identity IOMMU domain. The fixture checks the expected 64 KiB digest and whole-disk immutability. Hardware-specific clocks, regulators, Qualcomm link training, the MMU-500 and the bootloader require a phone.
