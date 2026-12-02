@@ -1,4 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
+ifeq ($(CONFIG_TARGET_PRODUCT_MYRON),y)
+subdir-y += vendor
+else
 subdir-y += actions
 subdir-y += airoha
 subdir-y += allwinner
@@ -38,3 +41,4 @@ subdir-y += tesla
 subdir-y += ti
 subdir-y += toshiba
 subdir-y += xilinx
+endif

@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: GPL-2.0-only
 menu "Platform selection"
 
+config TARGET_PRODUCT_MYRON
+	bool "Redmi K90 Pro Max device trees"
+	depends on ARCH_QCOM
+	help
+	  Build the SM8850/Canoe base trees and board overlays for myron
+	  from the sibling sm8850-devicetrees and sm8850-modules checkouts.
+
 config ARCH_ACTIONS
 	bool "Actions Semi Platforms"
 	select OWL_TIMER

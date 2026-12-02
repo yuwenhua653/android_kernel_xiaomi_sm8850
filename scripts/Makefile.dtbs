@@ -133,6 +133,12 @@ quiet_cmd_dtc = DTC $(quiet_dtb_check_tag) $@
 $(obj)/%.dtb: $(obj)/%.dts $(DTC) $(DT_TMP_SCHEMA) FORCE
 	$(call if_changed_dep,dtc)
 
+ifeq ($(CONFIG_TARGET_PRODUCT_MYRON),y)
+# Several Qualcomm board overlays use the .dts source suffix.
+$(obj)/%.dtbo: $(src)/%.dts $(DTC) FORCE
+	$(call if_changed_dep,dtc)
+endif
+
 $(obj)/%.dtbo: $(src)/%.dtso $(DTC) FORCE
 	$(call if_changed_dep,dtc)
 
