@@ -134,7 +134,32 @@ def vendor_layout(path):
     return result
 
 
-def avb_info(avb, path, part):
+def avb_input(avb, path, part, directory):
+    """Expose the verified image extent when myron stores a padded DTBO."""
+    size = path.stat().st_size
+    extent = PARTS["dtbo"]
+    if part != "dtbo" or size <= extent:
+        return path
+    with path.open("rb") as f:
+        f.seek(-avb.AvbFooter.SIZE, os.SEEK_END)
+        if f.read(4) == b"AVBf":
+            return path
+        f.seek(extent - avb.AvbFooter.SIZE)
+        need(f.read(4) == b"AVBf", f"dtbo: missing AVB footer at both {extent} and {size} bytes")
+        f.seek(extent)
+        for block in iter(lambda: f.read(1 << 20), b""):
+            need(block.count(0) == len(block), "dtbo: data follows the embedded AVB image")
+        directory.mkdir(exist_ok=True)
+        inner = directory/path.name
+        f.seek(0)
+        with inner.open("xb") as out:
+            # The reference extent is 22 MiB. Exclude the verified zero suffix.
+            out.write(f.read(extent))
+    need(inner.stat().st_size == extent, "dtbo: incomplete AVB image")
+    return inner
+
+
+def avb_info(avb, path, part, boot_recipe=None):
     length = path.stat().st_size
     with path.open("rb") as raw:
         need(length >= avb.AvbFooter.SIZE, f"{part}: too short for an AVB footer")
@@ -149,8 +174,20 @@ def avb_info(avb, path, part):
         props = [d for d in descs if isinstance(d, avb.AvbPropertyDescriptor)]
         need(len(hashes) == 1 and len(props)+1 == len(descs), f"{part}: unsupported AVB descriptors")
         d = hashes[0]
-        need(d.partition_name == part and d.flags in (0, 1) and d.digest and d.image_size == foot.original_image_size,
+        need(d.partition_name == part and d.flags in (0, 1) and d.digest,
              f"{part}: unsupported AVB hash or partition")
+        if boot_recipe is None:
+            need(d.image_size == foot.original_image_size, f"{part}: AVB descriptor and footer lengths differ")
+        else:
+            need(part == "boot" and hdr.algorithm_type and hdr.public_key_size and hdr.flags == 0
+                 and 0 < foot.original_image_size == foot.vbmeta_offset < d.image_size <= size
+                 and 0 < foot.vbmeta_size <= size - avb.AvbFooter.SIZE - foot.vbmeta_offset,
+                 "expected a signed boot template with a stale descriptor from a larger kernel")
+            image.seek(foot.vbmeta_offset)
+            need(avb.verify_vbmeta_signature(hdr, image.read(foot.vbmeta_size)),
+                 "boot template metadata signature failed")
+            boot_recipe.update(footer_payload_bytes=foot.original_image_size,
+                               old_descriptor_payload_bytes=d.image_size)
         aux = foot.vbmeta_offset + avb.AvbVBMetaHeader.SIZE + hdr.authentication_data_block_size
         image.seek(aux + hdr.public_key_offset)
         key = image.read(hdr.public_key_size)
@@ -178,6 +215,24 @@ def unpack_args(mk, image, folder):
 def normalized(args, folder):
     prefix = str(folder) + os.sep
     return [a[len(prefix):] if a.startswith(prefix) else a for a in args]
+
+
+def verify_boot_template(mk, args, original, folder, meta, recipe, work):
+    """Reproduce the installed kernel-only prefix before replacing its kernel."""
+    props = meta["properties"]
+    version = props["com.android.build.boot.os_version"].decode()
+    patch = props["com.android.build.boot.security_patch"].decode()
+    version = (version.split(".") + ["0", "0"])[:3]
+    expected = ["--header_version", "4", "--os_version", ".".join(version),
+                "--os_patch_level", patch[:7], "--kernel", "kernel", "--ramdisk", "ramdisk", "--cmdline", ""]
+    need(normalized(args, folder) == expected and (folder/"ramdisk").stat().st_size == 0,
+         "boot header does not match the signed OS version, patch level and kernel-only v4 layout")
+    raw = work/"installed-boot-prefix.img"
+    tool(mk/"mkbootimg.py", *args, "--output", raw)
+    need(raw.stat().st_size == recipe["footer_payload_bytes"], "installed boot prefix length differs")
+    with raw.open("rb") as rebuilt, original.open("rb") as actual:
+        for chunk in iter(lambda: rebuilt.read(1 << 20), b""):
+            need(actual.read(len(chunk)) == chunk, "installed boot prefix is not reproducible")
 
 
 def add_footer(avb_script, image, part, meta, key, work):
@@ -213,6 +268,10 @@ def prepare(a):
     manifest = json.loads((payload/"manifest.json").read_text())
     record = inputs/"inputs.json"
     snapshot = json.loads(record.read_text()) if record.is_file() else None
+    boot_recipe = {} if a.rebuild_kernel_only_boot else None
+    if boot_recipe is not None:
+        need(snapshot is not None and "partition_bytes" in snapshot and a.avb_key,
+             "a full measured slot snapshot and its matching AVB key are required for a kernel-only boot template")
     for n in PAYLOAD:
         need(sha(payload/n) == manifest["sha256"][n], f"payload hash failed: {n}")
     need(not out.exists(), "output already exists; choose a new directory")
@@ -222,26 +281,34 @@ def prepare(a):
         dest = work/"images"
         dest.mkdir()
         meta, fingerprint, inputsums, stripped = {}, None, {}, {}
+        originals, sizes = {}, {}
         for part in PARTS:
             image = inputs/(part+".img")
+            sizes[part] = image.stat().st_size
             inputsums[part] = sha(image)
             if snapshot is not None:
                 need(snapshot["sha256"][part] == inputsums[part], f"{part}: snapshot SHA-256 differs")
                 if "partition_bytes" in snapshot:
-                    need(snapshot["partition_bytes"][part] == image.stat().st_size,
+                    need(snapshot["partition_bytes"][part] == sizes[part],
                          f"{part}: file length differs from the recorded device capacity")
-            m = avb_info(avb, image, part)
+            originals[part] = image = avb_input(avb, image, part, work/"input-avb")
+            recipe = boot_recipe if part == "boot" else None
+            m = avb_info(avb, image, part, recipe)
             fp = m["properties"].get(f"com.android.build.{part}.fingerprint", b"").decode()
             product = fp.partition(":")[0].split("/")
             need(len(product) == 3 and product[-1] == "myron", f"{part}: requires an AVB fingerprint for myron")
             need(fingerprint is None or fp == fingerprint, "mixed build fingerprints in input images")
             fingerprint, meta[part] = fp, m
-            tool(avb_script, "verify_image", "--image", image)
+            if recipe is None:
+                tool(avb_script, "verify_image", "--image", image)
+        if boot_recipe is not None:
+            need(meta["boot"]["key"] and meta["boot"]["key"] == meta["recovery"]["key"],
+                 "boot template signer differs from the verified recovery signer")
         probe = (payload/"myron-ufs-probe").read_bytes()
         check_probe(probe)
 
         for part in PARTS:
-            original = inputs/(part+".img")
+            original = originals[part]
             built = dest/original.name
             if part == "dtbo":
                 need(overlay_ids(original) == overlay_ids(payload/"dtbo.img"), "DTBO selection IDs differ")
@@ -254,6 +321,8 @@ def prepare(a):
                     need((old/"kernel").stat().st_size and (old/"ramdisk").stat().st_size == 0,
                          "expected kernel-only boot image")
                     need(arm64_flags(old/"kernel") == arm64_flags(payload/"Image"), "arm64 boot flags differ")
+                    if boot_recipe is not None:
+                        verify_boot_template(mk, args, original, old, meta[part], boot_recipe, work)
                     shutil.copyfile(payload/"Image", old/"kernel")
                 if part == "vendor_boot":
                     need(base_ids(old/"dtb") == base_ids(payload/"dtb.img"), "base DT hardware IDs or order differ")
@@ -280,14 +349,25 @@ def prepare(a):
                 if part == "vendor_boot":
                     need(vendor_layout(original) == vendor_layout(built), "vendor ramdisk metadata changed")
             add_footer(avb_script, built, part, meta[part], a.avb_key, work)
-            need(avb_info(avb, built, part) == meta[part], f"{part}: AVB metadata changed")
-            verify = ["verify_image", "--image", built]
+            extent = meta[part]["partition_size"]
+            need(built.stat().st_size == extent, f"{part}: output AVB extent changed")
+            if extent < sizes[part]:
+                with built.open("r+b") as f:
+                    f.truncate(sizes[part])
+            need(built.stat().st_size == sizes[part], f"{part}: output slot size changed")
+            final = avb_input(avb, built, part, work/"output-avb")
+            need(avb_info(avb, final, part) == meta[part], f"{part}: AVB metadata changed")
+            verify = ["verify_image", "--image", final]
             if meta[part]["key"]:
                 verify += ["--key", a.avb_key]
             tool(avb_script, *verify)
         report = dict(fingerprint=fingerprint, release=manifest["release"], original_sha256=inputsums,
+                      partition_bytes=sizes, avb_image_bytes={p: m["partition_size"] for p, m in meta.items()},
                       image_sha256={p: sha(dest/(p+".img")) for p in PARTS}, removed_modules=stripped,
                       parent_vbmeta_verified=False, phone_tested=False)
+        if boot_recipe is not None:
+            report["installed_boot_template"] = dict(boot_recipe, input_payload_avb_verified=False,
+                                                     signed_metadata_verified=True, installed_prefix_reproduced=True)
         (dest/"build.json").write_text(json.dumps(report, indent=2, sort_keys=True)+"\n")
         dest.rename(out)
     print(f"{fingerprint}\n{out}")
@@ -298,6 +378,8 @@ if __name__ == "__main__":
     p.add_argument("--images", required=True, type=Path)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--avb-key", type=Path)
+    p.add_argument("--rebuild-kernel-only-boot", action="store_true",
+                   help="rebuild a kernel-only v4 boot from its full snapshot and authenticated ROM metadata when its old descriptor length is stale")
     p.add_argument("--payload", type=Path, default=HERE/"payload")
     p.add_argument("--tools", type=Path, default=HERE/"tools")
     p.add_argument("--lz4", type=Path)
