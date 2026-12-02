@@ -330,6 +330,8 @@ struct ufs_qcom_host {
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
+	struct mutex icc_lock;
+	u32 ddr_peak_bw;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	struct qcom_ice *ice;

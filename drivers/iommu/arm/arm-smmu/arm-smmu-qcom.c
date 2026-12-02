@@ -407,13 +407,34 @@ static int qcom_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	return 0;
 }
 
+static bool qcom_smmu_read_smr(struct arm_smmu_device *smmu, int idx,
+			       bool fw_exids, u32 *smr)
+{
+	*smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(idx));
+	if (fw_exids)
+		return arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(idx)) &
+		       ARM_SMMU_S2CR_EXIDVALID;
+
+	if (!(*smr & ARM_SMMU_SMR_VALID))
+		return false;
+
+	*smr &= ~ARM_SMMU_SMR_VALID;
+	return true;
+}
+
 static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 {
 	struct qcom_smmu *qsmmu = to_qcom_smmu(smmu);
 	unsigned int last_s2cr;
+	bool fw_exids, canoe;
 	u32 reg;
 	u32 smr;
 	int i;
+
+	/* The Canoe board firmware uses three 4 KiB levels for stage 1. */
+	canoe = of_device_is_compatible(smmu->dev->of_node, "qcom,kaanapali-smmu-500");
+	if (canoe && of_property_read_bool(smmu->dev->of_node, "qcom,use-3-lvl-tables"))
+		smmu->va_size = min(smmu->va_size, 39UL);
 
 	/*
 	 * MSM8998 LPASS SMMU reports 13 context banks, but accessing
@@ -440,10 +461,18 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 	 * If there are more than 128 groups, use the last reliable group to
 	 * detect if we need to apply the bypass quirk.
 	 */
-	if (smmu->num_mapping_groups > 128)
-		last_s2cr = ARM_SMMU_GR0_S2CR(127);
-	else
-		last_s2cr = ARM_SMMU_GR0_S2CR(smmu->num_mapping_groups - 1);
+	fw_exids = smmu->features & ARM_SMMU_FEAT_EXIDS &&
+		   (arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sCR0) & ARM_SMMU_sCR0_EXIDENABLE);
+	i = min_t(unsigned int, smmu->num_mapping_groups, 128) - 1;
+	if (canoe && smmu->smrs) {
+		/* The quirk probe writes S2CR. Leave live firmware streams alone. */
+		while (i >= 0 && qcom_smmu_read_smr(smmu, i, fw_exids, &smr))
+			i--;
+		if (i < 0)
+			return dev_err_probe(smmu->dev, -EBUSY,
+					     "no free stream match for S2CR probe\n");
+	}
+	last_s2cr = ARM_SMMU_GR0_S2CR(i);
 
 	/*
 	 * With some firmware versions writes to S2CR of type FAULT are
@@ -473,20 +502,17 @@ static int qcom_smmu_cfg_probe(struct arm_smmu_device *smmu)
 		}
 	}
 
-	for (i = 0; i < smmu->num_mapping_groups; i++) {
-		smr = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_SMR(i));
+	for (i = 0; smmu->smrs && i < smmu->num_mapping_groups; i++) {
+		if (!qcom_smmu_read_smr(smmu, i, fw_exids, &smr))
+			continue;
 
-		if (FIELD_GET(ARM_SMMU_SMR_VALID, smr)) {
-			/* Ignore valid bit for SMR mask extraction. */
-			smr &= ~ARM_SMMU_SMR_VALID;
-			smmu->smrs[i].id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
-			smmu->smrs[i].mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
-			smmu->smrs[i].valid = true;
+		smmu->smrs[i].id = FIELD_GET(ARM_SMMU_SMR_ID, smr);
+		smmu->smrs[i].mask = FIELD_GET(ARM_SMMU_SMR_MASK, smr);
+		smmu->smrs[i].valid = true;
 
-			smmu->s2crs[i].type = S2CR_TYPE_BYPASS;
-			smmu->s2crs[i].privcfg = S2CR_PRIVCFG_DEFAULT;
-			smmu->s2crs[i].cbndx = 0xff;
-		}
+		smmu->s2crs[i].type = S2CR_TYPE_BYPASS;
+		smmu->s2crs[i].privcfg = S2CR_PRIVCFG_DEFAULT;
+		smmu->s2crs[i].cbndx = 0xff;
 	}
 
 	return 0;
@@ -537,6 +563,8 @@ static void qcom_smmu_write_s2cr(struct arm_smmu_device *smmu, int idx)
 	reg = FIELD_PREP(ARM_SMMU_S2CR_TYPE, type) |
 	      FIELD_PREP(ARM_SMMU_S2CR_CBNDX, cbndx) |
 	      FIELD_PREP(ARM_SMMU_S2CR_PRIVCFG, s2cr->privcfg);
+	if (smmu->features & ARM_SMMU_FEAT_EXIDS && smmu->smrs && smmu->smrs[idx].valid)
+		reg |= ARM_SMMU_S2CR_EXIDVALID;
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_S2CR(idx), reg);
 }
 

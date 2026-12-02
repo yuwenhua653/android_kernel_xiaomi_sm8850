@@ -8,8 +8,10 @@
 #include <linux/cleanup.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
+#include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/interconnect.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/phy/phy.h>
@@ -21,6 +23,7 @@
 #include <linux/unaligned.h>
 #include <linux/units.h>
 
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <soc/qcom/ice.h>
 
 #include <ufs/ufshcd.h>
@@ -1038,20 +1041,27 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
 {
 	struct device *dev = host->hba->dev;
-	int ret;
+	int ret, restore;
 
+	guard(mutex)(&host->icc_lock);
 	ret = icc_set_bw(host->icc_ddr, 0, mem_bw);
-	if (ret < 0) {
-		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
+	if (ret) {
+		dev_err(dev, "ufs-ddr vote failed: %d\n", ret);
 		return ret;
 	}
 
 	ret = icc_set_bw(host->icc_cpu, 0, cfg_bw);
-	if (ret < 0) {
-		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
+	if (ret) {
+		dev_err(dev, "cpu-ufs vote failed: %d\n", ret);
+		restore = icc_set_bw(host->icc_ddr, 0, host->ddr_peak_bw);
+		if (restore) {
+			host->ddr_peak_bw = mem_bw;
+			dev_err(dev, "failed to restore ufs-ddr vote: %d\n", restore);
+		}
 		return ret;
 	}
 
+	host->ddr_peak_bw = mem_bw;
 	return 0;
 }
 
@@ -1060,6 +1070,10 @@ static struct __ufs_qcom_bw_table ufs_qcom_get_bw_table(struct ufs_qcom_host *ho
 	struct ufs_pa_layer_attr *p = &host->dev_req_params;
 	int gear = max_t(u32, p->gear_rx, p->gear_tx);
 	int lane = max_t(u32, p->lane_rx, p->lane_tx);
+
+	/* Keep the startup vote until link startup supplies a gear and lane count. */
+	if (!gear || !lane)
+		return ufs_qcom_bw_table[MODE_MAX][0][0];
 
 	if (WARN_ONCE(gear > QCOM_UFS_MAX_GEAR,
 		      "ICC scaling for UFS Gear (%d) not supported. Using Gear (%d) bandwidth\n",
@@ -1170,7 +1184,7 @@ static int ufs_qcom_pwr_change_notify(struct ufs_hba *hba,
 		memcpy(&host->dev_req_params,
 				dev_req_params, sizeof(*dev_req_params));
 
-		ufs_qcom_icc_update_bw(host);
+		ret = ufs_qcom_icc_update_bw(host);
 
 		/* disable the device ref clock if entered PWM mode */
 		if (ufshcd_is_hs_mode(&hba->pwr_info) &&
@@ -1577,7 +1591,9 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 	switch (status) {
 	case PRE_CHANGE:
 		if (on) {
-			ufs_qcom_icc_update_bw(host);
+			err = ufs_qcom_icc_update_bw(host);
+			if (err)
+				return err;
 			if (ufs_qcom_is_link_hibern8(hba)) {
 				err = ufs_qcom_enable_lane_clks(host);
 				if (err) {
@@ -1626,8 +1642,8 @@ static int ufs_qcom_setup_clocks(struct ufs_hba *hba, bool on,
 				ufs_qcom_disable_lane_clks(host);
 			}
 
-			ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
-					    ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
+			return ufs_qcom_icc_set_bw(host, ufs_qcom_bw_table[MODE_MIN][0][0].mem_bw,
+						   ufs_qcom_bw_table[MODE_MIN][0][0].cfg_bw);
 		}
 		break;
 	}
@@ -1671,15 +1687,23 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 	struct device *dev = host->hba->dev;
 	int ret;
 
+	mutex_init(&host->icc_lock);
 	host->icc_ddr = devm_of_icc_get(dev, "ufs-ddr");
 	if (IS_ERR(host->icc_ddr))
-		return dev_err_probe(dev, PTR_ERR(host->icc_ddr),
-				    "failed to acquire interconnect path\n");
+		return dev_err_probe(dev, PTR_ERR(host->icc_ddr), "failed to acquire ufs-ddr\n");
 
 	host->icc_cpu = devm_of_icc_get(dev, "cpu-ufs");
 	if (IS_ERR(host->icc_cpu))
-		return dev_err_probe(dev, PTR_ERR(host->icc_cpu),
-				    "failed to acquire interconnect path\n");
+		return dev_err_probe(dev, PTR_ERR(host->icc_cpu), "failed to acquire cpu-ufs\n");
+
+	if (of_device_is_compatible(dev->of_node, "qcom,canoe-ufshc")) {
+		if (!host->icc_ddr || !host->icc_cpu)
+			return dev_err_probe(dev, -ENODEV, "both UFS interconnects are required\n");
+
+		/* Canoe's one-cell fabric bindings carry only the endpoint ID. */
+		icc_set_tag(host->icc_ddr, QCOM_ICC_TAG_ALWAYS);
+		icc_set_tag(host->icc_cpu, QCOM_ICC_TAG_ACTIVE_ONLY);
+	}
 
 	/*
 	 * Set Maximum bandwidth vote before initializing the UFS controller and
@@ -2062,8 +2086,9 @@ static int ufs_qcom_clk_scale_notify(struct ufs_hba *hba, bool scale_up,
 			return err;
 		}
 
-		ufs_qcom_icc_update_bw(host);
+		err = ufs_qcom_icc_update_bw(host);
 		ufshcd_uic_hibern8_exit(hba);
+		return err;
 	}
 
 	return 0;
@@ -3033,8 +3058,20 @@ static const struct ufs_hba_variant_ops ufs_hba_qcom_vops = {
  */
 static int ufs_qcom_probe(struct platform_device *pdev)
 {
-	int err;
 	struct device *dev = &pdev->dev;
+	struct iommu_domain *domain;
+	int err;
+
+	if (of_device_is_compatible(dev->of_node, "qcom,canoe-ufshc")) {
+		/* platform_dma_configure() attaches the default domain before probe. */
+		domain = iommu_get_domain_for_dev(dev);
+		if (!domain || !iommu_is_dma_domain(domain))
+			return dev_err_probe(dev, -ENODEV,
+					     "UFS requires a translated DMA domain\n");
+
+		/* ANOC1 QTB accepts 36 IOVA bits even on a 64-bit UFSHCI. */
+		dev->bus_dma_limit = min_not_zero(dev->bus_dma_limit, DMA_BIT_MASK(36));
+	}
 
 	/* Perform generic probe */
 	err = ufshcd_pltfrm_init(pdev, &ufs_hba_qcom_vops);

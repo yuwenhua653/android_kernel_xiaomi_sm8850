@@ -8,6 +8,17 @@ config INTERCONNECT_QCOM
 config INTERCONNECT_QCOM_BCM_VOTER
 	tristate
 
+config INTERCONNECT_QCOM_CANOE
+	tristate "Qualcomm Canoe (SM8850) interconnect driver"
+	depends on INTERCONNECT_QCOM_RPMH_POSSIBLE
+	select INTERCONNECT_QCOM_RPMH
+	select INTERCONNECT_QCOM_BCM_VOTER
+	help
+	  Support HLOS bandwidth voting and QoS for the Canoe Network-on-Chip
+	  using the global endpoint IDs in the vendor device trees.
+	  The APSS requests bandwidth through the RPMh bus clock manager.
+	  Enable this for UFS storage on Canoe-based phones.
+
 config INTERCONNECT_QCOM_GLYMUR
        tristate "Qualcomm GLYMUR interconnect driver"
        depends on INTERCONNECT_QCOM_RPMH_POSSIBLE

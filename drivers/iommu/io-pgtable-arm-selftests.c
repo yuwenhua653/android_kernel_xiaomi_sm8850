@@ -198,8 +198,47 @@ static void arm_lpae_do_selftests(struct kunit *test)
 	kunit_info(test, "completed with %d PASS %d FAIL\n", pass, fail);
 }
 
+/* A 36-bit DMA master can share a 39-bit stage-1 table with wider clients. */
+static void arm_lpae_36bit_master(struct kunit *test)
+{
+	const unsigned long iova = (unsigned long)(BIT_ULL(36) - SZ_4K);
+	const phys_addr_t phys = (phys_addr_t)(BIT_ULL(36) + SZ_2M);
+	struct io_pgtable_cfg cfg = {
+		.ias = 39,
+		.oas = 48,
+		.pgsize_bitmap = SZ_4K | SZ_2M | SZ_1G,
+		.coherent_walk = true,
+		.tlb = &dummy_tlb_ops,
+	};
+	struct io_pgtable_ops *ops;
+	size_t mapped = 0;
+
+	if (BITS_PER_LONG < 64) {
+		kunit_skip(test, "requires 64-bit IOVAs");
+		return;
+	}
+
+	cfg.iommu_dev = kunit_device_register(test, "io-pgtable-36bit");
+	KUNIT_ASSERT_NOT_ERR_OR_NULL(test, cfg.iommu_dev);
+	cfg_cookie = &cfg;
+	ops = alloc_io_pgtable_ops(ARM_64_LPAE_S1, &cfg, &cfg);
+	KUNIT_ASSERT_NOT_NULL(test, ops);
+
+	KUNIT_EXPECT_EQ(test, ops->map_pages(ops, iova, phys, SZ_4K, 1,
+					     IOMMU_READ | IOMMU_WRITE, GFP_KERNEL, &mapped), 0);
+	KUNIT_EXPECT_EQ(test, mapped, (size_t)SZ_4K);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, iova + 42), phys + 42);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, lower_32_bits(iova) + 42),
+			(phys_addr_t)0);
+	KUNIT_EXPECT_EQ(test, ops->unmap_pages(ops, iova, SZ_4K, 1, NULL), (size_t)SZ_4K);
+	KUNIT_EXPECT_EQ(test, ops->iova_to_phys(ops, iova), (phys_addr_t)0);
+
+	free_io_pgtable_ops(ops);
+}
+
 static struct kunit_case io_pgtable_arm_test_cases[] = {
 	KUNIT_CASE(arm_lpae_do_selftests),
+	KUNIT_CASE(arm_lpae_36bit_master),
 	{},
 };
 

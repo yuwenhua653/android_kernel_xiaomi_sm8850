@@ -157,6 +157,8 @@ struct qcom_icc_desc {
 	size_t num_nodes;
 	struct qcom_icc_bcm * const *bcms;
 	size_t num_bcms;
+	/* Require the resources described by the fabric before registering it. */
+	bool strict_resources;
 	bool qos_requires_clocks;
 	bool alloc_dyn_id;
 };

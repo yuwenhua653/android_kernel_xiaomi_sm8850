@@ -5,7 +5,7 @@ This branch targets the SM8850/Canoe phone running Evolution X. The source root 
 | Companion source | Revision tested with this port |
 | --- | --- |
 | [Kernel modules](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-modules/tree/myron-6.18) | `ce2318ff8afd45a42c28686986062e192375febf` |
-| [Device trees](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees/tree/myron-6.18) | `ebc8204b77540f49021efa4aed21dade4f7435ad` |
+| [Device trees](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees/tree/myron-6.18) | `8ad311d2337589284797baf22e0a763cad0e9516` |
 
 ## Check out the three repositories
 
@@ -34,7 +34,9 @@ make -j"$(nproc)" O="$out" drivers/soc/qcom/cmd-db.o drivers/soc/qcom/rpmh-rsc.o
     drivers/clk/qcom/gcc-canoe.o drivers/clk/qcom/tcsrcc-canoe.o \
     drivers/pinctrl/qcom/pinctrl-canoe.o drivers/phy/qualcomm/phy-qcom-ufs.o \
     drivers/phy/qualcomm/phy-qcom-ufs-qmp-v4-canoe.o drivers/ufs/host/ufs-qcom.o \
-    drivers/soc/qcom/ice.o
+    drivers/soc/qcom/ice.o drivers/interconnect/qcom/canoe.o \
+    drivers/interconnect/qcom/bcm-voter.o drivers/interconnect/qcom/icc-rpmh.o \
+    drivers/iommu/arm/arm-smmu/arm-smmu.o drivers/iommu/arm/arm-smmu/arm-smmu-qcom.o
 make -j"$(nproc)" O="$out" dtbs
 ```
 
@@ -69,6 +71,21 @@ Android Clang 22.0.1 compiled the storage driver objects with `gki_defconfig` an
 
 Native Kbuild compiled eight base device trees and 24 overlays. Evolution X’s existing `kernel/source_dt.py` with `dt-profile.json` at device revision `83bb1e170ff8755205bb436ca21ca4967002fc41` assembled `dtb.img` and `dtbo.img`. All eight final variants were checked for nine host clocks, nine PHY clocks, both power domains, five host supply handles, four PHY supplies, both operating points and the reset providers. All 51 GCC voltage tables and 22 RPMh clock IDs were compared with the 6.12 Canoe source.
 
+## UFS interconnects and DMA
+
+The board fragment builds the Canoe APSS interconnect driver and the Qualcomm ARM SMMU into the kernel. The interconnect driver uses the Linux v7.0 Kaanapali HLOS topology with the global endpoint numbers from the Canoe board bindings. All 127 HLOS nodes and 140 directed links were compared against the 6.12 Canoe tables. The first BCM voter in each of the 13 fabrics is the APSS voter.
+
+| UFS path | Board endpoints | APSS BCMs | Vote states |
+| --- | --- | --- | --- |
+| `ufs-ddr` | `aggre_noc:58` to `mc_virt:512` | SN2, SN0, SH1, SH0, ACV, MC0 | Active, wake and sleep |
+| `cpu-ufs` | `gem_noc:2` to `cnoc_cfg:545` | SH1, CN0 | Active and wake |
+
+The HBA keeps its startup bandwidth until the first negotiated gear and lane count. Both paths must exist. A failed CPU-path vote restores the preceding DDR request. The command DB and QoS clocks are checked before the fabric is published.
+
+The HBA's two-cell IOMMU specifier selects stream `0x60` with mask zero on the APSS MMU-500 at `0x15000000`. The ANOC1 QTB limits the master's IOVAs to 36 bits. The board requests 39-bit stage-1 tables with 4 KiB pages, reserves the first IOVA page and routes MSI to the GIC ITS. The HBA checks for a translated DMA domain before it can submit descriptors.
+
+The eight Evolution X merged DTBs agree on both complete routes, the HLOS voter, all 113 SMMU interrupts and the UFS stream's sole owner. Register-model tests exercised stream attachment and removal with legacy and extended stream IDs. Bandwidth tests exercised active, wake and sleep aggregation, command DB retry, failed votes and rollback. An arm64 QEMU boot ran the ACK LPAE KUnit suite and the added `arm_lpae_36bit_master` regression. The regression maps the last page below 64 GiB to a distinct physical page above 64 GiB in a 39-bit stage-1 table, checks that its low 32-bit alias stays unmapped and verifies the unmap.
+
 ### First phone milestone
 
-The next boot dependency is the pair of interconnect paths `ufs-ddr` and `cpu-ufs`. The Canoe fabric bindings and the storage stream on the apps SMMU still need integration with this ACK. Once these providers can probe, verify UFS link startup and recovery ADB, then read `super` without writing to it. A cold boot, device enumeration, wrapped-key operation and suspend/resume on the phone remain unverified.
+Cold-boot recovery with the matching kernel, DT images and early modules. Verify that `1d84000.ufshc` belongs to a translated IOMMU group, that link startup enumerates the SCSI LUNs without an SMMU fault, and that recovery can read `super`. Device enumeration, cold-boot storage I/O, wrapped-key operation and suspend/resume still need phone evidence.

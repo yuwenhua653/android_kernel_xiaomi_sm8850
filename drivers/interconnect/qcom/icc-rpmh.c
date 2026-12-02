@@ -9,6 +9,7 @@
 #include <linux/interconnect.h>
 #include <linux/interconnect-provider.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/slab.h>
@@ -16,6 +17,8 @@
 #include "bcm-voter.h"
 #include "icc-common.h"
 #include "icc-rpmh.h"
+
+static DEFINE_MUTEX(bcm_init_lock);
 
 /* QNOC QoS */
 #define QOSGEN_MAINCTL_LO(p, qp)	(0x8 + (p->port_offsets[qp]))
@@ -28,25 +31,24 @@
  * @qp: qcom icc provider to which @node belongs
  * @node: qcom icc node to operate on
  */
-static void qcom_icc_set_qos(struct qcom_icc_provider *qp,
-			     struct qcom_icc_node *node)
+static int qcom_icc_set_qos(struct qcom_icc_provider *qp,
+			    struct qcom_icc_node *node)
 {
 	const struct qcom_icc_qosbox *qos = node->qosbox;
-	int port;
+	u32 val = FIELD_PREP(QOS_DISABLE_MASK, qos->prio_fwd_disable) |
+		  FIELD_PREP(QOS_DFLT_PRIO_MASK, qos->prio) |
+		  FIELD_PREP(QOS_SLV_URG_MSG_EN_MASK, qos->urg_fwd);
+	int port, ret;
 
 	for (port = 0; port < qos->num_ports; port++) {
-		regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
-				   QOS_DISABLE_MASK,
-				   FIELD_PREP(QOS_DISABLE_MASK, qos->prio_fwd_disable));
-
-		regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
-				   QOS_DFLT_PRIO_MASK,
-				   FIELD_PREP(QOS_DFLT_PRIO_MASK, qos->prio));
-
-		regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
-				   QOS_SLV_URG_MSG_EN_MASK,
-				   FIELD_PREP(QOS_SLV_URG_MSG_EN_MASK, qos->urg_fwd));
+		ret = regmap_update_bits(qp->regmap, QOSGEN_MAINCTL_LO(qos, port),
+					 QOS_DISABLE_MASK | QOS_DFLT_PRIO_MASK |
+					 QOS_SLV_URG_MSG_EN_MASK, val);
+		if (ret)
+			return ret;
 	}
+
+	return 0;
 }
 
 /**
@@ -130,9 +132,7 @@ int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 
 	qp = to_qcom_provider(node->provider);
 
-	qcom_icc_bcm_voter_commit(qp->voter);
-
-	return 0;
+	return qcom_icc_bcm_voter_commit(qp->voter);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_set);
 
@@ -148,14 +148,16 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 	struct qcom_icc_node *qn;
 	const struct bcm_db *data;
 	size_t data_count;
+	u32 addr;
 	int i;
 
-	/* BCM is already initialised*/
+	/* A BCM can be shared by multiple fabric descriptors. */
+	guard(mutex)(&bcm_init_lock);
 	if (bcm->addr)
 		return 0;
 
-	bcm->addr = cmd_db_read_addr(bcm->name);
-	if (!bcm->addr) {
+	addr = cmd_db_read_addr(bcm->name);
+	if (!addr) {
 		dev_err(dev, "%s could not find RPMh address\n",
 			bcm->name);
 		return -EINVAL;
@@ -167,10 +169,16 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 			bcm->name, PTR_ERR(data));
 		return PTR_ERR(data);
 	}
-	if (!data_count) {
+	if (data_count < sizeof(*data) || (!bcm->enable_mask && (!data->unit || !data->width))) {
 		dev_err(dev, "%s command db missing or partial aux data\n",
 			bcm->name);
 		return -EINVAL;
+	}
+
+	for (i = 0; i < bcm->num_nodes; i++) {
+		qn = bcm->nodes[i];
+		if (qn->num_bcms >= ARRAY_SIZE(qn->bcms))
+			return -EOVERFLOW;
 	}
 
 	bcm->aux_data.unit = le32_to_cpu(data->unit);
@@ -189,6 +197,7 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 		qn->bcms[qn->num_bcms] = bcm;
 		qn->num_bcms++;
 	}
+	bcm->addr = addr;
 
 	return 0;
 }
@@ -215,13 +224,45 @@ static int qcom_icc_rpmh_configure_qos(struct qcom_icc_provider *qp)
 		if (!qnode)
 			continue;
 
-		if (qnode->qosbox)
-			qcom_icc_set_qos(qp, qnode);
+		if (qnode->qosbox) {
+			ret = qcom_icc_set_qos(qp, qnode);
+			if (ret)
+				break;
+		}
 	}
 
 	clk_bulk_disable_unprepare(qp->num_clks, qp->clks);
 
 	return ret;
+}
+
+static int qcom_icc_get_qos_resources(struct platform_device *pdev,
+				      struct qcom_icc_provider *qp,
+				      const struct qcom_icc_desc *desc)
+{
+	struct device *dev = &pdev->dev;
+	struct regmap *map;
+	void __iomem *base;
+
+	if (!desc->config)
+		return 0;
+
+	base = devm_platform_ioremap_resource(pdev, 0);
+	if (IS_ERR(base))
+		return PTR_ERR(base);
+
+	map = devm_regmap_init_mmio(dev, base, desc->config);
+	if (IS_ERR(map))
+		return PTR_ERR(map);
+
+	qp->num_clks = devm_clk_bulk_get_all(dev, &qp->clks);
+	if (qp->num_clks < 0)
+		return qp->num_clks;
+	if (!qp->num_clks && desc->qos_requires_clocks)
+		return -ENOENT;
+
+	qp->regmap = map;
+	return 0;
 }
 
 int qcom_icc_rpmh_probe(struct platform_device *pdev)
@@ -272,8 +313,25 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 	if (IS_ERR(qp->voter))
 		return PTR_ERR(qp->voter);
 
-	for (i = 0; i < qp->num_bcms; i++)
-		qcom_icc_bcm_init(qp->bcms[i], dev);
+	if (desc->strict_resources) {
+		ret = cmd_db_ready();
+		if (ret)
+			return dev_err_probe(dev, ret, "command DB unavailable\n");
+	}
+	for (i = 0; i < qp->num_bcms; i++) {
+		ret = qcom_icc_bcm_init(qp->bcms[i], dev);
+		if (ret && desc->strict_resources)
+			return dev_err_probe(dev, ret, "failed to initialize %s\n",
+					     qp->bcms[i]->name);
+	}
+
+	/* A missing clock supplier must defer before any nodes become visible. */
+	ret = qcom_icc_get_qos_resources(pdev, qp, desc);
+	if (ret) {
+		if (ret == -EPROBE_DEFER || desc->strict_resources)
+			return dev_err_probe(dev, ret, "failed to acquire QoS resources\n");
+		dev_info(dev, "Skipping QoS: %d\n", ret);
+	}
 
 	for (i = 0; i < num_nodes; i++) {
 		qn = qnodes[i];
@@ -312,35 +370,14 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 		data->nodes[i] = node;
 	}
 
-	if (desc->config) {
-		struct resource *res;
-		void __iomem *base;
-
-		base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
-		if (IS_ERR(base))
-			goto skip_qos_config;
-
-		qp->regmap = devm_regmap_init_mmio(dev, base, desc->config);
-		if (IS_ERR(qp->regmap)) {
-			dev_info(dev, "Skipping QoS, regmap failed; %ld\n", PTR_ERR(qp->regmap));
-			goto skip_qos_config;
-		}
-
-		qp->num_clks = devm_clk_bulk_get_all(qp->dev, &qp->clks);
-		if (qp->num_clks == -EPROBE_DEFER)
-			return dev_err_probe(dev, qp->num_clks, "Failed to get QoS clocks\n");
-
-		if (qp->num_clks < 0 || (!qp->num_clks && desc->qos_requires_clocks)) {
-			dev_info(dev, "Skipping QoS, failed to get clk: %d\n", qp->num_clks);
-			goto skip_qos_config;
-		}
-
+	if (qp->regmap) {
 		ret = qcom_icc_rpmh_configure_qos(qp);
+		if (ret && desc->strict_resources)
+			goto err_remove_nodes;
 		if (ret)
 			dev_info(dev, "Failed to program QoS: %d\n", ret);
 	}
 
-skip_qos_config:
 	ret = icc_provider_register(provider);
 	if (ret)
 		goto err_remove_nodes;
