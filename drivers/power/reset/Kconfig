@@ -154,6 +154,13 @@ config POWER_RESET_QCOM_PON
 	  power-on and reboot reason, Say Y.
 	  If unsure, Say N.
 
+config POWER_RESET_QCOM_REBOOT_REASON
+	tristate "Qualcomm PMIC SDAM reboot reason"
+	depends on ARCH_QCOM && OF && NVMEM
+	help
+	  Store the requested boot mode in the PMIC SDAM restart_reason
+	  cell consumed by the bootloader on Qualcomm platforms.
+
 config POWER_RESET_OCELOT_RESET
 	bool "Microsemi Ocelot reset driver"
 	depends on MSCC_OCELOT || ARCH_SPARX5 || COMPILE_TEST
