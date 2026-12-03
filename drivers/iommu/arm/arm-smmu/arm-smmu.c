@@ -2121,6 +2121,92 @@ module_param(myron_screen_pause, bool, 0400);
 MODULE_PARM_DESC(myron_screen_pause,
 		 "Pause once before the myron APSS SMMU boot handoff");
 
+/* Only inspect routes dedicated to the two non-secure display stream IDs. */
+static int myron_display_slot(struct arm_smmu_device *smmu, u16 sid)
+{
+	int slot = -ENOENT;
+	unsigned int i;
+
+	for (i = 0; i < smmu->num_mapping_groups; i++) {
+		const struct arm_smmu_smr *smr = &smmu->smrs[i];
+
+		if (!smr->valid || ((smr->id ^ sid) & ~smr->mask))
+			continue;
+		if (slot != -ENOENT)
+			return -EEXIST;
+		if (smr->mask & ~0x2)
+			slot = -ERANGE;
+		else if (i >= 128)
+			slot = -EOPNOTSUPP;
+		else
+			slot = i;
+	}
+	return slot;
+}
+
+static void myron_log_display_slot(struct arm_smmu_device *smmu, const char *sid,
+				   int slot, u32 scr0)
+{
+	static const char * const types[] = { "TRANS", "BYPASS", "FAULT", "UNKNOWN" };
+	char bank[16] = "";
+	u32 route, type;
+	bool exids;
+
+	if (slot < 0) {
+		const char *why = "no match";
+
+		if (slot == -EEXIST)
+			why = "multiple matches";
+		else if (slot == -ERANGE)
+			why = "wider mask";
+		else if (slot == -EOPNOTSUPP)
+			why = "outside safe register range";
+		dev_info(smmu->dev, "MYRON display SID %s UNKNOWN (%s, %u usable slots)\n",
+			 sid, why, smmu->num_mapping_groups);
+		return;
+	}
+
+	route = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(slot));
+	exids = (smmu->features & ARM_SMMU_FEAT_EXIDS) &&
+		(scr0 & ARM_SMMU_sCR0_EXIDENABLE);
+	if (exids && !(route & ARM_SMMU_S2CR_EXIDVALID)) {
+		dev_info(smmu->dev, "MYRON display SID %s UNKNOWN (slot %d no longer valid)\n",
+			 sid, slot);
+		return;
+	}
+
+	type = FIELD_GET(ARM_SMMU_S2CR_TYPE, route);
+	if (type == S2CR_TYPE_TRANS)
+		scnprintf(bank, sizeof(bank), " CB=%u", (u32)FIELD_GET(ARM_SMMU_S2CR_CBNDX, route));
+	dev_info(smmu->dev, "MYRON display SID %s slot=%d S2CR=%s%s raw=%#x CLIENTPD=%u\n",
+		 sid, slot, types[type], bank, route, !!(scr0 & ARM_SMMU_sCR0_CLIENTPD));
+}
+
+static void myron_log_display_routes(struct arm_smmu_device *smmu)
+{
+	struct device_node *np = smmu->dev->of_node;
+	u32 handoff[2], scr0 = 0;
+	int slot800, slot802;
+
+	if (!smmu->smrs || of_property_count_u32_elems(np, "qcom,handoff-smrs") != 2 ||
+	    of_property_read_u32_array(np, "qcom,handoff-smrs", handoff, ARRAY_SIZE(handoff)) ||
+	    handoff[0] != 0x800 || handoff[1] != 2) {
+		dev_info(smmu->dev, "MYRON display SID 800/802 UNKNOWN (no matching handoff)\n");
+		return;
+	}
+
+	slot800 = myron_display_slot(smmu, 0x800);
+	slot802 = myron_display_slot(smmu, 0x802);
+	if (slot800 >= 0 || slot802 >= 0)
+		scr0 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sCR0);
+	if (slot800 == slot802) {
+		myron_log_display_slot(smmu, "800/802", slot800, scr0);
+	} else {
+		myron_log_display_slot(smmu, "800", slot800, scr0);
+		myron_log_display_slot(smmu, "802", slot802, scr0);
+	}
+}
+
 static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
 {
 	static atomic_t used = ATOMIC_INIT(0);
@@ -2134,7 +2220,11 @@ static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
 	fb = of_get_compatible_child(of_chosen, "simple-framebuffer");
 	active = of_device_is_available(fb);
 	of_node_put(fb);
-	return active && atomic_cmpxchg(&used, 0, 1) == 0;
+	if (!active || atomic_cmpxchg(&used, 0, 1))
+		return false;
+
+	myron_log_display_routes(smmu);
+	return true;
 }
 #else
 static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
@@ -2255,8 +2345,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	/* The RMR setup already changes sCR0. Pause before either step. */
 	screen_pause = arm_smmu_myron_screen_pause(smmu);
 	if (screen_pause) {
-		dev_info(dev, "MYRON SMMU: before reset, pausing 60 seconds\n");
-		msleep(60000);
+		dev_info(dev, "MYRON SMMU: before reset, pausing 90 seconds\n");
+		msleep(90000);
 	}
 
 	/* Check for RMRs and install bypass SMRs if any */

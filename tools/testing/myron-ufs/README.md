@@ -74,12 +74,21 @@ The recovery probe writes to `/dev/kmsg` and can report UFS results
 through this console. This profile is for reading the boot log on the
 panel, so a graphical recovery interface is not expected.
 
-On the first matching APSS SMMU probe, the driver prints
-`MYRON SMMU: before reset, pausing 60 seconds`. After the pause it
-continues with the normal firmware reserved-region setup and controller
-reset, then prints `MYRON SMMU: reset returned`. A visible second line
-confirms that Linux returned from that reset. Storage attachment and
-reading `super` occur later. Other devices can initialize during the pause.
+On the first matching APSS SMMU probe, look for `MYRON display SID`.
+The driver reads the inherited stream routes for display IDs 0x800 and
+0x802 before changing the controller. A shared slot appears on one line.
+`S2CR=TRANS` includes the context bank selected by the stream route.
+`UNKNOWN` means that this diagnostic could not establish the route.
+
+Start timing at `MYRON SMMU: before reset, pausing 90 seconds`. After the
+pause, the driver runs its usual reserved-region setup (including the
+global CLIENTPD write) and controller reset. If the screen goes dark about
+60 seconds into this pause, that probe has not started these operations.
+If the blackout moves to about 90 seconds, it coincides with the handoff.
+A visible `MYRON SMMU: reset returned` confirms that the reset routine
+returned. Loss of the display can hide that message. Other devices can
+initialize during the pause. Look for the recovery probe's
+`MYRON_UFS_V1` result to assess storage separately.
 
 ## Observing a boot without pstore
 
