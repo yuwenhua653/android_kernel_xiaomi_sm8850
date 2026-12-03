@@ -35,6 +35,36 @@ sums = {n: hashlib.sha256((p/n).read_bytes()).hexdigest() for n in names}
 PY
 ```
 
+## Print boot messages on the myron panel
+
+For the screen diagnostic, merge
+`arch/arm64/configs/vendor/myron-screen-log.config` after both recovery
+fragments before running `make olddefconfig`. Build the arm64 Image as above.
+The early console renders the printk backlog, then writes new records to
+the firmware scanout. The DRM console takes over once simpledrm registers.
+After the DRM handover the panic handler can write the tail of the kernel
+log directly to the same scanout. The diagnostic sets the compiled-in
+panic timeout and `panic=0` to zero. An independent reset by the firmware
+or watchdog can still clear the display.
+
+Build the diagnostic Android DT table from the paired raw UFS payload
+inputs in a separate directory. This command requires `dtc`, `fdtget`,
+`fdtput` and `fdtoverlay` from the Device Tree Compiler package.
+
+```sh
+python3 tools/testing/myron-ufs/build-screen-dtbo.py \
+    --base ufs-payload/dtb.img --table ufs-payload/dtbo.img --out payload/dtbo.img
+```
+
+Use the original UFS `dtb.img` and probe with the diagnostic Image and
+new DT table. Regenerate the payload hashes and prepare the four slot
+images with the ordinary probe so a successful read can stay on screen.
+The board overlay uses a 1200 × 2608 linear buffer at 0xfc800000 with
+4800 bytes per row. Two independent myron firmware boots reported those
+values both at entry and through GOP. Each Android boot still depends on
+the loader leaving that layout and the display active. Once the kernel
+reaches the probe, look for `MYRON_UFS_V1` and its `result=` line.
+
 ## Observing a boot without pstore
 
 The recovery configuration enables the DRM log console. A registered KMS

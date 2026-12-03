@@ -1448,6 +1448,14 @@
 			the framebuffer, pass the 'ram' option so that it is
 			mapped with the correct attributes.
 
+		simplefb
+			With CONFIG_OF_SIMPLEFB_EARLYCON, write boot console
+			text to the active simple-framebuffer under /chosen.
+			The node must describe a linear 32-bit x8r8g8b8 or
+			x8b8g8r8 scanout with reg, width, height and stride.
+			The physical extent must lie in a no-map reservation.
+			The firmware must have already enabled display scanout.
+
 		linflex,<addr>
 			Use early console provided by Freescale LINFlexD UART
 			serial driver for NXP S32V234 SoCs. A valid base

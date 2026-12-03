@@ -14,7 +14,8 @@
 
 #include <asm/early_ioremap.h>
 
-static const struct console *earlycon_console __initdata;
+static struct console *earlycon_console __initdata;
+static const struct screen_info *fb_si = &screen_info;
 static const struct font_desc *font;
 static u16 cur_line_y, max_line_y;
 static u32 efi_x_array[1024];
@@ -36,9 +37,11 @@ static int __init efi_earlycon_remap_fb(void)
 	if (!earlycon_console || !console_is_registered(earlycon_console))
 		return 0;
 
-	efi_fb = memremap(fb_base, screen_info.lfb_size,
+	efi_fb = memremap(fb_base, fb_si->lfb_size,
 			  fb_wb ? MEMREMAP_WB : MEMREMAP_WC);
 
+	if (!efi_fb && fb_si != &screen_info)
+		unregister_console(earlycon_console);
 	return efi_fb ? 0 : -ENOMEM;
 }
 early_initcall(efi_earlycon_remap_fb);
@@ -76,7 +79,7 @@ static void efi_earlycon_clear_scanline(unsigned int y)
 	unsigned long *dst;
 	u16 len;
 
-	len = screen_info.lfb_linelength;
+	len = fb_si->lfb_linelength;
 	dst = efi_earlycon_map(y*len, len);
 	if (!dst)
 		return;
@@ -99,8 +102,8 @@ static void efi_earlycon_scroll_up(void)
 	}
 	maxlen *= 4;
 
-	len = screen_info.lfb_linelength;
-	height = screen_info.lfb_height;
+	len = fb_si->lfb_linelength;
+	height = fb_si->lfb_height;
 
 	for (i = 0; i < height - font->height; i++) {
 		dst = efi_earlycon_map(i*len, len);
@@ -145,13 +148,12 @@ static void efi_earlycon_write_char(u32 *dst, unsigned char c, unsigned int h)
 static void
 efi_earlycon_write(struct console *con, const char *str, unsigned int num)
 {
-	struct screen_info *si;
+	const struct screen_info *si = fb_si;
 	u32 cur_efi_x = efi_x;
 	unsigned int len;
 	const char *s;
 	void *dst;
 
-	si = &screen_info;
 	len = si->lfb_linelength;
 
 	while (num) {
@@ -200,7 +202,17 @@ efi_earlycon_write(struct console *con, const char *str, unsigned int num)
 			efi_y += font->height;
 		}
 
-		if (efi_y + font->height > si->lfb_height) {
+		if (fb_si != &screen_info) {
+			/* Wrap and clear one row; full-screen early fixmap scrolls
+			 * are prohibitively expensive on a high-density display.
+			 */
+			if (efi_x == 0) {
+				if (efi_y + font->height > si->lfb_height)
+					efi_y = 0;
+				for (h = 0; h < font->height; h++)
+					efi_earlycon_clear_scanline(efi_y + h);
+			}
+		} else if (efi_y + font->height > si->lfb_height) {
 			u32 i;
 
 			efi_x_array[cur_line_y] = cur_efi_x;
@@ -213,6 +225,9 @@ efi_earlycon_write(struct console *con, const char *str, unsigned int num)
 				efi_earlycon_clear_scanline(efi_y + i);
 		}
 	}
+	/* Order the write-combined glyph stores before a later scanout. */
+	if (fb_si != &screen_info)
+		wmb();
 }
 
 static bool __initdata fb_probed;
@@ -273,3 +288,35 @@ static int __init efi_earlycon_setup(struct earlycon_device *device,
 	return 0;
 }
 EARLYCON_DECLARE(efifb, efi_earlycon_setup);
+
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+#include "simplefb-earlycon.h"
+
+static struct screen_info dt_fb_info;
+
+static int __init simplefb_earlycon_setup(struct earlycon_device *device, const char *opt)
+{
+	unsigned int row;
+	u64 base;
+	int ret;
+
+	if (opt && *opt)
+		return -EINVAL;
+	ret = early_fb_from_fdt(initial_boot_params, &dt_fb_info, &base);
+	if (ret)
+		return ret;
+	font = get_default_font(dt_fb_info.lfb_width, dt_fb_info.lfb_height, NULL, NULL);
+	if (!font || font->width > dt_fb_info.lfb_width || font->height > dt_fb_info.lfb_height)
+		return -EINVAL;
+
+	fb_wb = false;
+	fb_base = base;
+	fb_si = &dt_fb_info;
+	for (row = 0; row < font->height; row++)
+		efi_earlycon_clear_scanline(row);
+	device->con->write = efi_earlycon_write;
+	earlycon_console = device->con;
+	return 0;
+}
+EARLYCON_DECLARE(simplefb, simplefb_earlycon_setup);
+#endif

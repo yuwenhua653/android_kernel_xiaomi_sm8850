@@ -222,6 +222,15 @@ config EFI_EARLYCON
 	select FONT_SUPPORT
 	select ARCH_USE_MEMREMAP_PROT
 
+config OF_SIMPLEFB_EARLYCON
+	bool "Early printk on a firmware-declared simple framebuffer"
+	depends on EFI_EARLYCON && OF_EARLY_FLATTREE && ARM64
+	help
+	  Select earlycon=simplefb to print kernel messages to a single
+	  firmware-provided 32-bit framebuffer in /chosen. The framebuffer
+	  must be inside a no-map reserved memory region. A real console
+	  takes over in the usual printk console registration path.
+
 config EFI_CUSTOM_SSDT_OVERLAYS
 	bool "Load custom ACPI SSDT overlay from an EFI variable"
 	depends on ACPI
