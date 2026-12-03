@@ -170,6 +170,30 @@ incomplete. Actual rail voltage and UFS link state require further checks.
 Restore the display handoff boot to resume the
 ordinary recovery test.
 
+### Isolate the panel supplies after a loss of screen output
+
+With the stand-alone UFS probe and the previously tested screen DTBO, the
+RPMh proxy fix also registers L11B, L12B and L13B. The board wires them to
+the primary DSI display's VDD, VDDIO and VCI. The diagnostic uses the
+bootloader's running display and has no native DSI panel driver.
+
+To test whether Linux taking over these three resources affects the
+screen, build the diagnostic table with `--firmware-panel`:
+
+```sh
+python3 tools/testing/myron-ufs/build-screen-dtbo.py \
+    --base ufs-payload/dtb.img --table ufs-payload/dtbo.img \
+    --out dtbo-panel-control.img --firmware-panel
+```
+
+The option reserves the three RPMh regulator nodes for firmware on this
+boot. The UFS PHY keeps its real L1D and L3D supplies. The board and
+framebuffer layout are checked on all eight bases. Package the raw table
+using the existing A-slot AVB recipe. Start with the same stand-alone
+boot image and replace only the diagnostic DTBO. Restore the ordinary
+screen DTBO before testing native DSI. A visible `PHONE_PASS` confirms
+the physical storage read.
+
 ## Observing a boot without pstore
 
 The recovery configuration enables the DRM log console. A registered KMS

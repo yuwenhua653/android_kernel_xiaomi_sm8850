@@ -12,6 +12,7 @@ BASE_SHA = "d9143bbc07ff12f0ed730a262e3255a997ea41d580cba868419f049c8dd1c4e3"
 TABLE_SHA = "681c40a64614b2399f8b73a08456c36fc165432e94bc3efff6f8660e9cb546d3"
 SOURCE = Path(__file__).with_name("myron-ufs-screen.dtso")
 SCREEN = "framebuffer@fc800000"
+PANEL_SUPPLIES = {"vdd": 11, "vddio": 12, "vci": 13}
 
 
 def checked_input(path, digest):
@@ -45,7 +46,7 @@ def copy_node(blob, source, out, dest):
         command("fdtput", "-t", "bx", out, dest, name, *(f"{v:02x}" for v in data))
 
 
-def build(base_image, table_image, work):
+def build(base_image, table_image, work, firmware_panel=False):
     base = checked_input(base_image, BASE_SHA)
     table = checked_input(table_image, TABLE_SHA)
     magic, total, hdr, stride, count, off, page, version = struct.unpack_from(">8I", table)
@@ -86,6 +87,18 @@ def build(base_image, table_image, work):
     old = strings(result, "/__fixups__", "mdss_mdp")
     command("fdtput", "-t", "s", result, "/__fixups__", "mdss_mdp", *old, dest+fix[len(chosen):])
 
+    if firmware_panel:
+        panel = work / "panel.dtbo"
+        command("dtc", "-@", "-I", "dts", "-O", "dtb", "-o", panel,
+                SOURCE.with_name("myron-ufs-panel-firmware.dtso"))
+        fragment = "/fragment@305"
+        overlay = fragment + "/__overlay__"
+        copy_node(panel, fragment, result, fragment)
+        copy_node(panel, overlay, result, overlay)
+        for number in PANEL_SUPPLIES.values():
+            path = f"{overlay}/rpmh-regulator-l{number}b-e0"
+            copy_node(panel, path, result, path)
+
     new_overlay = result.read_bytes()
     out = bytearray(table[:start]) + new_overlay
     struct.pack_into(">I", out, 4, len(out))
@@ -99,10 +112,12 @@ def main():
     parser.add_argument("--base", required=True, type=Path, help="released payload/dtb.img")
     parser.add_argument("--table", required=True, type=Path, help="released payload/dtbo.img")
     parser.add_argument("--out", required=True, type=Path, help="new raw Android DT table")
+    parser.add_argument("--firmware-panel", action="store_true",
+                        help="reserve the three dedicated DSI supplies for firmware during the UFS screen test")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        base, board, screen, result, table = build(args.base, args.table, work)
+        base, board, screen, result, table = build(args.base, args.table, work, args.firmware_panel)
         for index in range(8):
             if len(base) < 40 or struct.unpack_from(">I",base)[0] != 0xd00dfeed:
                 raise ValueError("Invalid concatenated base DTB")
@@ -122,7 +137,19 @@ def main():
                 raise ValueError("An existing chosen subnode requires review")
             if set(properties(orig,"/chosen")) & {"ranges", "#address-cells", "#size-cells"}:
                 raise ValueError("An existing chosen address layout requires review")
-            command("fdtoverlay","-i",orig,"-o",ref,screen)
+            overlays = [screen]
+            if args.firmware_panel:
+                # Check the electrical identity on every base before deferring ownership.
+                for supply, number in PANEL_SUPPLIES.items():
+                    rail = f"/soc/rsc@18900000/rpmh-regulator-l{number}b-e0"
+                    regulator = rail + f"/regulator-pmh0101-l{number}"
+                    phandle = get_bytes(orig, regulator, "phandle")
+                    if (strings(orig, rail, "qcom,resource-name") != [f"L{number}B_E0"] or
+                            get_bytes(orig, rail, "proxy-supply") != phandle or
+                            get_bytes(orig, "/soc/qcom,dsi-display-primary", supply + "-supply") != phandle):
+                        raise ValueError(f"Unexpected panel {supply} supply in base {index}")
+                overlays.append(work / "panel.dtbo")
+            command("fdtoverlay","-i",orig,"-o",ref,*overlays)
             command("fdtoverlay","-i",b,"-o",merged,result)
             canonical = lambda path: command("dtc","-q","-q","-s","-I","dtb","-O","dts",path)
             if canonical(merged) != canonical(ref):
