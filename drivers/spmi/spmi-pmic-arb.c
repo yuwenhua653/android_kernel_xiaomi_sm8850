@@ -150,6 +150,7 @@ struct spmi_pmic_arb;
  * @intr:		address of the SPMI interrupt control registers.
  * @cnfg:		address of the PMIC Arbiter configuration registers.
  * @apid_owner:		on v8: address of APID owner mapping table registers
+ * @apid_owner_size:	on v8: size of this bus's owner table in bytes
  * @spmic:		spmi controller registered for this bus
  * @lock:		lock to synchronize accesses.
  * @base_apid:		on v7 and v8: minimum APID associated with the
@@ -172,6 +173,7 @@ struct spmi_pmic_arb_bus {
 	void __iomem		*intr;
 	void __iomem		*cnfg;
 	void __iomem		*apid_owner;
+	resource_size_t		apid_owner_size;
 	struct spmi_controller	*spmic;
 	raw_spinlock_t		lock;
 	u16			base_apid;
@@ -195,6 +197,7 @@ struct spmi_pmic_arb_bus {
  * @core:		core register base for v2 and above only (see above)
  * @core_size:		core register base size
  * @apid_map:		on v8, APID mapping table register base
+ * @apid_map_size:	on v8, size of the global APID mapping table in bytes
  * @channel:		execution environment channel to use for accesses.
  * @ee:			the current Execution Environment
  * @ver_ops:		version dependent operations.
@@ -208,6 +211,7 @@ struct spmi_pmic_arb {
 	void __iomem		*core;
 	resource_size_t		core_size;
 	void __iomem		*apid_map;
+	resource_size_t		apid_map_size;
 	u8			channel;
 	u8			ee;
 	const struct pmic_arb_ver_ops *ver_ops;
@@ -1181,7 +1185,8 @@ static int pmic_arb_ppid_to_apid_v2(struct spmi_pmic_arb_bus *bus, u16 ppid)
 }
 
 static int _pmic_arb_read_apid_map(struct spmi_pmic_arb_bus *bus,
-				   void __iomem *ppid_base, unsigned long ppid_mask,
+				   void __iomem *ppid_base, resource_size_t map_size,
+				   unsigned long ppid_mask,
 				   u8 ppid_shift, unsigned long irq_owner_mask)
 {
 	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
@@ -1222,7 +1227,7 @@ static int _pmic_arb_read_apid_map(struct spmi_pmic_arb_bus *bus,
 	apid_max = bus->base_apid + bus->apid_count;
 	for (i = bus->base_apid; i < apid_max; i++, apidd++) {
 		offset = pmic_arb->ver_ops->apid_map_offset(i);
-		if (offset >= pmic_arb->core_size)
+		if ((resource_size_t)offset + sizeof(regval) > map_size)
 			break;
 		regval = readl_relaxed(ppid_base + offset);
 		if (!regval)
@@ -1272,7 +1277,8 @@ static int _pmic_arb_read_apid_map(struct spmi_pmic_arb_bus *bus,
 
 static int pmic_arb_read_apid_map_v5(struct spmi_pmic_arb_bus *bus)
 {
-	return _pmic_arb_read_apid_map(bus, bus->pmic_arb->core, PMIC_ARB_PPID_MASK,
+	return _pmic_arb_read_apid_map(bus, bus->pmic_arb->core, bus->pmic_arb->core_size,
+				       PMIC_ARB_PPID_MASK,
 				       8, PMIC_ARB_CHAN_IS_IRQ_OWNER_MASK);
 }
 
@@ -1476,10 +1482,13 @@ static int pmic_arb_get_core_resources_v8(struct platform_device *pdev,
 					  void __iomem *core)
 {
 	struct spmi_pmic_arb *pmic_arb = platform_get_drvdata(pdev);
+	struct resource *res;
 
-	pmic_arb->apid_map = devm_platform_ioremap_resource_byname(pdev, "chnl_map");
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "chnl_map");
+	pmic_arb->apid_map = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(pmic_arb->apid_map))
 		return PTR_ERR(pmic_arb->apid_map);
+	pmic_arb->apid_map_size = resource_size(res);
 
 	pmic_arb->core = core;
 
@@ -1500,14 +1509,23 @@ static int pmic_arb_get_bus_resources_v8(struct platform_device *pdev,
 		return -EINVAL;
 	}
 
-	bus->apid_owner = devm_of_iomap(&pdev->dev, node, index, NULL);
+	bus->apid_owner = devm_of_iomap(&pdev->dev, node, index, &bus->apid_owner_size);
 
 	return PTR_ERR_OR_ZERO(bus->apid_owner);
 }
 
 static int pmic_arb_read_apid_map_v8(struct spmi_pmic_arb_bus *bus)
 {
-	return _pmic_arb_read_apid_map(bus, bus->pmic_arb->apid_map,
+	struct spmi_pmic_arb *pmic_arb = bus->pmic_arb;
+
+	/* chnl_map uses global APIDs. Each chnl_owner starts at its bus's base APID. */
+	if (bus->base_apid + bus->apid_count > pmic_arb->apid_map_size / sizeof(u32) ||
+	    bus->apid_count > bus->apid_owner_size / sizeof(u32))
+		return dev_err_probe(&bus->spmic->dev, -EINVAL,
+				     "bus %u APIDs %u..%u exceed the map or owner window\n",
+				     bus->id, bus->base_apid, bus->base_apid + bus->apid_count - 1);
+
+	return _pmic_arb_read_apid_map(bus, pmic_arb->apid_map, pmic_arb->apid_map_size,
 				       PMIC_ARB_V8_PPID_MASK, 0,
 				       PMIC_ARB_V8_CHAN_IS_IRQ_OWNER_MASK);
 }
