@@ -116,6 +116,54 @@ The later display DMA attach message reports the stream register after
 attaching the display device. A UFS read requires the recovery probe's
 own result.
 
+### Keep the UFS result on the panel
+
+The ordinary recovery starts Android init after the probe exits. On myron
+the panel continued showing recovery messages past 185 seconds, including
+repeated USB gadget retries and failures to find `misc` by name. Those
+messages do not identify which raw partitions Linux enumerated.
+
+The standalone profile embeds the probe at `/myron-ufs-screen-init` and
+selects it as PID 1 with `rdinit=`. Use the same A-slot vendor_boot, dtbo
+and recovery images as the display handoff test. Only the boot kernel
+changes. After the existing 90-second SMMU pause, look for
+`MYRON UFS SCREEN: read-only PID1 active`. This mode holds the result
+until a hardware reboot. It does not launch Android recovery or ADB.
+
+Starting from the handoff profile's output configuration, run the following
+from the kernel source root. Set `out` to the absolute path of that output
+directory. `PROBE_CC` can select a static AArch64 Linux compiler with musl
+and Linux UAPI headers.
+
+```sh
+(
+  set -eu
+  export ARCH=arm64 LLVM=1 LOCALVERSION=
+  src=$PWD
+  probe=tools/testing/myron-ufs
+  "${PROBE_CC:-aarch64-linux-musl-gcc}" -Os -static -s "$probe/probe.c" -o "$out/myron-ufs-screen-init"
+  "${HOSTCC:-cc}" -O2 usr/gen_init_cpio.c -o "$out/gen-myron-init-cpio"
+  (
+    cd "$out"
+    ./gen-myron-init-cpio -t 0 "$src/$probe/screen-init.list" > myron-screen-init.cpio.tmp
+    mv myron-screen-init.cpio.tmp myron-screen-init.cpio
+  )
+  scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" arch/arm64/configs/vendor/myron-screen-ufs-init.config
+  make O="$out" olddefconfig
+  make -j"$(nproc)" O="$out" Image
+)
+```
+
+The screen repeats the last result and recent stages every 12 seconds.
+`stage=BLOCKS` lists disks and partitions found under the physical UFS
+controller through sysfs, independently of Android's by-name links.
+`misc=-` means the scan did not observe a misc label at that point.
+`result=PHONE_PASS` requires the expected host, stream and translated
+domain plus a verified 64 KiB read from the super partition. On a timeout,
+the waiting stage and any reported deferred-probe reason locate the next
+dependency to inspect. Restore the display handoff boot to resume the
+ordinary recovery test.
+
 ## Observing a boot without pstore
 
 The recovery configuration enables the DRM log console. A registered KMS

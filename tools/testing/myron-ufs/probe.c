@@ -6,6 +6,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <linux/fs.h>
 #include <linux/if_alg.h>
 #include <linux/reboot.h>
@@ -38,6 +39,8 @@
 
 static char boot_id[40] = "unknown";
 static const char *target = "unknown";
+/* Only the isolated screen probe child sends records to PID 1. */
+static int screen_pipe = -1;
 
 static void report(const char *fmt, ...)
 {
@@ -52,6 +55,14 @@ static void report(const char *fmt, ...)
 		       boot_id, target, detail);
 	if (len < 0 || (size_t)len >= sizeof(line))
 		return;
+	if (screen_pipe >= 0) {
+		ssize_t n;
+
+		do {
+			n = write(screen_pipe, line, len);
+		} while (n < 0 && errno == EINTR);
+		return;
+	}
 	kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	if (kmsg >= 0) {
 		dprintf(kmsg, "<4>%s", line);
@@ -171,8 +182,20 @@ static bool driver_bound(const char *host, const char *expected)
 	return name && !strcmp(name + 1, expected);
 }
 
+struct block_inventory {
+	unsigned int partitions, uevent_errors;
+	int scan_errno;
+	char first_lun[32], misc[32], metadata[32], super[32];
+};
+
+static void remember_block(char node[32], const char *name)
+{
+	const char *value = node[0] ? "multiple" : strlen(name) < 32 ? name : "present";
+	strcpy(node, value);
+}
+
 static bool storage_partition(const char *host, char *name, size_t cap,
-			      unsigned int *luns, dev_t *devnum)
+			      unsigned int *luns, dev_t *devnum, struct block_inventory *inventory)
 {
 	DIR *dir = opendir("/sys/class/block");
 	struct dirent *e;
@@ -180,8 +203,11 @@ static bool storage_partition(const char *host, char *name, size_t cap,
 	unsigned int matches = 0;
 
 	*luns = 0;
-	if (!dir)
+	if (!dir) {
+		if (inventory)
+			inventory->scan_errno = errno;
 		return false;
+	}
 	while ((e = readdir(dir))) {
 		char path[PATH_MAX], link[PATH_MAX], buf[2048];
 		unsigned int maj, min;
@@ -192,13 +218,30 @@ static bool storage_partition(const char *host, char *name, size_t cap,
 			continue;
 		if (read_attr(path, "partition", buf, sizeof(buf)) < 0) {
 			if (read_attr(path, "device/type", buf, sizeof(buf)) > 0 &&
-			    !strcmp(buf, "0\n"))
+			    !strcmp(buf, "0\n")) {
+				if (inventory && !*luns)
+					remember_block(inventory->first_lun, e->d_name);
 				(*luns)++;
+			}
 			continue;
 		}
-		if (read_attr(path, "uevent", buf, sizeof(buf)) <= 0 ||
-		    !strstr(buf, "\nPARTNAME=super\n"))
+		if (inventory)
+			inventory->partitions++;
+		if (read_attr(path, "uevent", buf, sizeof(buf)) <= 0) {
+			if (inventory)
+				inventory->uevent_errors++;
 			continue;
+		}
+		if (inventory) {
+			if (strstr(buf, "\nPARTNAME=misc\n"))
+				remember_block(inventory->misc, e->d_name);
+			if (strstr(buf, "\nPARTNAME=metadata\n"))
+				remember_block(inventory->metadata, e->d_name);
+		}
+		if (!strstr(buf, "\nPARTNAME=super\n"))
+			continue;
+		if (inventory)
+			remember_block(inventory->super, e->d_name);
 		matches++;
 		if (strlen(e->d_name) >= cap || read_attr(path, "dev", buf, sizeof(buf)) < 0 ||
 		    sscanf(buf, "%u:%u", &maj, &min) != 2)
@@ -210,27 +253,66 @@ static bool storage_partition(const char *host, char *name, size_t cap,
 	return matches == 1 && *luns && *devnum;
 }
 
+/* Scan sysfs under the physical host even when validating its DMA domain fails.
+ * Only the active screen test uses this snapshot. "-" means not observed.
+ */
+static void report_screen_blocks(const char *host)
+{
+	struct block_inventory inv = {0};
+	char name[NAME_MAX + 1];
+	unsigned int luns = 0;
+	dev_t num = 0;
+
+	if (screen_pipe < 0)
+		return;
+	if (!*host) {
+		report("stage=BLOCKS host=not_identified");
+		return;
+	}
+	(void)storage_partition(host, name, sizeof(name), &luns, &num, &inv);
+	if (inv.scan_errno) {
+		report("stage=BLOCKS scan_errno=%d", inv.scan_errno);
+		return;
+	}
+	report("stage=BLOCKS luns=%u first=%s parts=%u misc=%s metadata=%s super=%s uevent_errors=%u",
+	       luns, *inv.first_lun ? inv.first_lun : "-", inv.partitions,
+	       *inv.misc ? inv.misc : "-", *inv.metadata ? inv.metadata : "-",
+	       *inv.super ? inv.super : "-", inv.uevent_errors);
+}
+
 static bool sha256(const void *bytes, size_t len, unsigned char out[32])
 {
 	struct sockaddr_alg sa = { .salg_family = AF_ALG, .salg_type = "hash",
 				   .salg_name = "sha256" };
 	int fd = socket(AF_ALG, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-	int op = -1;
+	int op = -1, saved_errno;
 	bool ok = false;
-	if (fd >= 0 && !bind(fd, (struct sockaddr *)&sa, sizeof(sa))) {
-		op = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
-		if (op >= 0 && send(op, bytes, len, MSG_NOSIGNAL) == (ssize_t)len)
-			ok = read(op, out, 32) == 32;
+	ssize_t n;
+
+	if (fd < 0)
+		return false;
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) ||
+	    (op = accept4(fd, NULL, NULL, SOCK_CLOEXEC)) < 0)
+		goto out;
+	n = send(op, bytes, len, MSG_NOSIGNAL);
+	if (n == (ssize_t)len) {
+		n = read(op, out, 32);
+		if (n == 32)
+			ok = true;
 	}
+	if (!ok && n >= 0)
+		errno = EIO;
+out:
+	saved_errno = errno;
 	if (op >= 0)
 		close(op);
-	if (fd >= 0)
-		close(fd);
+	close(fd);
+	errno = saved_errno;
 	return ok;
 }
 
 /* Android liblp LpMetadataGeometry. Check its self-described checksum and bounds. */
-static bool valid_geometry(const unsigned char *page, uint64_t disk)
+static const char *geometry_error(const unsigned char *page, uint64_t disk)
 {
 	unsigned char copy[GEOMETRY_SIZE], sum[32];
 	uint32_t size = le_cell(page + 4), max_size = le_cell(page + 40);
@@ -238,10 +320,12 @@ static bool valid_geometry(const unsigned char *page, uint64_t disk)
 	if (le_cell(page) != 0x616c4467 || size < 52 || size > sizeof(copy) ||
 	    !slots || max_size < 512 || max_size % 512 || block < 512 || (block & (block - 1)) ||
 	    disk <= 3 * GEOMETRY_SIZE || slots > (disk - 3 * GEOMETRY_SIZE) / 2 / max_size)
-		return false;
+		return "HEADER";
 	memcpy(copy, page, size);
 	memset(copy + 8, 0, 32);
-	return sha256(copy, size, sum) && !memcmp(sum, page + 8, 32);
+	if (!sha256(copy, size, sum))
+		return "HASH";
+	return memcmp(sum, page + 8, 32) ? "CHECKSUM" : NULL;
 }
 
 static bool read_super(const char *name, dev_t expect, unsigned int luns)
@@ -251,37 +335,66 @@ static bool read_super(const char *name, dev_t expect, unsigned int luns)
 	unsigned char sum[32];
 	struct stat st;
 	uint64_t disk = 0;
-	bool ok = false;
+	const char *op = "OPEN", *primary, *backup;
+	int fd, err = 0;
 	size_t done = 0;
 
 	snprintf(path, sizeof(path), "/dev/%s", name);
-	int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-	if (fd < 0)
-		return false;
-	if (fstat(fd, &st) || !S_ISBLK(st.st_mode) || st.st_rdev != expect ||
-	    ioctl(fd, BLKGETSIZE64, &disk) < 0 || disk < sizeof(bytes))
-		goto out;
+	fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	if (fd < 0) {
+		err = errno;
+		goto fail;
+	}
+	op = "FSTAT";
+	if (fstat(fd, &st)) {
+		err = errno;
+		goto fail;
+	}
+	op = "NODE_ID";
+	if (!S_ISBLK(st.st_mode) || st.st_rdev != expect)
+		goto fail;
+	op = "BLKGETSIZE64";
+	if (ioctl(fd, BLKGETSIZE64, &disk) < 0) {
+		err = errno;
+		goto fail;
+	}
+	op = "SHORT_DEVICE";
+	if (disk < sizeof(bytes))
+		goto fail;
 	while (done < sizeof(bytes)) {
 		ssize_t n = pread(fd, bytes + done, sizeof(bytes) - done, done);
 		if (n < 0 && errno == EINTR)
 			continue;
-		if (n <= 0)
-			goto out;
+		if (n <= 0) {
+			op = n < 0 ? "PREAD" : "EOF";
+			err = n < 0 ? errno : 0;
+			goto fail;
+		}
 		done += n;
 	}
-	if (!sha256(bytes, sizeof(bytes), sum))
-		goto out;
+	op = "SHA256";
+	if (!sha256(bytes, sizeof(bytes), sum)) {
+		err = errno;
+		goto fail;
+	}
 	for (size_t i = 0; i < sizeof(sum); i++)
 		snprintf(hex + 2 * i, 3, "%02x", sum[i]);
-	bool primary = valid_geometry(bytes + GEOMETRY_SIZE, disk);
-	bool backup = valid_geometry(bytes + 2 * GEOMETRY_SIZE, disk);
+	primary = geometry_error(bytes + GEOMETRY_SIZE, disk);
+	backup = geometry_error(bytes + 2 * GEOMETRY_SIZE, disk);
 	report("stage=READ block=%s dev=%u:%u luns=%u bytes=%zu size=%llu sha256=%s geometry=%u,%u",
 	       name, major(expect), minor(expect), luns, done, (unsigned long long)disk,
-	       hex, primary, backup);
-	ok = primary || backup;
-out:
+	       hex, !primary, !backup);
 	close(fd);
-	return ok;
+	if (primary && backup && screen_pipe >= 0)
+		report("stage=READ_ERROR op=GEOMETRY primary=%s backup=%s", primary, backup);
+	return !primary || !backup;
+fail:
+	if (fd >= 0)
+		close(fd);
+	if (screen_pipe >= 0)
+		report("stage=READ_ERROR op=%s block=%s dev=%u:%u bytes=%zu errno=%d",
+		       op, name, major(expect), minor(expect), done, err);
+	return false;
 }
 
 static void report_deferred(void)
@@ -406,6 +519,7 @@ static int run_probe(bool booted_as_init)
 		if (!find_host(virt, host, sizeof(host)))
 			stage = "HOST";
 		else if (!virt && !exact_stream(host)) {
+			report_screen_blocks(host);
 			report("result=FAIL reason=STREAM");
 			return 1;
 		} else if (!driver_bound(host, virt ? "ufshcd" : "ufshcd-qcom"))
@@ -414,12 +528,14 @@ static int run_probe(bool booted_as_init)
 			stage = "GROUP";
 		else if (strcmp(group, "DMA\n") && strcmp(group, "DMA-FQ\n")) {
 			group[strcspn(group, "\n")] = 0;
+			report_screen_blocks(host);
 			report("result=FAIL reason=DOMAIN type=%s", group);
 			return 1;
-		} else if (!storage_partition(host, part, sizeof(part), &luns, &devnum))
+		} else if (!storage_partition(host, part, sizeof(part), &luns, &devnum, NULL))
 			stage = luns ? "SUPER" : "LUN";
 		else {
 			group[strcspn(group, "\n")] = 0;
+			report_screen_blocks(host);
 			report("stage=ATTACHED driver=%s sid=%s domain=%s luns=%u",
 			       virt ? "ufshcd" : "ufshcd-qcom", virt ? "pci" : "0x60/0", group, luns);
 			if (!read_super(part, devnum, luns)) {
@@ -437,13 +553,200 @@ static int run_probe(bool booted_as_init)
 		}
 		sleep(1);
 	}
+	report_screen_blocks(!strcmp(stage, "HOST") ? "" : host);
 	report_deferred();
 	report("result=FAIL reason=TIMEOUT waiting=%s luns=%u", stage, luns);
 	return 1;
 }
 
+/* In the standalone profile PID 1 owns the console even if the reader hangs
+ * in the block layer, or cannot mount devtmpfs to open its own /dev/kmsg.
+ */
+#define SCREEN_REFRESH 12
+#define SCREEN_TIMEOUT (PROBE_SECONDS + 20)
+#define SCREEN_ROWS 10
+
+struct screen_view {
+	char rows[SCREEN_ROWS][512];
+	unsigned int count;
+	char result[512];
+};
+
+static void screen_line(const char *prefix, const char *text)
+{
+	char line[848];
+	int len, fd;
+	ssize_t written = -1;
+
+	len = snprintf(line, sizeof(line), "<4>%s%s\n", prefix, text);
+	if (len <= 3 || (size_t)len >= sizeof(line))
+		return;
+	fd = open("/dev/kmsg", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd >= 0) {
+		do {
+			written = write(fd, line, len);
+		} while (written < 0 && errno == EINTR);
+		close(fd);
+	}
+	if (written == len)
+		return;
+	fd = open("/dev/console", O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+	if (fd >= 0) {
+		(void)write(fd, line + 3, len - 3);
+		close(fd);
+	}
+}
+
+static void screen_record(struct screen_view *view, char *line)
+{
+	char *text;
+
+	line[strcspn(line, "\n")] = 0;
+	screen_line("", line);
+	text = strstr(line, " target=");
+	if (!text || !(text = strchr(text + 1, ' ')))
+		return;
+	text++;
+	if (!strncmp(text, "result=", 7)) {
+		snprintf(view->result, sizeof(view->result), "%s", text);
+		return;
+	}
+	/* A held screen needs only the most recent copy of a repeated WAIT. */
+	for (unsigned int i = 0; i < view->count; i++) {
+		if (!strcmp(view->rows[i], text)) {
+			memmove(view->rows + i, view->rows + i + 1,
+				(view->count - i - 1) * sizeof(view->rows[0]));
+			view->count--;
+			break;
+		}
+	}
+	if (view->count == SCREEN_ROWS) {
+		memmove(view->rows, view->rows + 1,
+			(SCREEN_ROWS - 1) * sizeof(view->rows[0]));
+		view->count--;
+	}
+	snprintf(view->rows[view->count++], sizeof(view->rows[0]), "%s", text);
+}
+
+static void screen_show(const struct screen_view *view)
+{
+	for (unsigned int i = 0; i < view->count; i++)
+		screen_line("MYRON UFS SCREEN ", view->rows[i]);
+	if (*view->result)
+		screen_line("MYRON UFS SCREEN ", view->result);
+}
+
+static int64_t monotonic_seconds(void)
+{
+	struct timespec now;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &now))
+		return -1;
+	return now.tv_sec;
+}
+
+static void screen_hold(void)
+{
+	struct screen_view view = { 0 };
+	struct pollfd input = { .fd = -1, .events = POLLIN };
+	int64_t start, next;
+	int channel[2], status;
+	pid_t child;
+
+	screen_line("MYRON UFS SCREEN: ", "read-only PID1 active");
+	/* One record per write, always below PIPE_BUF. O_DIRECT gives pipe
+	 * reads packet boundaries even when several records arrive at once.
+	 */
+	if (pipe2(channel, O_CLOEXEC | O_DIRECT)) {
+		snprintf(view.result, sizeof(view.result), "result=FAIL reason=PIPE errno=%d", errno);
+		goto hold;
+	}
+	child = fork();
+	if (child == 0) {
+		close(channel[0]);
+		screen_pipe = channel[1];
+		_exit(run_probe(false));
+	}
+	if (child < 0) {
+		snprintf(view.result, sizeof(view.result), "result=FAIL reason=FORK errno=%d", errno);
+		close(channel[0]);
+		close(channel[1]);
+		goto hold;
+	}
+	close(channel[1]);
+	input.fd = channel[0];
+	start = monotonic_seconds();
+	next = start + SCREEN_REFRESH;
+	for (;;) {
+		int64_t now = monotonic_seconds();
+		char line[768];
+		ssize_t n;
+		pid_t done;
+
+		if (start < 0 || now < 0 || now - start >= SCREEN_TIMEOUT) {
+			kill(child, SIGKILL);
+			strcpy(view.result, now < 0 || start < 0 ? "result=FAIL reason=CLOCK" :
+			       "result=FAIL reason=WATCHDOG");
+			break;
+		}
+		if (now >= next) {
+			screen_show(&view);
+			next = now + SCREEN_REFRESH;
+		}
+		if (poll(&input, 1, 1000) < 0) {
+			if (errno == EINTR)
+				continue;
+			snprintf(view.result, sizeof(view.result),
+				 "result=FAIL reason=POLL errno=%d", errno);
+			kill(child, SIGKILL);
+			break;
+		}
+		if (input.revents & POLLIN) {
+			n = read(input.fd, line, sizeof(line) - 1);
+			if (n > 0) {
+				line[n] = 0;
+				screen_record(&view, line);
+				continue; /* Drain every packet before accepting child exit. */
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+		}
+		/* EOF proves all records were drained, even across an exit race. */
+		if (!(input.revents & (POLLHUP | POLLERR)))
+			continue;
+		done = waitpid(child, &status, WNOHANG);
+		if (done == 0 || (done < 0 && errno == EINTR))
+			continue;
+		if (done < 0 || !WIFEXITED(status)) {
+			strcpy(view.result, "result=FAIL reason=CHILD_EXIT");
+		} else {
+			bool passed = !strcmp(view.result, "result=PHONE_PASS") ||
+				      !strcmp(view.result, "result=QEMU_PASS");
+			bool failed = !strncmp(view.result, "result=FAIL ", 12);
+
+			if (!(WEXITSTATUS(status) == 0 ? passed : failed))
+				snprintf(view.result, sizeof(view.result),
+					 "result=FAIL reason=CHILD_STATUS status=%d",
+					 WEXITSTATUS(status));
+		}
+		break;
+	}
+hold:
+	if (input.fd >= 0)
+		close(input.fd);
+	for (;;) {
+		screen_show(&view);
+		sleep(SCREEN_REFRESH);
+		/* A blocked reader may finish after the parent watchdog fired. */
+		while (waitpid(-1, NULL, WNOHANG) > 0)
+			;
+	}
+}
+
 int main(int argc, char **argv)
 {
+	if (getpid() == 1 && argc > 0 && !strcmp(argv[0], "/myron-ufs-screen-init"))
+		screen_hold();
 	if (getpid() != 1)
 		return (argc == 2 && !strcmp(argv[1], "--probe")) ? run_probe(false) : 2;
 	pid_t child = fork();
