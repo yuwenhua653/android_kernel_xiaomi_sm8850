@@ -65,6 +65,22 @@ values both at entry and through GOP. Each Android boot still depends on
 the loader leaving that layout and the display active. Once the kernel
 reaches the probe, look for `MYRON_UFS_V1` and its `result=` line.
 
+If the phone shows text and then goes black, merge
+`arch/arm64/configs/vendor/myron-screen-direct.config` as the last
+fragment, after `myron-screen-log.config`. Use the same diagnostic DTBO,
+vendor_boot and recovery. This profile keeps the firmware framebuffer
+boot console as the sole screen writer and skips the simpledrm driver.
+The recovery probe writes to `/dev/kmsg` and can report UFS results
+through this console. This profile is for reading the boot log on the
+panel, so a graphical recovery interface is not expected.
+
+On the first matching APSS SMMU probe, the driver prints
+`MYRON SMMU: before reset, pausing 60 seconds`. After the pause it
+continues with the normal firmware reserved-region setup and controller
+reset, then prints `MYRON SMMU: reset returned`. A visible second line
+confirms that Linux returned from that reset. Storage attachment and
+reading `super` occur later. Other devices can initialize during the pause.
+
 ## Observing a boot without pstore
 
 The recovery configuration enables the DRM log console. A registered KMS

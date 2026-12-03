@@ -2115,6 +2115,34 @@ static void arm_smmu_rmr_install_bypass_smr(struct arm_smmu_device *smmu)
 	iort_put_rmr_sids(dev_fwnode(smmu->dev), &rmr_list);
 }
 
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+static bool myron_screen_pause;
+module_param(myron_screen_pause, bool, 0400);
+MODULE_PARM_DESC(myron_screen_pause,
+		 "Pause once before the myron APSS SMMU boot handoff");
+
+static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
+{
+	static atomic_t used = ATOMIC_INIT(0);
+	struct device_node *fb;
+	bool active;
+
+	if (!myron_screen_pause || smmu->ioaddr != 0x15000000 ||
+	    !of_device_is_compatible(smmu->dev->of_node, "qcom,kaanapali-smmu-500"))
+		return false;
+
+	fb = of_get_compatible_child(of_chosen, "simple-framebuffer");
+	active = of_device_is_available(fb);
+	of_node_put(fb);
+	return active && atomic_cmpxchg(&used, 0, 1) == 0;
+}
+#else
+static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
+{
+	return false;
+}
+#endif
+
 static int arm_smmu_device_probe(struct platform_device *pdev)
 {
 	struct resource *res;
@@ -2122,6 +2150,7 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	int num_irqs, i, err;
 	u32 global_irqs, pmu_irqs;
+	bool screen_pause;
 	irqreturn_t (*global_fault)(int irq, void *dev);
 
 	smmu = devm_kzalloc(dev, sizeof(*smmu), GFP_KERNEL);
@@ -2223,10 +2252,19 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 
 	platform_set_drvdata(pdev, smmu);
 
+	/* The RMR setup already changes sCR0. Pause before either step. */
+	screen_pause = arm_smmu_myron_screen_pause(smmu);
+	if (screen_pause) {
+		dev_info(dev, "MYRON SMMU: before reset, pausing 60 seconds\n");
+		msleep(60000);
+	}
+
 	/* Check for RMRs and install bypass SMRs if any */
 	arm_smmu_rmr_install_bypass_smr(smmu);
 
 	arm_smmu_device_reset(smmu);
+	if (screen_pause)
+		dev_info(dev, "MYRON SMMU: reset returned\n");
 	arm_smmu_test_smr_masks(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,
