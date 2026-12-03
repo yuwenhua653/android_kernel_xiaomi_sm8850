@@ -90,6 +90,32 @@ returned. Loss of the display can hide that message. Other devices can
 initialize during the pause. Look for the recovery probe's
 `MYRON_UFS_V1` result to assess storage separately.
 
+### Testing the firmware display handoff
+
+On the myron handset, the pre-reset diagnostic reported
+`SID 800/802 slot=2 S2CR=TRANS CB=2 raw=0x2 CLIENTPD=0`. The paired
+device tree reserves a display IOVA window and a physical splash pool
+with the same base (0xfc800000) and length (0x02b00000). The chosen
+framebuffer occupies the first 0xbf0400 bytes of that pool.
+
+To test a Linux-owned mapping, merge
+`arch/arm64/configs/vendor/myron-screen-handoff.config` after the direct
+screen fragment. Use the same vendor_boot, dtbo and recovery images as the
+90-second test. The handoff profile retains the pause for comparison.
+It prepares a stage-1 table for the observed display stream and maps
+3057 pages (0xbf1000 bytes) for read-only, non-executable scanout. The last
+page contains 3072 bytes of alignment padding. The UFS controller uses a
+separate stream, 0x60.
+
+Read the pre-reset table status first. `CB2 scanout table ready` means
+that the kernel built and checked the table in memory. If the diagnostic
+prints `handoff stopped`, the APSS probe has stopped before the reset.
+`MYRON SMMU: reset returned` confirms that the reset routine completed.
+The following `post-reset S2CR` and `CB2.M` are register readbacks.
+The later display DMA attach message reports the stream register after
+attaching the display device. A UFS read requires the recovery probe's
+own result.
+
 ## Observing a boot without pstore
 
 The recovery configuration enables the DRM log console. A registered KMS

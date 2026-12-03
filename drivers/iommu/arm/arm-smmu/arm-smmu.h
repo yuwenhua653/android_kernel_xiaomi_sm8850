@@ -340,6 +340,9 @@ struct arm_smmu_device {
 
 	/* IOMMU core code handle */
 	struct iommu_device		iommu;
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+	struct myron_splash_domain	*myron_splash;
+#endif
 };
 
 enum arm_smmu_context_fmt {

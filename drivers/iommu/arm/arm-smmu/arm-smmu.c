@@ -53,6 +53,52 @@
 #define MSI_IOVA_BASE			0x8000000
 #define MSI_IOVA_LENGTH			0x100000
 
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+#define MYRON_SPLASH_BASE	0xfc800000UL
+#define MYRON_SPLASH_BYTES	0xbf0400UL
+#define MYRON_SPLASH_POOL	0x02b00000UL
+#define MYRON_SPLASH_LEN	ALIGN(MYRON_SPLASH_BYTES, SZ_4K)
+#define MYRON_DISPLAY_CB	2
+#define MYRON_DISPLAY_SLOT	2
+
+struct myron_splash_domain {
+	struct arm_smmu_domain domain;
+	struct device_node *master;
+};
+
+static bool myron_splash_map;
+module_param(myron_splash_map, bool, 0400);
+MODULE_PARM_DESC(myron_splash_map, "Map the myron diagnostic scanout read-only across SMMU reset");
+
+/* The boot table and a new display DMA domain both start out empty. */
+static int myron_map_scanout(struct io_pgtable_ops *ops)
+{
+	unsigned long addr = MYRON_SPLASH_BASE;
+	const unsigned long end = addr + MYRON_SPLASH_LEN;
+
+	while (addr < end) {
+		size_t mapped = 0;
+		int ret;
+
+		ret = ops->map_pages(ops, addr, addr, SZ_4K, (end - addr) / SZ_4K,
+				     IOMMU_READ | IOMMU_NOEXEC, GFP_KERNEL, &mapped);
+		if (ret)
+			return ret;
+		if (!mapped || mapped > end - addr || !IS_ALIGNED(mapped, SZ_4K))
+			return -EIO;
+		addr += mapped;
+	}
+	/* Check our own tables, including both guard pages, without issuing ATS. */
+	for (addr = MYRON_SPLASH_BASE; addr < end; addr += SZ_4K)
+		if (ops->iova_to_phys(ops, addr) != addr)
+			return -EIO;
+	if (ops->iova_to_phys(ops, MYRON_SPLASH_BASE - SZ_4K) ||
+	    ops->iova_to_phys(ops, end))
+		return -EIO;
+	return 0;
+}
+#endif
+
 static int force_stage;
 module_param(force_stage, int, S_IRUGO);
 MODULE_PARM_DESC(force_stage,
@@ -651,6 +697,11 @@ void arm_smmu_write_context_bank(struct arm_smmu_device *smmu, int idx)
 	/* SCTLR */
 	reg = ARM_SMMU_SCTLR_CFIE | ARM_SMMU_SCTLR_CFRE | ARM_SMMU_SCTLR_AFE |
 	      ARM_SMMU_SCTLR_TRE | ARM_SMMU_SCTLR_M;
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+	/* The immutable boot-only table has no IRQ owner. Fault recording stays on. */
+	if (smmu->myron_splash && cfg == &smmu->myron_splash->domain.cfg)
+		reg &= ~ARM_SMMU_SCTLR_CFIE;
+#endif
 	if (stage1)
 		reg |= ARM_SMMU_SCTLR_S1_ASIDPNE;
 	if (IS_ENABLED(CONFIG_CPU_BIG_ENDIAN))
@@ -828,6 +879,20 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		goto out_clear_smmu;
 	}
 
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+	/* Keep the stock reserved display IOVA occupied when its DMA domain attaches. */
+	if (smmu->myron_splash && dev->of_node == smmu->myron_splash->master &&
+	    iommu_is_dma_domain(domain)) {
+		if (fmt != ARM_64_LPAE_S1 || !(pgtbl_cfg.pgsize_bitmap & SZ_4K))
+			ret = -EOPNOTSUPP;
+		else
+			ret = myron_map_scanout(pgtbl_ops);
+		if (ret) {
+			free_io_pgtable_ops(pgtbl_ops);
+			goto out_clear_smmu;
+		}
+	}
+#endif
 	/* Update the domain's page sizes to reflect the page table format */
 	domain->pgsize_bitmap = pgtbl_cfg.pgsize_bitmap;
 
@@ -1207,6 +1272,15 @@ static int arm_smmu_attach_dev(struct iommu_domain *domain, struct device *dev)
 	/* Looks ok, so add the device to the domain */
 	arm_smmu_master_install_s2crs(cfg, S2CR_TYPE_TRANS,
 				      smmu_domain->cfg.cbndx, fwspec);
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+	if (smmu->myron_splash && dev->of_node == smmu->myron_splash->master &&
+	    iommu_is_dma_domain(domain)) {
+		u32 r = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(MYRON_DISPLAY_SLOT));
+
+		dev_info(dev, "MYRON display DMA attach: requested CB=%u, S2CR readback=%#x\n",
+			 smmu_domain->cfg.cbndx, r);
+	}
+#endif
 rpm_put:
 	arm_smmu_rpm_put(smmu);
 	return ret;
@@ -2207,27 +2281,187 @@ static void myron_log_display_routes(struct arm_smmu_device *smmu)
 	}
 }
 
-static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
+/* Match the diagnostic DT and the original display client's IOVA reservation. */
+static struct device_node *myron_scanout_master(struct arm_smmu_device *smmu)
+{
+	struct device_node *fb __free(device_node) =
+		of_get_compatible_child(of_chosen, "simple-framebuffer");
+	struct device_node *display __free(device_node) = of_parse_phandle(fb, "display", 0);
+	struct device_node *pool __free(device_node) =
+		of_find_node_by_path("/reserved-memory/splash_region");
+	struct device_node *master __free(device_node) =
+		of_find_node_by_path("/soc/qcom,smmu_sde_unsec_cb");
+	struct device_node *partition __free(device_node) =
+		of_parse_phandle(master, "memory-region", 0);
+	struct resource res;
+	u32 spec[3], handoff[2], maps[15], connector, width, height, stride;
+	const char *format, *label;
+
+	if ((!of_machine_is_compatible("qcom,canoe") && !of_machine_is_compatible("qcom,canoep")) ||
+	    !of_device_is_available(display) || !of_device_is_compatible(display, "qcom,sde-kms") ||
+	    of_address_to_resource(display, 0, &res) || res.start != 0x9800000 ||
+	    !of_device_is_available(fb) || !pool || !of_device_is_available(master) ||
+	    !of_device_is_compatible(master, "qcom,smmu_sde_unsec") ||
+	    of_address_to_resource(fb, 0, &res) || res.start != MYRON_SPLASH_BASE ||
+	    resource_size(&res) != MYRON_SPLASH_BYTES ||
+	    of_property_read_u32(fb, "width", &width) || width != 1200 ||
+	    of_property_read_u32(fb, "height", &height) || height != 2608 ||
+	    of_property_read_u32(fb, "stride", &stride) || stride != 4800 ||
+	    of_property_read_string(fb, "format", &format) || strcmp(format, "x8r8g8b8"))
+		return NULL;
+	if (!of_property_present(pool, "no-map") || of_property_present(pool, "reusable") ||
+	    of_property_read_string(pool, "label", &label) || strcmp(label, "cont_splash_region") ||
+	    of_address_to_resource(pool, 0, &res) || res.start != MYRON_SPLASH_BASE ||
+	    resource_size(&res) != MYRON_SPLASH_POOL)
+		return NULL;
+	if (!of_property_present(master, "qcom,iommu-earlymap") ||
+	    of_property_read_u32_index(display, "connectors", 1, &connector) ||
+	    connector != master->phandle ||
+	    of_property_count_u32_elems(smmu->dev->of_node, "qcom,handoff-smrs") != 2 ||
+	    of_property_read_u32_array(smmu->dev->of_node, "qcom,handoff-smrs", handoff, 2) ||
+	    handoff[0] != 0x800 || handoff[1] != 2 ||
+	    of_property_count_u32_elems(master, "iommus") != 3 ||
+	    of_property_read_u32_array(master, "iommus", spec, 3) ||
+	    spec[0] != smmu->dev->of_node->phandle || spec[1] != 0x800 || spec[2] != 2 ||
+	    !partition || of_property_present(partition, "reg") ||
+	    of_property_count_u32_elems(partition, "iommu-addresses") != ARRAY_SIZE(maps) ||
+	    of_property_read_u32_array(partition, "iommu-addresses", maps, ARRAY_SIZE(maps)))
+		return NULL;
+	/* This stock board uses two address and two size cells in each tuple. */
+	if (maps[5] != master->phandle || maps[6] || maps[7] != MYRON_SPLASH_BASE ||
+	    maps[8] || maps[9] != MYRON_SPLASH_POOL)
+		return NULL;
+	return of_node_get(master);
+}
+
+static int myron_prepare_splash(struct arm_smmu_device *smmu)
+{
+	struct device_node *master __free(device_node) = myron_scanout_master(smmu);
+	struct myron_splash_domain *splash;
+	struct io_pgtable_cfg cfg = {
+		.pgsize_bitmap = SZ_4K,
+		.ias = smmu->va_size,
+		.oas = smmu->ipa_size,
+		.coherent_walk = smmu->features & ARM_SMMU_FEAT_COHERENT_WALK,
+		.iommu_dev = smmu->dev,
+	};
+	struct arm_smmu_domain *d;
+	u32 scr0, route;
+	unsigned int i;
+	int ret;
+
+	if (!master)
+		return dev_err_probe(smmu->dev, -ENODEV, "MYRON display: board or splash DT mismatch\n");
+	if (!smmu->smrs || smmu->num_mapping_groups != 116 ||
+	    smmu->num_context_banks <= MYRON_DISPLAY_CB ||
+	    smmu->num_s2_context_banks > MYRON_DISPLAY_CB ||
+	    !(smmu->features & ARM_SMMU_FEAT_TRANS_S1) ||
+	    !(smmu->features & ARM_SMMU_FEAT_FMT_AARCH64_4K))
+		return dev_err_probe(smmu->dev, -ENODEV, "MYRON display: unsupported SMMU layout\n");
+	if (myron_display_slot(smmu, 0x800) != MYRON_DISPLAY_SLOT ||
+	    myron_display_slot(smmu, 0x802) != MYRON_DISPLAY_SLOT)
+		return dev_err_probe(smmu->dev, -ENODEV, "MYRON display: stream slot changed\n");
+	scr0 = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_sCR0);
+	/* Only adopt the exact pre-reset stream encoding seen on the handset. */
+	if (scr0 & (ARM_SMMU_sCR0_CLIENTPD | ARM_SMMU_sCR0_EXIDENABLE) ||
+	    arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(MYRON_DISPLAY_SLOT)) != MYRON_DISPLAY_CB)
+		return dev_err_probe(smmu->dev, -ENODEV, "MYRON display: firmware route changed\n");
+	for (i = 0; i < smmu->num_mapping_groups; ++i) {
+		if (!smmu->smrs[i].valid || i == MYRON_DISPLAY_SLOT)
+			continue;
+		route = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(i));
+		if (FIELD_GET(ARM_SMMU_S2CR_TYPE, route) == S2CR_TYPE_TRANS &&
+		    FIELD_GET(ARM_SMMU_S2CR_CBNDX, route) == MYRON_DISPLAY_CB)
+			return dev_err_probe(smmu->dev, -EBUSY, "MYRON display: CB2 shared by firmware\n");
+	}
+	if (test_bit(MYRON_DISPLAY_CB, smmu->context_map))
+		return dev_err_probe(smmu->dev, -EBUSY, "MYRON display: CB2 already allocated\n");
+
+	splash = devm_kzalloc(smmu->dev, sizeof(*splash), GFP_KERNEL);
+	if (!splash)
+		return -ENOMEM;
+	d = &splash->domain;
+	d->smmu = smmu;
+	d->stage = ARM_SMMU_DOMAIN_S1;
+	d->cfg.fmt = ARM_SMMU_CTX_FMT_AARCH64;
+	d->cfg.cbar = CBAR_TYPE_S1_TRANS_S2_BYPASS;
+	d->cfg.cbndx = MYRON_DISPLAY_CB;
+	d->cfg.asid = MYRON_DISPLAY_CB;
+	spin_lock_init(&d->cb_lock);
+	/* This table is immutable while live. Teardown drains the context first. */
+	d->pgtbl_ops = alloc_io_pgtable_ops(ARM_64_LPAE_S1, &cfg, NULL);
+	if (!d->pgtbl_ops)
+		return -ENOMEM;
+	ret = myron_map_scanout(d->pgtbl_ops);
+	if (ret) {
+		free_io_pgtable_ops(d->pgtbl_ops);
+		return dev_err_probe(smmu->dev, ret, "MYRON display: scanout table verification failed\n");
+	}
+	splash->master = of_node_get(master);
+	smmu->myron_splash = splash;
+	set_bit(MYRON_DISPLAY_CB, smmu->context_map);
+	smmu->s2crs[MYRON_DISPLAY_SLOT].type = S2CR_TYPE_TRANS;
+	smmu->s2crs[MYRON_DISPLAY_SLOT].privcfg = S2CR_PRIVCFG_DEFAULT;
+	smmu->s2crs[MYRON_DISPLAY_SLOT].cbndx = MYRON_DISPLAY_CB;
+	/* Stage only: the existing reset writes the new bank under CLIENTPD. */
+	arm_smmu_init_context_bank(d, &cfg);
+	dev_info(smmu->dev, "MYRON display: CB2 scanout table ready, 3057 pages RO/XN\n");
+	return 0;
+}
+
+/* Called with controller clocks enabled, before freeing any table memory. */
+static void myron_release_splash(struct arm_smmu_device *smmu)
+{
+	struct myron_splash_domain *splash = smmu->myron_splash;
+	struct arm_smmu_s2cr *s2cr;
+
+	if (!splash)
+		return;
+	s2cr = &smmu->s2crs[MYRON_DISPLAY_SLOT];
+	if (s2cr->type == S2CR_TYPE_TRANS && s2cr->cbndx == MYRON_DISPLAY_CB) {
+		s2cr->type = S2CR_TYPE_FAULT;
+		arm_smmu_write_s2cr(smmu, MYRON_DISPLAY_SLOT);
+	}
+	smmu->cbs[MYRON_DISPLAY_CB].cfg = NULL;
+	arm_smmu_write_context_bank(smmu, MYRON_DISPLAY_CB);
+	arm_smmu_tlb_inv_context_s1(&splash->domain);
+	free_io_pgtable_ops(splash->domain.pgtbl_ops);
+	clear_bit(MYRON_DISPLAY_CB, smmu->context_map);
+	of_node_put(splash->master);
+	smmu->myron_splash = NULL;
+}
+
+static int arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
 {
 	static atomic_t used = ATOMIC_INIT(0);
 	struct device_node *fb;
 	bool active;
 
-	if (!myron_screen_pause || smmu->ioaddr != 0x15000000 ||
+	if ((!myron_screen_pause && !myron_splash_map) || smmu->ioaddr != 0x15000000 ||
 	    !of_device_is_compatible(smmu->dev->of_node, "qcom,kaanapali-smmu-500"))
 		return false;
 
 	fb = of_get_compatible_child(of_chosen, "simple-framebuffer");
 	active = of_device_is_available(fb);
 	of_node_put(fb);
-	if (!active || atomic_cmpxchg(&used, 0, 1))
-		return false;
+	if (!active)
+		return myron_splash_map ? -ENODEV : 0;
+	if (!myron_splash_map && atomic_cmpxchg(&used, 0, 1))
+		return 0;
 
 	myron_log_display_routes(smmu);
+	if (myron_splash_map) {
+		int ret = myron_prepare_splash(smmu);
+
+		if (ret)
+			return ret;
+	}
 	return true;
 }
 #else
-static bool arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
+static void myron_release_splash(struct arm_smmu_device *smmu) {}
+
+static int arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
 {
 	return false;
 }
@@ -2238,9 +2472,8 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	struct resource *res;
 	struct arm_smmu_device *smmu;
 	struct device *dev = &pdev->dev;
-	int num_irqs, i, err;
+	int num_irqs, i, err, screen_pause;
 	u32 global_irqs, pmu_irqs;
-	bool screen_pause;
 	irqreturn_t (*global_fault)(int irq, void *dev);
 
 	smmu = devm_kzalloc(dev, sizeof(*smmu), GFP_KERNEL);
@@ -2344,6 +2577,11 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 
 	/* The RMR setup already changes sCR0. Pause before either step. */
 	screen_pause = arm_smmu_myron_screen_pause(smmu);
+	if (screen_pause < 0) {
+		dev_err(dev, "MYRON display: handoff stopped (%d), before reset\n", screen_pause);
+		clk_bulk_disable_unprepare(smmu->num_clks, smmu->clks);
+		return screen_pause;
+	}
 	if (screen_pause) {
 		dev_info(dev, "MYRON SMMU: before reset, pausing 90 seconds\n");
 		msleep(90000);
@@ -2355,17 +2593,29 @@ static int arm_smmu_device_probe(struct platform_device *pdev)
 	arm_smmu_device_reset(smmu);
 	if (screen_pause)
 		dev_info(dev, "MYRON SMMU: reset returned\n");
+#ifdef CONFIG_OF_SIMPLEFB_EARLYCON
+	if (smmu->myron_splash) {
+		u32 route = arm_smmu_gr0_read(smmu, ARM_SMMU_GR0_S2CR(MYRON_DISPLAY_SLOT));
+		u32 sctlr = arm_smmu_cb_read(smmu, MYRON_DISPLAY_CB, ARM_SMMU_CB_SCTLR);
+
+		dev_info(dev, "MYRON display: post-reset S2CR=%#x CB2.M=%u\n",
+			 route, !!(sctlr & ARM_SMMU_SCTLR_M));
+	}
+#endif
 	arm_smmu_test_smr_masks(smmu);
 
 	err = iommu_device_sysfs_add(&smmu->iommu, smmu->dev, NULL,
 				     "smmu.%pa", &smmu->ioaddr);
-	if (err)
+	if (err) {
+		myron_release_splash(smmu);
 		return dev_err_probe(dev, err, "Failed to register iommu in sysfs\n");
+	}
 
 	err = iommu_device_register(&smmu->iommu, &arm_smmu_ops,
 				    using_legacy_binding ? NULL : dev);
 	if (err) {
 		iommu_device_sysfs_remove(&smmu->iommu);
+		myron_release_splash(smmu);
 		return dev_err_probe(dev, err, "Failed to register iommu\n");
 	}
 
@@ -2394,6 +2644,7 @@ static void arm_smmu_device_shutdown(struct platform_device *pdev)
 	arm_smmu_rpm_get(smmu);
 	/* Turn the thing off */
 	arm_smmu_gr0_write(smmu, ARM_SMMU_GR0_sCR0, ARM_SMMU_sCR0_CLIENTPD);
+	myron_release_splash(smmu);
 	arm_smmu_rpm_put(smmu);
 
 	if (pm_runtime_enabled(smmu->dev))
