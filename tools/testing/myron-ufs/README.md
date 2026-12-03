@@ -161,7 +161,13 @@ controller through sysfs, independently of Android's by-name links.
 `result=PHONE_PASS` requires the expected host, stream and translated
 domain plus a verified 64 KiB read from the super partition. On a timeout,
 the waiting stage and any reported deferred-probe reason locate the next
-dependency to inspect. Restore the display handoff boot to resume the
+dependency to inspect. A physical `BIND` timeout also reports whether
+the expected host and PHY drivers are bound. The two `RAILS` rows list
+the eight distinct regulator supplies in the myron test DTs. A `yes`
+means the exact regulator name was registered in sysfs, a `no` means
+a complete class scan did not find it, and `?` means the scan was
+incomplete. Actual rail voltage and UFS link state require further checks.
+Restore the display handoff boot to resume the
 ordinary recovery test.
 
 ## Observing a boot without pstore

@@ -182,6 +182,65 @@ static bool driver_bound(const char *host, const char *expected)
 	return name && !strcmp(name + 1, expected);
 }
 
+/* These regulator-name values are the eight distinct suppliers referenced
+ * by the host and PHY across the eight myron test DTs. VCCQ and its proxy
+ * vote both reference pmh0110_d_l4. The class name proves registration only.
+ */
+static void report_screen_bind(const char *host)
+{
+	static const char *const names[] = {
+		"pmh0110_d_l3", "pmh0110_d_l1", "pmh0110_g_l4", "pmh0110_i_l3",
+		"pmh0101_l17", "pmh0110_d_l4", "pmh0110_f_s7", "pmh0110_g_l1",
+	};
+	const char *state[sizeof(names) / sizeof(names[0])] = {};
+	const char *phy = "/sys/bus/platform/devices/1d80000.ufsphy_mem";
+	const char *phy_state = "unseen";
+	const char *class = "/sys/class/regulator";
+	char path[PATH_MAX], name[128];
+	struct dirent *entry;
+	bool complete = true;
+	DIR *dir;
+
+	if (stringlist_has(phy, "of_node/compatible", "qcom,ufs-phy-qmp-v4-canoe"))
+		phy_state = driver_bound(phy, "ufs_qcom_phy_qmp_v4_canoe") ? "yes" : "no";
+	report("stage=BIND host_driver=%s phy_driver=%s",
+	       driver_bound(host, "ufshcd-qcom") ? "yes" : "no", phy_state);
+
+	dir = opendir(class);
+	if (!dir) {
+		report("stage=RAILS class_errno=%d", errno);
+		return;
+	}
+	for (;;) {
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno)
+				complete = false;
+			break;
+		}
+		if (strncmp(entry->d_name, "regulator.", 10))
+			continue;
+		if (snprintf(path, sizeof(path), "%s/%s", class, entry->d_name) >= (int)sizeof(path) ||
+		    read_attr(path, "name", name, sizeof(name)) <= 0) {
+			complete = false;
+			continue;
+		}
+		name[strcspn(name, "\n")] = 0;
+		for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+			if (!strcmp(name, names[i]))
+				state[i] = "yes";
+	}
+	closedir(dir);
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++)
+		if (!state[i])
+			state[i] = complete ? "no" : "?";
+	report("stage=RAILS phy qref:L3D=%s pll:L1D=%s analog:L4G=%s refgen:L3I=%s",
+	       state[0], state[1], state[2], state[3]);
+	report("stage=RAILS host vcc:L17B=%s vccq:L4D=%s parent:S7F=%s refclk:L1G=%s",
+	       state[4], state[5], state[6], state[7]);
+}
+
 struct block_inventory {
 	unsigned int partitions, uevent_errors;
 	int scan_errno;
@@ -555,6 +614,8 @@ static int run_probe(bool booted_as_init)
 	}
 	report_screen_blocks(!strcmp(stage, "HOST") ? "" : host);
 	report_deferred();
+	if (screen_pipe >= 0 && !virt && !strcmp(stage, "BIND"))
+		report_screen_bind(host);
 	report("result=FAIL reason=TIMEOUT waiting=%s luns=%u", stage, luns);
 	return 1;
 }

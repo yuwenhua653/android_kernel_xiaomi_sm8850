@@ -1977,6 +1977,30 @@ static void rpmh_release_boot_vote(void *data)
 	vreg->boot_supply = NULL;
 }
 
+static struct regulator *rpmh_get_boot_supply(struct rpmh_vreg *vreg,
+					      const char *name)
+{
+	struct device *dev = vreg->aggr_vreg->dev;
+	struct device_node *np = vreg->of_node;
+	struct device_node *target;
+	char prop[64];
+
+	if (snprintf(prop, sizeof(prop), "%s-supply", name) >= sizeof(prop))
+		return ERR_PTR(-ENAMETOOLONG);
+
+	/* Some bindings place the supply on the aggregate and the vote on its child. */
+	if (!of_property_present(np, prop))
+		np = dev_of_node(dev);
+
+	/* A lookup with no direct phandle can otherwise pick a sibling's supply. */
+	target = of_parse_phandle(np, prop, 0);
+	if (!target)
+		return ERR_PTR(-ENODEV);
+	of_node_put(target);
+
+	return of_regulator_get_optional(dev, np, name);
+}
+
 static int rpmh_take_boot_vote(struct rpmh_vreg *vreg)
 {
 	struct device *dev = vreg->aggr_vreg->dev;
@@ -1992,7 +2016,7 @@ static int rpmh_take_boot_vote(struct rpmh_vreg *vreg)
 		return 0;
 
 	of_property_read_string(np, "qcom,proxy-consumer-name", &name);
-	vreg->boot_supply = of_regulator_get_optional(dev, np, name);
+	vreg->boot_supply = rpmh_get_boot_supply(vreg, name);
 	if (IS_ERR(vreg->boot_supply))
 		return PTR_ERR(vreg->boot_supply);
 
