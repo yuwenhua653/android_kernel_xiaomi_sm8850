@@ -4,6 +4,7 @@
 import argparse
 from collections import defaultdict
 from pathlib import Path
+import re
 import struct
 import subprocess
 import tempfile
@@ -53,12 +54,20 @@ def references(blob):
     return {key: line.split() for key, line in zip(keys, lines)}
 
 
+def max_phandle(dts):
+    # dtc prints each phandle as a single hex cell, including unlabelled nodes.
+    cells = re.findall(rb"^\s*(?:linux,)?phandle = <(0x[0-9a-fA-F]+)>;$", dts, re.M)
+    return max((int(cell, 16) for cell in cells), default=0)
+
+
 def fold(board, usb, dest):
     old = children(board, "/")
     first = 1 + max(int(n.split("@")[1]) for n in old if n.startswith("fragment@"))
-    usb_fragments = [n for n in children(usb, "/") if n != "__fixups__"]
+    usb_root = children(usb, "/")
+    metadata = {"__fixups__", "__local_fixups__", "__symbols__"}
+    usb_fragments = [n for n in usb_root if n not in metadata]
     if not usb_fragments or any(not n.startswith("fragment@") for n in usb_fragments):
-        raise ValueError("expected fragments referencing existing providers only")
+        raise ValueError("expected USB overlay fragments")
     usb_refs = references(usb)
     old_refs = references(board)
     local = set(props(board, "/__symbols__"))
@@ -69,28 +78,43 @@ def fold(board, usb, dest):
             if key == "target" and off == "0" and path[1:] in usb_fragments:
                 owners[path[1:]] = run("fdtget", "-ts", board, "/__symbols__", symbol).decode().strip()
 
-    names = {}
+    names = {n: f"/fragment@{i}" for i, n in enumerate(usb_fragments, first)}
     extra = {}
     replaced = set()
+    source = run("dtc", "-qqq", "-I", "dtb", "-O", "dts", board)
+    board_max = max_phandle(source)
+    usb_handles = {}
 
-    def copy_node(path, destination, in_board):
-        data = subtree(extra, destination)
+    def destination(path):
+        fragment, _, rest = path[1:].partition("/")
+        if fragment not in owners:
+            return names[fragment] + ("/" + rest if rest else "")
+        if rest.split("/")[0] != "__overlay__":
+            raise ValueError(f"unexpected board-local path: {path}")
+        return owners[fragment] + rest[len("__overlay__"):]
+
+    def copy_node(path, dest_path, in_board):
+        data = subtree(extra, dest_path)
         for key in props(usb, path):
-            if key in ("phandle", "linux,phandle"):
-                raise ValueError("overlay defines a new phandle")
             data[key] = value(usb, path, key)
+            if key in ("phandle", "linux,phandle"):
+                handle, = struct.unpack(">I", data[key])
+                if not 0 < handle < 0xffffffff - board_max:
+                    raise ValueError(f"invalid USB phandle at {path}")
+                if usb_handles.setdefault(handle, path) != path:
+                    raise ValueError(f"duplicate USB phandle at {path}")
+                struct.pack_into(">I", data[key], 0, board_max + handle)
             if in_board:
-                replaced.add((destination, key))
+                replaced.add((dest_path, key))
         for n in children(usb, path):
-            copy_node(path + "/" + n, destination + "/" + n, in_board)
+            copy_node(path + "/" + n, dest_path + "/" + n, in_board)
 
     # Android libufdt resolves fragment targets against the original base's
     # phandle table. Edit nodes introduced by this board in their own fragment.
-    for i, name in enumerate(usb_fragments, first):
+    for name in usb_fragments:
         if name in owners:
             copy_node("/" + name + "/__overlay__", owners[name], True)
         else:
-            names[name] = f"/fragment@{i}"
             copy_node("/" + name, names[name], False)
 
     # Replacing a property also replaces its relocations, including entries
@@ -105,15 +129,9 @@ def fold(board, usb, dest):
     for symbol, entries in usb_refs.items():
         for entry in entries:
             path, key, position = entry.rsplit(":", 2)
-            fragment, _, rest = path[1:].partition("/")
-            if fragment in owners:
-                if not rest and key == "target":
-                    continue
-                if rest.split("/")[0] != "__overlay__":
-                    raise ValueError(f"unexpected board-local fixup: {entry}")
-                path = owners[fragment] + rest[len("__overlay__"):]
-            else:
-                path = names[fragment] + ("/" + rest if rest else "")
+            if path[1:] in owners and key == "target":
+                continue
+            path = destination(path)
             off = int(position)
             data = subtree(extra, path)[key]
             if off % 4 or data[off:off+4] != b"\xff" * 4:
@@ -131,20 +149,75 @@ def fold(board, usb, dest):
         key: b"".join(entry.encode() + b"\0" for entry in entries) or None
         for key, entries in refs.items() if entries != old_refs.get(key)
     }
+
+    # Relocate references between the USB fragments into the board's local
+    # phandle space. The bootloader will add the base DTB's delta at apply time.
+    def local_fixups(path):
+        node = "/__local_fixups__" + path
+        for key in props(usb, node):
+            dest_path = destination(path)
+            data = subtree(extra, dest_path)[key]
+            for off, in struct.iter_unpack(">I", value(usb, node, key)):
+                if off % 4 or off + 4 > len(data):
+                    raise ValueError(f"invalid local fixup at {path}:{key}:{off}")
+                handle, = struct.unpack_from(">I", data, off)
+                if handle not in usb_handles:
+                    raise ValueError(f"unknown local phandle at {path}:{key}:{off}")
+                struct.pack_into(">I", data, off, board_max + handle)
+                offsets[dest_path, key].append(off)
+        for child in children(usb, node):
+            local_fixups(path + "/" + child)
+
+    if "__local_fixups__" in usb_root:
+        local_fixups("")
+    if "__symbols__" in usb_root:
+        labels = {}
+        for key in props(usb, "/__symbols__"):
+            path = run("fdtget", "-ts", usb, "/__symbols__", key).decode().strip()
+            if key in local:
+                raise ValueError(f"duplicate board and USB symbol: {key}")
+            labels[key] = destination(path).encode() + b"\0"
+        extra["__symbols__"] = labels
     for (path, key), items in offsets.items():
-        subtree(extra, "/__local_fixups__" + path)[key] = struct.pack(f">{len(items)}I", *items)
+        subtree(extra, "/__local_fixups__" + path)[key] = struct.pack(f">{len(items)}I", *sorted(items))
 
     # A regular DTS assembly preserves all existing numeric phandles and fixups.
-    source = run("dtc", "-qqq", "-I", "dtb", "-O", "dts", board)
     source += ("/ {\n" + render(extra) + "\n};\n").encode()
     subprocess.run(["dtc", "-qqq", "-I", "dts", "-O", "dtb", "-o", dest, "-"],
                    input=source, check=True)
+    return board_max if usb_handles else 0
+
+
+def apply_reference(base, board, usb, reference, board_max):
+    if not board_max:
+        run("fdtoverlay", "-i", base, "-o", reference, board, usb)
+        return
+    applied = reference.with_name("board-applied")
+    run("fdtoverlay", "-i", base, "-o", applied, board)
+
+    def max_in(blob):
+        return max_phandle(run("dtc", "-qqq", "-I", "dtb", "-O", "dts", blob))
+
+    # Labelled fragment wrappers consume handles in the board overlay but do
+    # not survive application. Give libfdt the same allocation floor as the
+    # folded overlay so a full property-by-property comparison is meaningful.
+    floor = max_in(base) + board_max
+    pad = max_in(applied) < floor
+    marker = "/myron-verification-phandle"
+    if pad:
+        if marker[1:] in children(applied, "/"):
+            raise ValueError(f"verification path is already present: {marker}")
+        run("fdtput", "-c", applied, marker)
+        run("fdtput", "-tx", applied, marker, "phandle", f"{floor:x}")
+    run("fdtoverlay", "-i", applied, "-o", reference, usb)
+    if pad:
+        run("fdtput", "-r", reference, marker)
 
 
 def check_android_nodes(reference, android, index):
     paths = ["/soc/dwc3@a600000", "/soc/ufshc@1d84000", "/chosen/framebuffer@fc800000"]
     for label in ("usb0", "eusb2_phy0", "pmih010x_eusb2_repeater",
-                  "L4F", "L1D", "L15B", "L5B", "apps_smmu"):
+                  "L4F", "L1D", "L15B", "L5B", "apps_smmu", "dwc3_mem_region"):
         paths.append(run("fdtget", "-ts", reference, "/__symbols__", label).decode().strip())
     for path in paths:
         keys = sorted(props(reference, path))
@@ -167,7 +240,7 @@ def build(bases, table, usb, out, android_apply=None):
         d = Path(tmp)
         board, merged = d/"board", d/"merged"
         board.write_bytes(raw[pos:total])
-        fold(board, usb, merged)
+        board_max = fold(board, usb, merged)
         data = bases.read_bytes()
         for i in range(8):
             magic, size = struct.unpack_from(">II", data)
@@ -176,7 +249,7 @@ def build(bases, table, usb, out, android_apply=None):
             base = d/"base"
             base.write_bytes(data[:size])
             data = data[size:]
-            run("fdtoverlay", "-i", base, "-o", d/"reference", board, usb)
+            apply_reference(base, board, usb, d/"reference", board_max)
             run("fdtoverlay", "-i", base, "-o", d/"candidate", merged)
             def canonical(dtb):
                 return run("dtc", "-qqq", "-s", "-I", "dtb", "-O", "dts", dtb)
