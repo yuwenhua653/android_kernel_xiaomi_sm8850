@@ -286,6 +286,14 @@ config QCOM_INLINE_CRYPTO_ENGINE
 	tristate
 	select QCOM_SCM
 
+config QCOM_MYRON_BOOT_STATUS
+	bool "Show Android startup state on the myron boot console"
+	depends on ARCH_QCOM && OF && TRACEPOINTS && BOOT_CONFIG && PRINTK
+	help
+	  Sample mount and service state during an Android bring-up boot on
+	  Canoe. The output goes to the existing kernel consoles. Enable this
+	  on a diagnostic build when userspace ADB is unavailable.
+
 config QCOM_PBS
 	tristate "PBS trigger support for Qualcomm Technologies, Inc. PMICS"
 	depends on SPMI

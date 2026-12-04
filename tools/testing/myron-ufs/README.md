@@ -392,6 +392,22 @@ suffix and `sys.boot_completed` for the same boot. The expected kernel
 release is `6.18.32-myron-android`. To return to the tested recovery,
 restore the v8 boot image to the same slot and request a recovery boot.
 
+For a normal boot with no working ADB transport, append
+`arch/arm64/configs/vendor/myron-android-status.config` to the fragment
+list above. On Canoe, `MYRON BOOT` reports the filesystems visible to
+PID 1 and checks the vendor and ODM manifest paths against the roots of
+init and servicemanager. A file result of 0 means the path resolved during
+the kernel check. Negative numbers are lookup errors. A selected SKU
+result of -61 means the bootconfig value was unavailable. Userspace still
+parses the XML and applies its own access checks.
+
+`SVC` gives the successful exec count and live PID of the latest instance
+for each named service. A zero PID after an exec means that instance
+exited. Service registration with Binder is a separate event. `ERROR`
+repeats the first matching linker, init or modern VINTF error retained
+from the kernel log in each group. Sampling starts after eight seconds
+and repeats at twelve-second intervals for 24 samples.
+
 ## Reproduce the virtual UFS regression
 
 Run these tests on Linux with a QEMU build that includes the PCI UFS controller and SMMUv3. The tested version is 10.0.13.
