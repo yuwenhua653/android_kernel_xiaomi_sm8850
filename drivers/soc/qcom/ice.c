@@ -59,6 +59,9 @@ union crypto_cfg {
 /* QCOM ICE HWKM (Hardware Key Manager) registers */
 
 #define HWKM_OFFSET				0x8000
+#define QCOM_ICE_REG_HWKM_VERSION		(HWKM_OFFSET + 0x0000)
+#define QCOM_HWKM_VERSION_2_0			0x02000000
+#define QCOM_HWKM_VERSION_2_1			0x02010000
 
 #define QCOM_ICE_REG_HWKM_TZ_KM_CTL		(HWKM_OFFSET + 0x1000)
 #define QCOM_ICE_HWKM_DISABLE_CRC_CHECKS_VAL	(BIT(1) | BIT(2))
@@ -96,6 +99,8 @@ struct qcom_ice {
 
 	struct clk *core_clk;
 	bool use_hwkm;
+	/* Android wrappedkey_v0 obtains ephemeral storage keys from KeyMint. */
+	bool keymint_wrapped;
 	bool hwkm_init_complete;
 };
 
@@ -143,13 +148,17 @@ static bool qcom_ice_check_supported(struct qcom_ice *ice)
 	 */
 	if ((major >= 4 ||
 	     (major == 3 && (minor >= 3 || (minor == 2 && step >= 1)))) &&
-	    qcom_scm_has_wrapped_key_support()) {
-		if (qcom_ice_use_wrapped_keys) {
-			dev_info(dev, "Using HWKM. Supporting wrapped keys only.\n");
+	    (ice->keymint_wrapped || qcom_scm_has_wrapped_key_support())) {
+		if (ice->keymint_wrapped || qcom_ice_use_wrapped_keys) {
+			dev_info(dev, "Using HWKM with %s wrapped keys\n",
+				 ice->keymint_wrapped ? "KeyMint" : "blk-crypto");
 			ice->use_hwkm = true;
 		} else {
 			dev_info(dev, "Not using HWKM. Supporting raw keys only.\n");
 		}
+	} else if (ice->keymint_wrapped) {
+		dev_warn(dev, "Canoe wrapped keys require HWKM v2\n");
+		return false;
 	} else if (qcom_ice_use_wrapped_keys) {
 		dev_warn(dev, "A supported HWKM is not present. Ignoring qcom_ice.use_wrapped_keys=1.\n");
 	} else {
@@ -203,6 +212,8 @@ static int qcom_ice_wait_bist_status(struct qcom_ice *ice)
 				 regval, !(regval & QCOM_ICE_BIST_STATUS_MASK),
 				 50, 5000);
 	if (err) {
+		if (ice->keymint_wrapped)
+			ice->hwkm_init_complete = false;
 		dev_err(ice->dev, "Timed out waiting for ICE self-test to complete\n");
 		return err;
 	}
@@ -215,6 +226,10 @@ static int qcom_ice_wait_bist_status(struct qcom_ice *ice)
 	     QCOM_ICE_HWKM_CRYPTO_BIST_DONE_V2 |
 	     QCOM_ICE_HWKM_BIST_DONE_V2)) {
 		dev_err(ice->dev, "HWKM self-test error!\n");
+		if (ice->keymint_wrapped) {
+			ice->hwkm_init_complete = false;
+			return -EIO;
+		}
 		/*
 		 * Too late to revoke use_hwkm here, as it was already
 		 * propagated up the stack into the crypto capabilities.
@@ -303,6 +318,14 @@ EXPORT_SYMBOL_GPL(qcom_ice_suspend);
 
 static unsigned int translate_hwkm_slot(struct qcom_ice *ice, unsigned int slot)
 {
+	u32 version;
+
+	if (ice->keymint_wrapped) {
+		version = qcom_ice_readl(ice, QCOM_ICE_REG_HWKM_VERSION);
+		/* HWKM 2.0 reserves its first ten slots. */
+		if (version >= QCOM_HWKM_VERSION_2_0 && version < QCOM_HWKM_VERSION_2_1)
+			return slot * 2 + 10;
+	}
 	return slot * 2;
 }
 
@@ -330,8 +353,12 @@ static int qcom_ice_program_wrapped_key(struct qcom_ice *ice, unsigned int slot,
 	qcom_ice_writel(ice, 0x0, QCOM_ICE_REG_CRYPTOCFG(slot));
 
 	/* Call into TrustZone to program the wrapped key using HWKM. */
-	err = qcom_scm_ice_set_key(translate_hwkm_slot(ice, slot), bkey->bytes,
-				   bkey->size, cfg.capidx, cfg.dusize);
+	if (ice->keymint_wrapped)
+		err = qcom_scm_ice_set_key_v0(translate_hwkm_slot(ice, slot),
+					      bkey->bytes, bkey->size);
+	else
+		err = qcom_scm_ice_set_key(translate_hwkm_slot(ice, slot), bkey->bytes,
+					   bkey->size, cfg.capidx, cfg.dusize);
 	if (err) {
 		dev_err_ratelimited(dev,
 				    "qcom_scm_ice_set_key failed; err=%d, slot=%u\n",
@@ -394,6 +421,12 @@ EXPORT_SYMBOL_GPL(qcom_ice_program_key);
 
 int qcom_ice_evict_key(struct qcom_ice *ice, int slot)
 {
+	if (ice->keymint_wrapped) {
+		/* Reset clears the HWKM table before the host starts evicting keys. */
+		if (!ice->hwkm_init_complete)
+			return 0;
+		return qcom_scm_ice_clear_key_v0(translate_hwkm_slot(ice, slot));
+	}
 	if (ice->hwkm_init_complete)
 		slot = translate_hwkm_slot(ice, slot);
 	return qcom_scm_ice_invalidate_key(slot);
@@ -456,6 +489,9 @@ int qcom_ice_generate_key(struct qcom_ice *ice,
 {
 	int err;
 
+	if (ice->keymint_wrapped)
+		return -EOPNOTSUPP;
+
 	err = qcom_scm_generate_ice_key(lt_key, QCOM_ICE_HWKM_WRAPPED_KEY_SIZE);
 	if (err)
 		return err;
@@ -481,6 +517,9 @@ int qcom_ice_prepare_key(struct qcom_ice *ice,
 			 u8 eph_key[BLK_CRYPTO_MAX_HW_WRAPPED_KEY_SIZE])
 {
 	int err;
+
+	if (ice->keymint_wrapped)
+		return -EOPNOTSUPP;
 
 	err = qcom_scm_prepare_ice_key(lt_key, lt_key_size,
 				       eph_key, QCOM_ICE_HWKM_WRAPPED_KEY_SIZE);
@@ -510,6 +549,9 @@ int qcom_ice_import_key(struct qcom_ice *ice,
 {
 	int err;
 
+	if (ice->keymint_wrapped)
+		return -EOPNOTSUPP;
+
 	err = qcom_scm_import_ice_key(raw_key, raw_key_size,
 				      lt_key, QCOM_ICE_HWKM_WRAPPED_KEY_SIZE);
 	if (err)
@@ -523,12 +565,17 @@ static struct qcom_ice *qcom_ice_create(struct device *dev,
 					void __iomem *base)
 {
 	struct qcom_ice *engine;
+	bool keymint_wrapped;
 
 	if (!qcom_scm_is_available())
 		return ERR_PTR(-EPROBE_DEFER);
 
-	if (!qcom_scm_ice_available()) {
-		dev_warn(dev, "ICE SCM interface not found\n");
+	keymint_wrapped = qcom_ice_use_wrapped_keys &&
+			of_device_is_compatible(dev->of_node, "qcom,canoe-ufshc") &&
+			of_property_read_bool(dev->of_node, "qcom,ice-use-hwkm");
+	if (keymint_wrapped ? !qcom_scm_ice_v0_available() : !qcom_scm_ice_available()) {
+		dev_warn(dev, "%s SCM interface not found\n",
+			 keymint_wrapped ? "KeyMint wrapped-key ICE" : "ICE");
 		return NULL;
 	}
 
@@ -538,6 +585,7 @@ static struct qcom_ice *qcom_ice_create(struct device *dev,
 
 	engine->dev = dev;
 	engine->base = base;
+	engine->keymint_wrapped = keymint_wrapped;
 
 	/*
 	 * Legacy DT binding uses different clk names for each consumer,

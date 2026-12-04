@@ -248,7 +248,7 @@ static void sample(struct work_struct *work)
 		put_task_struct(task);
 	}
 
-	pr_notice("V12 sample=%u bootconfig_vendor_sku=%s odm_sku=%s\n",
+	pr_notice("V13 sample=%u bootconfig_vendor_sku=%s odm_sku=%s\n",
 		  ++samples, vendor_sku[0] ? vendor_sku : "-",
 		  odm_sku[0] ? odm_sku : "-");
 	show_paths(sm);

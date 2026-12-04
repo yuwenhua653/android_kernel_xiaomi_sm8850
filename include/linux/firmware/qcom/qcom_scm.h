@@ -105,6 +105,9 @@ bool qcom_scm_ice_available(void);
 int qcom_scm_ice_invalidate_key(u32 index);
 int qcom_scm_ice_set_key(u32 index, const u8 *key, u32 key_size,
 			 enum qcom_scm_ice_cipher cipher, u32 data_unit_size);
+bool qcom_scm_ice_v0_available(void);
+int qcom_scm_ice_set_key_v0(u32 index, const u8 *key, u32 key_size);
+int qcom_scm_ice_clear_key_v0(u32 index);
 bool qcom_scm_has_wrapped_key_support(void);
 int qcom_scm_derive_sw_secret(const u8 *eph_key, size_t eph_key_size,
 			      u8 *sw_secret, size_t sw_secret_size);

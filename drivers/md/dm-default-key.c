@@ -36,6 +36,7 @@ static const struct dm_default_key_cipher {
  * @sector_size: crypto sector size in bytes (usually 4096)
  * @sector_bits: log2(sector_size)
  * @key: the encryption key to use
+ * @key_started: blk-crypto accepted the key on the underlying device
  * @max_dun: the maximum DUN that may be used (computed from other params)
  */
 struct default_key_c {
@@ -47,6 +48,7 @@ struct default_key_c {
 	unsigned int sector_bits;
 	struct blk_crypto_key key;
 	enum blk_crypto_key_type key_type;
+	bool key_started;
 	u64 max_dun;
 };
 
@@ -68,7 +70,7 @@ static void default_key_dtr(struct dm_target *ti)
 	struct blk_crypto_key *blk_key = &dkc->key;
 
 	if (dkc->dev) {
-		if (blk_key->size > 0)
+		if (dkc->key_started)
 			blk_crypto_evict_key(dkc->dev->bdev, blk_key);
 		dm_put_device(ti, dkc->dev);
 	}
@@ -263,6 +265,7 @@ static int default_key_ctr(struct dm_target *ti, unsigned int argc, char **argv)
 		ti->error = "Error starting to use blk-crypto";
 		goto bad;
 	}
+	dkc->key_started = true;
 
 	ti->num_flush_bios = 1;
 	ti->flush_bypasses_map = true;
