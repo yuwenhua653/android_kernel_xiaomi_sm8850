@@ -247,12 +247,33 @@ static void report_screen_bind(const char *host)
 struct bind_log {
 	unsigned int attempts, count;
 	long long first_seq;
-	bool overrun, returned;
+	bool overrun, returned, usb;
 	int rc, step_rc;
 	char step[48];
 	char clock_error[144];
 	char errors[4][176];
 };
+
+static bool usb_component(const char *name)
+{
+	return strstr(name, "a600000.dwc3") || strstr(name, "88e3000.hsphy") ||
+	       strstr(name, "eusb2-repeater");
+}
+
+static void remember_error(struct bind_log *log, const char *msg)
+{
+	/* Keep the first three distinct messages and the latest one. */
+	char text[sizeof(log->errors[0])];
+	snprintf(text, sizeof(text), "%.*s", (int)sizeof(text) - 1, msg);
+	for (char *p = text; *p; p++)
+		if (!isalnum((unsigned char)*p) && !strchr(".,:/+-", *p))
+			*p = '_';
+	for (unsigned int i = 0; i < log->count; i++)
+		if (!strcmp(log->errors[i], text))
+			return;
+	unsigned int slot = log->count < 4 ? log->count++ : 3;
+	strcpy(log->errors[slot], text);
+}
 
 static void bind_record(struct bind_log *log, char *record)
 {
@@ -272,6 +293,12 @@ static void bind_record(struct bind_log *log, char *record)
 	/* Userspace uses LOG_USER. The probes and screen also write to kmsg. */
 	if (priority > 7)
 		return;
+	if (log->usb) {
+		if (priority <= 4 && usb_component(msg) && !strstr(msg, "sync_state() pending") &&
+		    !strstr(msg, "Fixed dependency cycle"))
+			remember_error(log, msg);
+		return;
+	}
 	/* GCC reports independently of the host device. Keep only a vote
 	 * failure logged during this probe attempt.
 	 */
@@ -321,22 +348,12 @@ static void bind_record(struct bind_log *log, char *record)
 		}
 	}
 
-	/* Keep the first three distinct messages and the latest one. */
-	char text[sizeof(log->errors[0])];
-	snprintf(text, sizeof(text), "%.*s", (int)sizeof(text) - 1, msg);
-	for (char *p = text; *p; p++)
-		if (!isalnum((unsigned char)*p) && !strchr(".,:/+-", *p))
-			*p = '_';
-	for (unsigned int i = 0; i < log->count; i++)
-		if (!strcmp(log->errors[i], text))
-			return;
-	unsigned int slot = log->count < 4 ? log->count++ : 3;
-	strcpy(log->errors[slot], text);
+	remember_error(log, msg);
 }
 
-static void report_host_log(void)
+static void report_driver_log(bool usb)
 {
-	struct bind_log log = { .first_seq = -1 };
+	struct bind_log log = { .first_seq = -1, .usb = usb };
 	char buf[32768], tracer[8], rc[20] = "unknown", step_rc[20] = "unknown";
 	int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
 	int err = fd < 0 ? errno : 0;
@@ -364,6 +381,12 @@ static void report_host_log(void)
 		}
 		close(fd);
 	}
+	if (usb) {
+		report("stage=USB_KMSG stored=%u overrun=%u read_errno=%d", log.count, log.overrun, err);
+		for (unsigned int i = 0; i < log.count; i++)
+			report("stage=USB_ERR msg=%s", log.errors[i]);
+		return;
+	}
 	if (read_attr("/sys/module/ufs_qcom/parameters", "trace_canoe_probe",
 		      tracer, sizeof(tracer)) <= 0)
 		strcpy(tracer, "?");
@@ -382,7 +405,7 @@ static void report_host_log(void)
 		report("stage=KERR msg=%s", log.errors[i]);
 }
 
-static const char *clock_attr(const char *dir, const char *attr, char *buf, size_t size)
+static const char *sysfs_attr(const char *dir, const char *attr, char *buf, size_t size)
 {
 	if (read_attr(dir, attr, buf, size) <= 0)
 		return "?";
@@ -405,9 +428,9 @@ static void report_ufs_clocks(void)
 			continue;
 		seen++;
 		report("stage=CLOCK name=%s hz=%s parent=%s protected=%s", names[i],
-		       clock_attr(path, "clk_rate", hz, sizeof(hz)),
-		       clock_attr(path, "clk_parent", parent, sizeof(parent)),
-		       clock_attr(path, "clk_protect_count", protected, sizeof(protected)));
+		       sysfs_attr(path, "clk_rate", hz, sizeof(hz)),
+		       sysfs_attr(path, "clk_parent", parent, sizeof(parent)),
+		       sysfs_attr(path, "clk_protect_count", protected, sizeof(protected)));
 	}
 	if (!seen)
 		report("stage=CLOCK available=0");
@@ -681,7 +704,7 @@ fail:
 	return false;
 }
 
-static void report_deferred(void)
+static void report_deferred(bool usb)
 {
 	static const char *const address[] = { "1d84000", "1d80000", "15000000", "18920000" };
 	static const char *const component[] = { "ufs", "phy", "smmu", "rpmh" };
@@ -712,6 +735,13 @@ static void report_deferred(void)
 		for (char *p = why; *p; p++)
 			if (!isalnum((unsigned char)*p) && !strchr(".,:/+-", *p))
 				*p = '_';
+		if (usb) {
+			if (usb_component(line)) {
+				matches++;
+				report("stage=USB_DEFERRED device=%s reason=%s", line, *why ? why : "unknown");
+			}
+			continue;
+		}
 		for (size_t i = 0; i < sizeof(address) / sizeof(address[0]); i++)
 			if (!strncmp(line, address[i], strlen(address[i])) && line[strlen(address[i])] == '.') {
 				matches++;
@@ -719,7 +749,8 @@ static void report_deferred(void)
 			}
 	}
 	if (screen_pipe >= 0)
-		report("stage=DEFERRED_SCAN matched=%u read_error=%u", matches, !!ferror(f));
+		report("stage=%s matched=%u read_error=%u", usb ? "USB_DEFERRED_SCAN" : "DEFERRED_SCAN",
+		       matches, !!ferror(f));
 	fclose(f);
 }
 
@@ -772,7 +803,47 @@ static void request_bootloader(void)
 	fprintf(stderr, "myron-ufs: no bound reboot-reason provider\n");
 }
 
-static int run_probe(bool booted_as_init)
+static void report_recovery_usb(void)
+{
+	const char *core = "/sys/bus/platform/devices/a600000.dwc3";
+	const char *hsphy = "/sys/bus/platform/devices/88e3000.hsphy";
+	const char *udc = "/sys/class/udc/a600000.dwc3";
+	char group[32], state[48];
+	bool registered = access(udc, F_OK) == 0;
+	DIR *dir;
+	struct dirent *e;
+	const char *repeater = "unseen";
+
+	dir = opendir("/sys/bus/platform/devices");
+	if (dir) {
+		while ((e = readdir(dir))) {
+			char path[PATH_MAX];
+
+			snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s", e->d_name);
+			if (!stringlist_has(path, "of_node/compatible", "qcom,pm8550b-eusb2-repeater"))
+				continue;
+			repeater = driver_bound(path, "qcom-eusb2-repeater") ? "bound" : "unbound";
+			break;
+		}
+		closedir(dir);
+	}
+	const char *us = sysfs_attr(udc, "state", state, sizeof(state));
+	for (char *p = state; us == state && *p; p++)
+		if (*p == ' ')
+			*p = '_';
+	report("stage=USB_CORE node=a600000.dwc3 driver=%s domain=%s udc=%s state=%s",
+	       driver_bound(core, "dwc3-qcom") ? "bound" : "unbound",
+	       sysfs_attr(core, "iommu_group/type", group, sizeof(group)),
+	       registered ? "present" : "absent", us);
+	report("stage=USB_PHY m31=%s repeater=%s",
+	       driver_bound(hsphy, "qcom-m31eusb2-phy") ? "bound" : "unbound", repeater);
+	if (!registered) {
+		report_deferred(true);
+		report_driver_log(true);
+	}
+}
+
+static int run_probe(bool booted_as_init, bool recovery_usb)
 {
 	char host[PATH_MAX] = "", group[32], part[NAME_MAX + 1] = "";
 	struct utsname uts;
@@ -837,6 +908,8 @@ static int run_probe(bool booted_as_init)
 				report("result=FAIL reason=READ_OR_GEOMETRY");
 				return 1;
 			}
+			if (recovery_usb && !virt)
+				report_recovery_usb();
 			report("result=%s", virt ? "QEMU_PASS" : "PHONE_PASS");
 			if (booted_as_init && !virt && recovery_flag("/myron-ufs-return-to-bootloader"))
 				request_bootloader();
@@ -849,13 +922,13 @@ static int run_probe(bool booted_as_init)
 		sleep(1);
 	}
 	report_screen_blocks(!strcmp(stage, "HOST") ? "" : host);
-	report_deferred();
+	report_deferred(false);
 	if (screen_pipe >= 0 && !virt && strcmp(stage, "HOST")) {
 		report_screen_bind(host);
 		if (!strcmp(stage, "BIND"))
 			report_host_suppliers(host);
 		report_ufs_clocks();
-		report_host_log();
+		report_driver_log(false);
 	}
 	report("result=FAIL reason=TIMEOUT waiting=%s luns=%u", stage, luns);
 	return 1;
@@ -872,6 +945,7 @@ struct screen_view {
 	char rows[SCREEN_ROWS][512];
 	unsigned int count;
 	char result[512];
+	bool usb_absent;
 };
 
 static void screen_line(const char *prefix, const char *text)
@@ -909,6 +983,8 @@ static void screen_record(struct screen_view *view, char *line)
 	if (!text || !(text = strchr(text + 1, ' ')))
 		return;
 	text++;
+	if (!strncmp(text, "stage=USB_CORE ", 15))
+		view->usb_absent = strstr(text, " udc=absent ") != NULL;
 	if (!strncmp(text, "result=", 7)) {
 		snprintf(view->result, sizeof(view->result), "%s", text);
 		return;
@@ -947,7 +1023,7 @@ static int64_t monotonic_seconds(void)
 	return now.tv_sec;
 }
 
-static void screen_hold(void)
+static void screen_hold(bool handoff)
 {
 	struct screen_view view = { 0 };
 	struct pollfd input = { .fd = -1, .events = POLLIN };
@@ -955,7 +1031,8 @@ static void screen_hold(void)
 	int channel[2], status;
 	pid_t child;
 
-	screen_line("MYRON UFS SCREEN: ", "read-only PID1 active (core-clk v3)");
+	screen_line("MYRON UFS SCREEN: ", handoff ? "read-only preflight (recovery-usb v4)" :
+		    "read-only PID1 active (core-clk v3)");
 	/* One record per write, always below PIPE_BUF. O_DIRECT gives pipe
 	 * reads packet boundaries even when several records arrive at once.
 	 */
@@ -967,7 +1044,7 @@ static void screen_hold(void)
 	if (child == 0) {
 		close(channel[0]);
 		screen_pipe = channel[1];
-		_exit(run_probe(false));
+		_exit(run_probe(false, handoff));
 	}
 	if (child < 0) {
 		snprintf(view.result, sizeof(view.result), "result=FAIL reason=FORK errno=%d", errno);
@@ -1036,6 +1113,28 @@ static void screen_hold(void)
 hold:
 	if (input.fd >= 0)
 		close(input.fd);
+	if (handoff && (!strcmp(view.result, "result=PHONE_PASS") ||
+			!strcmp(view.result, "result=QEMU_PASS"))) {
+		char *const init_argv[] = { "/init", NULL };
+
+		screen_show(&view);
+		if (access("/system/bin/recovery", X_OK) == 0 &&
+		    access("/system/bin/init", X_OK) == 0) {
+			if (view.usb_absent) {
+				for (int i = 0; i < 5; i++) {
+					screen_line("MYRON RECOVERY ", "stage=USB_REPORT hold_seconds=60");
+					sleep(SCREEN_REFRESH);
+					screen_show(&view);
+				}
+			}
+			screen_line("MYRON RECOVERY ", "stage=EXEC_INIT");
+			execv("/system/bin/init", init_argv);
+			snprintf(view.result, sizeof(view.result),
+				 "result=FAIL reason=RECOVERY_EXEC errno=%d", errno);
+		} else {
+			strcpy(view.result, "result=FAIL reason=RECOVERY_RAMDISK");
+		}
+	}
 	for (;;) {
 		screen_show(&view);
 		sleep(SCREEN_REFRESH);
@@ -1048,12 +1147,14 @@ hold:
 int main(int argc, char **argv)
 {
 	if (getpid() == 1 && argc > 0 && !strcmp(argv[0], "/myron-ufs-screen-init"))
-		screen_hold();
+		screen_hold(false);
+	if (getpid() == 1 && argc > 0 && !strcmp(argv[0], "/myron-recovery-init"))
+		screen_hold(true);
 	if (getpid() != 1)
-		return (argc == 2 && !strcmp(argv[1], "--probe")) ? run_probe(false) : 2;
+		return (argc == 2 && !strcmp(argv[1], "--probe")) ? run_probe(false, false) : 2;
 	pid_t child = fork();
 	if (child == 0)
-		_exit(run_probe(true));
+		_exit(run_probe(true, false));
 	if (child > 0) {
 		int status;
 		int timeout = PROBE_SECONDS + REBOOT_PROVIDER_SECONDS + RETURN_DELAY_SECONDS + 20;

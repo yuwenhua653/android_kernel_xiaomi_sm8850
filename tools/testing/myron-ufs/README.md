@@ -2,6 +2,58 @@
 
 The recovery kernel builds the Canoe UFS host, PHY, clocks, regulators, interconnects, SMMU and inline crypto engine into the arm64 Image. The storage test runs before the original Evolution X recovery init. It is intended for the Redmi K90 Pro Max (myron).
 
+## Run Evolution X recovery after the storage test
+
+The v3 physical test enumerated six LUNs and 162 partitions through the
+Canoe UFS controller. It read 65536 bytes from `sda33` (super), verified both
+LP geometry copies and reported a translated DMA domain on SID `0x60/0`.
+The v4 recovery profile keeps that path and the firmware screen console.
+After the read succeeds, PID 1 executes the Android init shipped in the
+dedicated recovery ramdisk. The normal recovery can then use its own
+ueventd, USB configfs rules and adbd.
+
+Starting from the screen-handoff kernel configuration and the paired v3
+images, build the static probe and the optional recovery board overlay. Set
+`dt_src` to the sm8850 device-tree checkout on branch `myron-6.18`.
+The commands use the kernel root as the current working directory.
+
+```sh
+src="$PWD"
+probe="$src/tools/testing/myron-ufs"
+out="$src/../out-myron-ufs-recovery"
+"${PROBE_CC:-aarch64-linux-musl-gcc}" -Os -static -s "$probe/probe.c" -o "$out/myron-recovery-init"
+"${HOSTCC:-cc}" -O2 usr/gen_init_cpio.c -o "$out/gen-myron-init-cpio"
+(
+    cd "$out" && ./gen-myron-init-cpio -t 0 "$probe/recovery-init.list" > myron-recovery-init.cpio
+)
+scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" arch/arm64/configs/vendor/myron-recovery-usb2.config
+make O="$out" ARCH=arm64 LLVM=1 olddefconfig
+make O="$out" ARCH=arm64 LLVM=1 Image
+cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I include \
+    "$dt_src/qcom/myron-recovery-usb2.dtso" -o "$out/myron-recovery-usb2.dts"
+dtc -@ -I dts -O dtb -o "$out/myron-recovery-usb2.dtbo" "$out/myron-recovery-usb2.dts"
+python3 "$probe/build-recovery-dtbo.py" --bases v3/vendor_boot-unpacked/dtb \
+    --table v3/dtbo.img --usb "$out/myron-recovery-usb2.dtbo" --out "$out/recovery-dtbo.raw"
+```
+
+The table builder checks the complete resolved tree on all eight bases
+against applying the two overlays in sequence. Package the raw result
+using the paired DTBO hash footer and its original partition padding.
+The flat DWC3 node supplies USB SID `0x40/0`. Its name preserves
+`androidboot.usbcontroller=a600000.dwc3`. This profile selects USB2 high
+speed and peripheral mode. The board's device-mode tuning values come
+from its shipping `qcom,param-override-seq`.
+
+On the phone, `USB_CORE` shows driver binding, DMA domain and UDC state
+before Android init. `USB_PHY` reports the M31 PHY and PMIC repeater
+separately. If the UDC is absent, PID 1 repeats the USB status and
+retained kernel errors for one minute before handing off. A failed UFS
+check keeps its error on screen. After `MYRON RECOVERY stage=EXEC_INIT`,
+check the active slot, kernel release and recovery service over ADB.
+
+USB references are Qualcomm Linux tag `qcom-6.18.y-20261202` and the
+myron community kernel at `679f77a89f548c738e6856ed8e2dff8c436f5d12`.
+
 ## Build the payload
 
 On Linux with the Android kernel build dependencies, put Clang r584948c on PATH. Run the following commands from the kernel root.
