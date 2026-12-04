@@ -343,6 +343,24 @@ python3 device.py collect --out myron-ufs-log.zip
 
 `PHONE_READ_CONFIRMED` requires an ordered trace from a single boot UUID, the matching release, Qualcomm host/stream/domain, SCSI LUN count, 65536-byte read, a valid geometry and a kernel log from startup with no observed storage/SMMU errors. A pmsg-only trace can establish the read while leaving the fault check open. The collector identifies live and previous boots separately. The operator records whether power was removed before the test and whether the recovery UI/ADB appeared. The read does not exercise encrypted userdata, full recovery or Android boot.
 
+## Graphical recovery on the firmware framebuffer
+
+The myron USB2 screen-log build keeps its firmware boot console active. To
+hand the P11U firmware framebuffer to minui, apply
+`arch/arm64/configs/vendor/myron-recovery-ui.config` after the USB2 fragment.
+Use `qcom/myron-recovery-ui.dtso` from the matching devicetrees branch to
+give simpledrm a reference to the panel's digital supply. Compile that
+overlay with `dtc -@` and fold it into the working USB2 table using
+`build-recovery-dtbo.py` with the compiled overlay as the `--usb` input.
+
+Before assembling either ramdisk path, run
+`python3 prepare-recovery-ui.py --input recovery.lz4 --output recovery-ui.lz4`.
+Use the same resulting archive for the recovery image and for the
+`--recovery` input of `build-recovery-root.py`. The myron recovery build maps
+`BGRX_8888` to the firmware buffer's DRM XRGB8888 format. On the phone,
+verify that `/dev/dri/card0` appears, that the connector reports
+`1200x2608`, and that the recovery menu is visible.
+
 ## Reproduce the virtual UFS regression
 
 Run these tests on Linux with a QEMU build that includes the PCI UFS controller and SMMUv3. The tested version is 10.0.13.
