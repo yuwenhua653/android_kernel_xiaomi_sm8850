@@ -48,15 +48,15 @@ The [validation record](nezha-os407-transport-validation.json) includes the
 revision pins, output hashes, factory comparisons and pending phone tests.
 
 Use the three sibling project paths in manifest.xml. Include
-`kernel/xiaomi/sm8850/android/nezha-native/BoardConfigKernel.mk` in the
+`kernel/xiaomi/nezha/sm8850/android/nezha-native/BoardConfigKernel.mk` in the
 nezha device BoardConfig for a source build. This fragment builds the native external module groups in dependency order.
 The device tree still owns image assembly, first-stage fstab, vendor
 ramdisk and any FORCE_PREBUILT settings. The optional OS4 module split is described below.
 
-To build the kernel and its display/input subset from an Android kernel toolchain Bash shell in `kernel/xiaomi/sm8850`, use the following commands.
+To build the kernel and its display/input subset from an Android kernel toolchain Bash shell in `kernel/xiaomi/nezha/sm8850`, use the following commands.
 
 ```sh
-out="$PWD/../../../out/nezha/kernel"
+out="$PWD/../../../../out/nezha/kernel"
 make O="$out" ARCH=arm64 LLVM=1 gki_defconfig vendor/canoe_GKI.config vendor/nezha_GKI.config
 make O="$out" ARCH=arm64 LLVM=1 -j8 Image dtbs modules
 for dir in qcom/opensource/mm-drivers/{msm_ext_display,sync_fence,hfi_core,hw_fence} \
@@ -186,7 +186,7 @@ after `BoardConfigKernel.mk` in the device BoardConfig. In the product
 makefile use the normal Android product include:
 
 ```make
-$(call inherit-product,kernel/xiaomi/sm8850/android/nezha-native/device.mk)
+$(call inherit-product,kernel/xiaomi/nezha/sm8850/android/nezha-native/device.mk)
 ```
 
 Select a source kernel, source-built system_dlkm and vendor_dlkm, and the
@@ -315,7 +315,7 @@ Bluetooth SoundWire board audio wiring is now included. The shared
 After merging each selected base and its overlays, run the DT presence audit:
 
 ```sh
-python3 kernel/xiaomi/sm8850-devicetrees/tools/check-nezha-basics.py final.dtb
+python3 kernel/xiaomi/nezha/sm8850-devicetrees/tools/check-nezha-basics.py final.dtb
 ```
 
 Use the actual final merged file, not an individual DTBO. Exit 1 means missing

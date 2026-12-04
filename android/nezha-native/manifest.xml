@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <manifest>
   <remote name="nezha-kernel" fetch="https://github.com/" />
-  <project name="yuwenhua653/android_kernel_xiaomi_sm8850" path="kernel/xiaomi/sm8850"
+  <project name="yuwenhua653/android_kernel_xiaomi_sm8850" path="kernel/xiaomi/nezha/sm8850"
            remote="nezha-kernel" revision="refs/heads/nazha" />
-  <project name="yuwenhua653/android_kernel_xiaomi_sm8850-modules" path="kernel/xiaomi/sm8850-modules"
-           remote="nezha-kernel" revision="43b49f3df1950f1cd264ead6ff9cd9397604ea7a" upstream="refs/heads/nazha" />
-  <project name="yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees" path="kernel/xiaomi/sm8850-devicetrees"
+  <project name="yuwenhua653/android_kernel_xiaomi_sm8850-modules" path="kernel/xiaomi/nezha/sm8850-modules"
+           remote="nezha-kernel" revision="082dfc27cf13b9a0356118c141e887bb7951bf96" upstream="refs/heads/nazha" />
+  <project name="yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees" path="kernel/xiaomi/nezha/sm8850-devicetrees"
            remote="nezha-kernel" revision="d5619873a3c8818255ce9b73150d015b8a43df16" upstream="refs/heads/nazha" />
 </manifest>
