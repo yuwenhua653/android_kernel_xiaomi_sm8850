@@ -408,6 +408,25 @@ repeats the first matching linker, init or modern VINTF error retained
 from the kernel log in each group. Sampling starts after eight seconds
 and repeats at twelve-second intervals for 24 samples.
 
+The Evolution X myron build selects `DEVICE_MANIFEST_SKUS := canoe`. It
+installs the base vendor manifest at `/vendor/etc/vintf/manifest_canoe.xml`.
+When building vendor_boot for this device, add
+`androidboot.product.vendor.sku=canoe` to `BOARD_BOOTCONFIG`. The bootloader
+supplies a separate ODM SKU, `androidboot.product.hardware.sku=myron`.
+
+For an existing matched image, the following command adds the same vendor
+SKU, checks the AVB descriptor and verifies the repacked DTBs, fragments
+and bootconfig. Set the paths to the kernel checkout, AOSP mkbootimg and
+avbtool. A signed input with a missing selector needs its original key
+via `--avb-key`.
+
+```sh
+make -C "$kernel/tools/bootconfig"
+python3 prepare-android-vendor-boot.py --input original/vendor_boot.img \
+    --output out/vendor_boot.img --mkbootimg-dir "$mkbootimg_dir" \
+    --avbtool "$avbtool" --bootconfig-tool "$kernel/tools/bootconfig/bootconfig"
+```
+
 ## Reproduce the virtual UFS regression
 
 Run these tests on Linux with a QEMU build that includes the PCI UFS controller and SMMUv3. The tested version is 10.0.13.
