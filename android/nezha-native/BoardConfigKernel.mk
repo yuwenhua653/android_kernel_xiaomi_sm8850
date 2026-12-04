@@ -4,6 +4,13 @@ TARGET_KERNEL_SOURCE := $(patsubst %/android/nezha-native/BoardConfigKernel.mk,%
 TARGET_KERNEL_CONFIG := gki_defconfig vendor/canoe_GKI.config vendor/nezha_GKI.config
 BOARD_KERNEL_IMAGE_NAME := Image
 TARGET_KERNEL_EXT_MODULE_ROOT := $(TARGET_KERNEL_SOURCE)-modules
+
+# Kbuild runs make -C in each source tree. Anchor a relative Android OUT_DIR
+# at the ROM root, including per-device output directories such as out_nezha_oss.
+ifeq ($(filter /%,$(OUT_DIR)),)
+override KERNEL_BUILD_OUT_PREFIX := $(abspath .)/
+endif
+
 # Build these dependencies before display-drivers and any product-specific consumers.
 nezha_display_modules := $(addprefix qcom/opensource/, \
     mm-drivers/msm_ext_display mm-drivers/sync_fence mm-drivers/hfi_core \
