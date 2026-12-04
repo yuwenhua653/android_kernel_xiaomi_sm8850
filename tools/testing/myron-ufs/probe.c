@@ -241,6 +241,175 @@ static void report_screen_bind(const char *host)
 	       state[4], state[5], state[6], state[7]);
 }
 
+/* Each open of /dev/kmsg starts at the oldest retained record. Collect before
+ * printing the result so the screen's periodic replay never feeds into it.
+ */
+struct bind_log {
+	unsigned int attempts, count;
+	long long first_seq;
+	bool overrun, returned;
+	int rc, step_rc;
+	char step[48];
+	char errors[4][176];
+};
+
+static void bind_record(struct bind_log *log, char *record)
+{
+	unsigned long long seq;
+	unsigned int priority;
+	char *msg, *mark;
+	char step[48];
+	int rc;
+
+	if (sscanf(record, "%u,%llu,", &priority, &seq) != 2 ||
+	    !(msg = strchr(record, ';')))
+		return;
+	if (log->first_seq < 0)
+		log->first_seq = seq;
+	msg++;
+	msg[strcspn(msg, "\n")] = 0;
+	/* Userspace uses LOG_USER. The probes and screen also write to kmsg. */
+	if (priority > 7)
+		return;
+	if (!strstr(msg, "1d84000.ufshc") && !strstr(msg, "1d80000.ufsphy_mem"))
+		return;
+
+	mark = strstr(msg, "Canoe probe step=");
+	if (mark && sscanf(mark, "Canoe probe step=%47[a-z_] rc=%d", step, &rc) == 2) {
+		if (!strcmp(step, "enter")) {
+			log->attempts++;
+			log->returned = false;
+			log->step[0] = 0;
+			log->count = 0;
+		} else if (!strcmp(step, "platform_return") || !strcmp(step, "dma_domain")) {
+			log->returned = true;
+			log->rc = rc;
+			if (!strcmp(step, "dma_domain")) {
+				strcpy(log->step, step);
+				log->step_rc = rc;
+			}
+		} else {
+			strcpy(log->step, step);
+			log->step_rc = rc;
+		}
+		return;
+	}
+	if (priority > 4 || strstr(msg, "sync_state() pending") ||
+	    strstr(msg, "Fixed dependency cycle"))
+		return;
+
+	/* Keep the first three distinct messages and the latest one. */
+	char text[sizeof(log->errors[0])];
+	snprintf(text, sizeof(text), "%.*s", (int)sizeof(text) - 1, msg);
+	for (char *p = text; *p; p++)
+		if (!isalnum((unsigned char)*p) && !strchr(".,:/+-", *p))
+			*p = '_';
+	for (unsigned int i = 0; i < log->count; i++)
+		if (!strcmp(log->errors[i], text))
+			return;
+	unsigned int slot = log->count < 4 ? log->count++ : 3;
+	strcpy(log->errors[slot], text);
+}
+
+static void report_host_log(void)
+{
+	struct bind_log log = { .first_seq = -1 };
+	char buf[32768], tracer[8], rc[20] = "unknown", step_rc[20] = "unknown";
+	int fd = open("/dev/kmsg", O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	int err = fd < 0 ? errno : 0;
+
+	if (fd >= 0) {
+		for (unsigned int i = 0; ; i++) {
+			if (i == 131072) {
+				err = EOVERFLOW;
+				break;
+			}
+			ssize_t n = read(fd, buf, sizeof(buf) - 1);
+			if (n < 0 && errno == EPIPE) {
+				log.overrun = true;
+				continue;
+			}
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0) {
+				if (n < 0 && errno != EAGAIN)
+					err = errno;
+				break;
+			}
+			buf[n] = 0;
+			bind_record(&log, buf);
+		}
+		close(fd);
+	}
+	if (read_attr("/sys/module/ufs_qcom/parameters", "trace_canoe_probe",
+		      tracer, sizeof(tracer)) <= 0)
+		strcpy(tracer, "?");
+	tracer[strcspn(tracer, "\n")] = 0;
+	if (log.returned)
+		snprintf(rc, sizeof(rc), "%d", log.rc);
+	if (log.step[0])
+		snprintf(step_rc, sizeof(step_rc), "%d", log.step_rc);
+	report("stage=PROBE trace=%s entries=%u return=%s step=%s step_rc=%s",
+	       tracer, log.attempts, rc, log.step[0] ? log.step : "unseen", step_rc);
+	report("stage=KMSG first_seq=%lld overrun=%u read_errno=%d stored=%u",
+	       log.first_seq, log.overrun, err, log.count);
+	for (unsigned int i = 0; i < log.count; i++)
+		report("stage=KERR msg=%s", log.errors[i]);
+}
+
+static void report_host_suppliers(const char *host)
+{
+	char waiting[24], domain[32], path[PATH_MAX], attr[32];
+	unsigned int blocked = 0, unread = 0;
+	struct dirent *entry;
+	DIR *dir;
+
+	if (read_attr(host, "waiting_for_supplier", waiting, sizeof(waiting)) <= 0)
+		strcpy(waiting, "unknown");
+	if (read_attr(host, "iommu_group/type", domain, sizeof(domain)) <= 0)
+		strcpy(domain, "unseen");
+	waiting[strcspn(waiting, "\n")] = 0;
+	domain[strcspn(domain, "\n")] = 0;
+	report("stage=GATE driver_registered=%s waiting_for_supplier=%s iommu_group_type=%s",
+	       access("/sys/bus/platform/drivers/ufshcd-qcom", F_OK) ? "no" : "yes",
+	       waiting, domain);
+
+	dir = opendir(host);
+	if (!dir) {
+		report("stage=LINKS scan_errno=%d", errno);
+		return;
+	}
+	for (;;) {
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno)
+				unread++;
+			break;
+		}
+		if (strncmp(entry->d_name, "supplier:", 9))
+			continue;
+		if (snprintf(path, sizeof(path), "%s/%s", host, entry->d_name) >= (int)sizeof(path) ||
+		    read_attr(path, "sync_state_only", attr, sizeof(attr)) <= 0) {
+			unread++;
+			continue;
+		}
+		if (!strcmp(attr, "1\n"))
+			continue;
+		if (read_attr(path, "status", attr, sizeof(attr)) <= 0) {
+			unread++;
+			continue;
+		}
+		if (!strcmp(attr, "dormant\n") || !strcmp(attr, "supplier unbinding\n")) {
+			if (++blocked <= 3)
+				report("stage=SUPPLIER name=%s state=%s", entry->d_name + 9,
+				       attr[0] == 'd' ? "dormant" : "unbinding");
+		}
+	}
+	closedir(dir);
+	report("stage=LINKS blocking=%u unread=%u", blocked, unread);
+}
+
 struct block_inventory {
 	unsigned int partitions, uevent_errors;
 	int scan_errno;
@@ -462,14 +631,21 @@ static void report_deferred(void)
 	static const char *const component[] = { "ufs", "phy", "smmu", "rpmh" };
 	char line[384];
 	FILE *f;
+	unsigned int matches = 0;
 
 	/* This mount exists only inside the probe's private mount namespace. */
 	if (mount("debugfs", "/sys/kernel/debug", "debugfs",
-		  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) && errno != EBUSY)
+		  MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) && errno != EBUSY) {
+		if (screen_pipe >= 0)
+			report("stage=DEFERRED_SCAN mount_errno=%d", errno);
 		return;
+	}
 	f = fopen("/sys/kernel/debug/devices_deferred", "r");
-	if (!f)
+	if (!f) {
+		if (screen_pipe >= 0)
+			report("stage=DEFERRED_SCAN open_errno=%d", errno);
 		return;
+	}
 	while (fgets(line, sizeof(line), f)) {
 		char *why = strpbrk(line, " \t\n");
 		if (!why)
@@ -481,9 +657,13 @@ static void report_deferred(void)
 			if (!isalnum((unsigned char)*p) && !strchr(".,:/+-", *p))
 				*p = '_';
 		for (size_t i = 0; i < sizeof(address) / sizeof(address[0]); i++)
-			if (!strncmp(line, address[i], strlen(address[i])) && line[strlen(address[i])] == '.')
+			if (!strncmp(line, address[i], strlen(address[i])) && line[strlen(address[i])] == '.') {
+				matches++;
 				report("stage=DEFERRED component=%s reason=%s", component[i], *why ? why : "unknown");
+			}
 	}
+	if (screen_pipe >= 0)
+		report("stage=DEFERRED_SCAN matched=%u read_error=%u", matches, !!ferror(f));
 	fclose(f);
 }
 
@@ -614,8 +794,11 @@ static int run_probe(bool booted_as_init)
 	}
 	report_screen_blocks(!strcmp(stage, "HOST") ? "" : host);
 	report_deferred();
-	if (screen_pipe >= 0 && !virt && !strcmp(stage, "BIND"))
+	if (screen_pipe >= 0 && !virt && !strcmp(stage, "BIND")) {
 		report_screen_bind(host);
+		report_host_suppliers(host);
+		report_host_log();
+	}
 	report("result=FAIL reason=TIMEOUT waiting=%s luns=%u", stage, luns);
 	return 1;
 }
@@ -625,7 +808,7 @@ static int run_probe(bool booted_as_init)
  */
 #define SCREEN_REFRESH 12
 #define SCREEN_TIMEOUT (PROBE_SECONDS + 20)
-#define SCREEN_ROWS 10
+#define SCREEN_ROWS 24
 
 struct screen_view {
 	char rows[SCREEN_ROWS][512];
@@ -714,7 +897,7 @@ static void screen_hold(void)
 	int channel[2], status;
 	pid_t child;
 
-	screen_line("MYRON UFS SCREEN: ", "read-only PID1 active");
+	screen_line("MYRON UFS SCREEN: ", "read-only PID1 active (host-bind v2)");
 	/* One record per write, always below PIPE_BUF. O_DIRECT gives pipe
 	 * reads packet boundaries even when several records arrive at once.
 	 */

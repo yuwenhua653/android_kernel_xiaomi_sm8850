@@ -33,6 +33,17 @@
 #include "ufshcd-pltfrm.h"
 #include "ufs-qcom.h"
 
+/* Retain the failing probe step in the boot log for the Canoe screen test. */
+static bool trace_canoe_probe;
+module_param(trace_canoe_probe, bool, 0444);
+MODULE_PARM_DESC(trace_canoe_probe, "Log Canoe UFS host probe stages and return codes");
+
+static void ufs_qcom_trace_probe(struct device *dev, const char *step, int rc)
+{
+	if (trace_canoe_probe && of_device_is_compatible(dev->of_node, "qcom,canoe-ufshc"))
+		dev_info(dev, "Canoe probe step=%s rc=%d\n", step, rc);
+}
+
 #define MCQ_QCFGPTR_MASK	GENMASK(7, 0)
 #define MCQ_QCFGPTR_UNIT	0x200
 #define MCQ_SQATTR_OFFSET(c) \
@@ -380,6 +391,34 @@ static int ufs_qcom_init_lane_clks(struct ufs_qcom_host *host)
 	if (has_acpi_companion(dev))
 		return 0;
 
+	if (of_device_is_compatible(dev->of_node, "qcom,canoe-ufshc")) {
+		static const struct clk_bulk_data lane_clks[] = {
+			{ .id = "rx_lane0_sync_clk" },
+			{ .id = "tx_lane0_sync_clk" },
+			{ .id = "rx_lane1_sync_clk" },
+			{ .id = "tx_lane1_sync_clk" },
+		};
+		unsigned int count = 2;
+
+		/* The DT also lists the host bus, core, ICE and reference clocks. */
+		if (host->hba->lanes_per_direction > 1) {
+			count++;
+			if (of_property_match_string(dev->of_node, "clock-names",
+						     "tx_lane1_sync_clk") >= 0)
+				count++;
+		}
+		host->clks = devm_kmemdup_array(dev, lane_clks, count, sizeof(*lane_clks),
+					       GFP_KERNEL);
+		if (!host->clks)
+			return -ENOMEM;
+
+		err = devm_clk_bulk_get(dev, count, host->clks);
+		if (err)
+			return dev_err_probe(dev, err, "failed to acquire lane sync clocks\n");
+		host->num_clks = count;
+		return 0;
+	}
+
 	err = devm_clk_bulk_get_all(dev, &host->clks);
 	if (err <= 0)
 		return err;
@@ -650,8 +689,10 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 	switch (status) {
 	case PRE_CHANGE:
 		err = ufs_qcom_power_up_sequence(hba);
-		if (err)
+		if (err) {
+			ufs_qcom_trace_probe(hba->dev, "hce_phy_powerup", err);
 			return err;
+		}
 
 		/*
 		 * The PHY PLL output is the source of tx/rx lane symbol
@@ -659,10 +700,14 @@ static int ufs_qcom_hce_enable_notify(struct ufs_hba *hba,
 		 * is initialized.
 		 */
 		err = ufs_qcom_enable_lane_clks(host);
+		if (err)
+			ufs_qcom_trace_probe(hba->dev, "hce_lane_clocks", err);
 		break;
 	case POST_CHANGE:
 		/* check if UFS PHY moved from DISABLED to HIBERN8 */
 		err = ufs_qcom_check_hibern8(hba);
+		if (err)
+			ufs_qcom_trace_probe(hba->dev, "hce_hibern8", err);
 		ufs_qcom_enable_hw_clk_gating(hba);
 		ufs_qcom_ice_enable(host);
 		ufs_qcom_config_ice_allocator(host);
@@ -1731,6 +1776,7 @@ static int ufs_qcom_icc_init(struct ufs_qcom_host *host)
 static int ufs_qcom_init(struct ufs_hba *hba)
 {
 	int err;
+	const char *step = "core_reset";
 	struct device *dev = hba->dev;
 	struct ufs_qcom_host *host;
 	struct ufs_clk_info *clki;
@@ -1762,6 +1808,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		dev_warn(dev, "Failed to register reset controller\n");
 
 	if (!has_acpi_companion(dev)) {
+		step = "phy_get";
 		host->generic_phy = devm_phy_get(dev, "ufsphy");
 		if (IS_ERR(host->generic_phy)) {
 			err = dev_err_probe(dev, PTR_ERR(host->generic_phy), "Failed to get PHY\n");
@@ -1769,24 +1816,29 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 		}
 	}
 
+	step = "interconnect";
 	err = ufs_qcom_icc_init(host);
 	if (err)
 		goto out_variant_clear;
 
 	if (drvdata && drvdata->canoe_power) {
+		step = "aux_rails";
 		err = ufs_qcom_init_aux_rails(host);
 		if (err)
 			goto out_variant_clear;
 		mutex_init(&host->phy_power_lock);
+		step = "phy_init";
 		err = phy_init(host->generic_phy);
 		if (err)
 			goto out_variant_clear;
 		host->manages_phy_power = true;
+		step = "phy_cleanup";
 		err = devm_add_action_or_reset(dev, ufs_qcom_exit_canoe_phy, host);
 		if (err)
 			goto out_variant_clear;
 	}
 
+	step = "reset_gpio";
 	host->device_reset = devm_gpiod_get_optional(dev, "reset",
 						     GPIOD_OUT_HIGH);
 	if (IS_ERR(host->device_reset)) {
@@ -1806,6 +1858,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 			clki->keep_link_active = true;
 	}
 
+	step = "lane_clocks";
 	err = ufs_qcom_init_lane_clks(host);
 	if (err)
 		goto out_variant_clear;
@@ -1816,10 +1869,12 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	ufs_qcom_set_phy_gear(host);
 	ufs_qcom_parse_gear_limits(hba);
 
+	step = "ice";
 	err = ufs_qcom_ice_init(host);
 	if (err)
 		goto out_variant_clear;
 
+	step = "clock_setup";
 	err = ufs_qcom_setup_clocks(hba, true, POST_CHANGE);
 	if (err)
 		goto out_variant_clear;
@@ -1837,6 +1892,7 @@ static int ufs_qcom_init(struct ufs_hba *hba)
 	return 0;
 
 out_variant_clear:
+	ufs_qcom_trace_probe(dev, step, err);
 	ufshcd_set_variant(hba, NULL);
 
 	return err;
@@ -3063,11 +3119,14 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 	int err;
 
 	if (of_device_is_compatible(dev->of_node, "qcom,canoe-ufshc")) {
+		ufs_qcom_trace_probe(dev, "enter", 0);
 		/* platform_dma_configure() attaches the default domain before probe. */
 		domain = iommu_get_domain_for_dev(dev);
-		if (!domain || !iommu_is_dma_domain(domain))
+		if (!domain || !iommu_is_dma_domain(domain)) {
+			ufs_qcom_trace_probe(dev, "dma_domain", -ENODEV);
 			return dev_err_probe(dev, -ENODEV,
 					     "UFS requires a translated DMA domain\n");
+		}
 
 		/* ANOC1 QTB accepts 36 IOVA bits even on a 64-bit UFSHCI. */
 		dev->bus_dma_limit = min_not_zero(dev->bus_dma_limit, DMA_BIT_MASK(36));
@@ -3075,6 +3134,7 @@ static int ufs_qcom_probe(struct platform_device *pdev)
 
 	/* Perform generic probe */
 	err = ufshcd_pltfrm_init(pdev, &ufs_hba_qcom_vops);
+	ufs_qcom_trace_probe(dev, "platform_return", err);
 	if (err)
 		return dev_err_probe(dev, err, "ufshcd_pltfrm_init() failed\n");
 

@@ -154,6 +154,8 @@ and Linux UAPI headers.
 )
 ```
 
+The Canoe host acquires its lane sync clocks by name. On the two-lane myron DT the lane group is RX0, TX0 and RX1. TX1 is used only when described. The host core continues to manage the clocks in its operating-points table.
+
 The screen repeats the last result and recent stages every 12 seconds.
 `stage=BLOCKS` lists disks and partitions found under the physical UFS
 controller through sysfs, independently of Android's by-name links.
@@ -166,7 +168,14 @@ the expected host and PHY drivers are bound. The two `RAILS` rows list
 the eight distinct regulator supplies in the myron test DTs. A `yes`
 means the exact regulator name was registered in sysfs, a `no` means
 a complete class scan did not find it, and `?` means the scan was
-incomplete. Actual rail voltage and UFS link state require further checks.
+incomplete. On a physical BIND timeout the screen also reports:
+
+* `GATE` shows driver registration, the host's firmware supplier wait flag and the observed IOMMU group type. `SUPPLIER` lists up to three dormant or unbinding direct dependencies. `LINKS` counts these links and unread entries. Dependencies used only for sync_state are excluded.
+* `DEFERRED_SCAN` reports whether the kernel deferred-probe list was readable and how many target devices it contained.
+* `PROBE` reports whether the in-kernel trace switch is enabled and counts Canoe host probe entries in the retained kernel log and reports the last platform return code and the most recent recorded failing substep in that attempt. `return=unknown` means no matching return was retained. Read it together with `KMSG`, which reports the first readable sequence, record loss and read errors. `entries=0` alone cannot prove the driver never ran if records were lost.
+* `KERR` replays up to four distinct kernel warning/error messages naming the physical UFS host or PHY. The screen profile enables `ufs_qcom.trace_canoe_probe=1` and a 4 MiB printk buffer. No driver is rebound by the probe.
+
+Actual rail voltage and UFS link state require further checks.
 Restore the display handoff boot to resume the
 ordinary recovery test.
 
