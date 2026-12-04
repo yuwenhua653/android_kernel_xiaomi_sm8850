@@ -17,7 +17,8 @@
 #include <linux/workqueue.h>
 #include <trace/events/sched.h>
 
-enum { SM, VOLD, KEYSTORE, KEYMINT, QSEECOMD, SURFACEFLINGER };
+enum { SM, VOLD, KEYSTORE, KEYMINT, QSEECOMD, SURFACEFLINGER,
+       TOMBSTONED, CASEFOLD, NETBPF, ODSIGN, APP_PROCESS, COMPOSER, ADBD };
 static struct {
 	const char *name;
 	struct pid *last_pid;
@@ -29,9 +30,59 @@ static struct {
 	[KEYMINT] = { "android.hardware.security.onekeymint-service-qti" },
 	[QSEECOMD] = { "qseecomd" },
 	[SURFACEFLINGER] = { "surfaceflinger" },
+	[TOMBSTONED] = { "tombstoned" },
+	[CASEFOLD] = { "casefolding_remover" },
+	[NETBPF] = { "netbpfload" },
+	[ODSIGN] = { "odsign" },
+	[APP_PROCESS] = { "app_process64" },
+	[COMPOSER] = { "vendor.qti.hardware.display.composer-service" },
+	[ADBD] = { "adbd" },
 };
 static DEFINE_SPINLOCK(services_lock);
 static char vendor_sku[32], odm_sku[32];
+
+/* Written and reported by the same delayed work. Keep only allowlisted events. */
+static const char *last_init_event = "unseen";
+static int loader_exit = -1;
+static bool first_module_rejected, ready_wait_finished;
+
+static void note_init_progress(const char *line)
+{
+	static const char * const events[] = {
+		"early-fs", "fs", "post-fs", "late-fs", "post-fs-data",
+		"load-bpf-programs", "zygote-start", "early-boot", "boot",
+	};
+	const char *p;
+	int i, status;
+
+	if (strstr(line, "debug_symbol") &&
+	    (strstr(line, "this_module section size") ||
+	     strstr(line, "Exec format error") || strstr(line, "version magic") ||
+	     strstr(line, "disagrees about version")))
+		first_module_rejected = true;
+	if (!strstr(line, "init: "))
+		return;
+	p = strstr(line, "Service 'vendor.modprobe'");
+	if (p) {
+		p = strstr(p, "exited with status ");
+		if (p && sscanf(p, "exited with status %d", &status) == 1)
+			loader_exit = status;
+	}
+	if (strstr(line, "Wait for property 'vendor.all.modules.ready=1' took "))
+		ready_wait_finished = true;
+	p = strstr(line, "processing action (");
+	if (!p)
+		return;
+	p += sizeof("processing action (") - 1;
+	for (i = 0; i < ARRAY_SIZE(events); i++) {
+		size_t n = strlen(events[i]);
+
+		if (!strncmp(p, events[i], n) && (p[n] == ')' || p[n] == ' ')) {
+			last_init_event = events[i];
+			break;
+		}
+	}
+}
 
 /* Keep the first actionable diagnostic for each group after it scrolls away. */
 static void show_errors(void)
@@ -54,6 +105,7 @@ static void show_errors(void)
 		line[min(len, sizeof(line) - 1)] = '\0';
 		if (strstr(line, "MYRON BOOT "))
 			continue;
+		note_init_progress(line);
 		msg = strstr(line, "CANNOT LINK EXECUTABLE");
 		if (!msg) {
 			msg = strstr(line, "init: ");
@@ -209,6 +261,12 @@ static void show_paths(struct task_struct *sm)
 	pr_notice("QTEE qsee_heap=%d ta_heap=%d\n",
 		  path_status(&root, "dev/dma_heap/qcom,qseecom"),
 		  path_status(&root, "dev/dma_heap/qcom,qseecom-ta"));
+	pr_notice("DLKM list=%d socinfo=%d zram0=%d kgsl=%d render=%d\n",
+		  path_status(&root, "vendor_dlkm/lib/modules/modules.load"),
+		  path_status(&root, "sys/module/socinfo"),
+		  path_status(&root, "sys/block/zram0"),
+		  path_status(&root, "dev/kgsl-3d0"),
+		  path_status(&root, "dev/dri/renderD128"));
 	path_put(&root);
 put_init:
 	if (init)
@@ -248,7 +306,7 @@ static void sample(struct work_struct *work)
 		put_task_struct(task);
 	}
 
-	pr_notice("V13 sample=%u bootconfig_vendor_sku=%s odm_sku=%s\n",
+	pr_notice("V14 sample=%u bootconfig_vendor_sku=%s odm_sku=%s\n",
 		  ++samples, vendor_sku[0] ? vendor_sku : "-",
 		  odm_sku[0] ? odm_sku : "-");
 	show_paths(sm);
@@ -261,6 +319,11 @@ static void sample(struct work_struct *work)
 	pr_notice("SVC execs/livepid keymint=%u/%d qseecomd=%u/%d surfaceflinger=%u/%d\n",
 		  starts[KEYMINT], live[KEYMINT], starts[QSEECOMD], live[QSEECOMD],
 		  starts[SURFACEFLINGER], live[SURFACEFLINGER]);
+	pr_notice("INIT event=%s loader_exit=%d old_abi_seen=%d ready_wait_done=%d\n",
+		  last_init_event, loader_exit, first_module_rejected, ready_wait_finished);
+	pr_notice("EXEC tomb=%u casefold=%u netbpf=%u odsign=%u app64=%u composer=%u adbd=%u\n",
+		  starts[TOMBSTONED], starts[CASEFOLD], starts[NETBPF], starts[ODSIGN],
+		  starts[APP_PROCESS], starts[COMPOSER], starts[ADBD]);
 
 	if (samples < 24) {
 		queue_delayed_work(system_unbound_wq, &boot_work, 12 * HZ);
