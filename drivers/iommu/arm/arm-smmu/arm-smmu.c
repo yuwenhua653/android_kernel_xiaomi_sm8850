@@ -2456,7 +2456,7 @@ static int arm_smmu_myron_screen_pause(struct arm_smmu_device *smmu)
 		if (ret)
 			return ret;
 	}
-	return true;
+	return myron_screen_pause;
 }
 #else
 static void myron_release_splash(struct arm_smmu_device *smmu) {}

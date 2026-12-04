@@ -367,6 +367,31 @@ and release events for all three physical keys. The PON driver reported
 `KEY_POWER` from `pmic_pwrkey` and `KEY_VOLUMEDOWN` from `pmic_resin`.
 `gpio-keys` reported `KEY_VOLUMEUP`.
 
+## Boot the installed Android system
+
+Starting from the myron graphical recovery configuration, apply the
+Android fragment last. Set `recovery_out` to the existing v8 kernel
+output directory and `android_out` to a separate build directory.
+
+```sh
+mkdir -p "$android_out"
+scripts/kconfig/merge_config.sh -m -O "$android_out" "$recovery_out/.config" \
+    arch/arm64/configs/vendor/myron-android.config
+make O="$android_out" ARCH=arm64 LLVM=1 olddefconfig Image
+```
+
+The Android profile honors the bootloader's ramdisk selection. On a
+normal boot the installed `init_boot` supplies `/init`. The vendor
+ramdisk supplies `first_stage_ramdisk/fstab.qcom`. The myron framebuffer
+mapping stays active across the SMMU reset. The 90-second diagnostic
+pause is controlled independently by `arm_smmu.myron_screen_pause`.
+
+On a slot already running the matched v8 image set, replace the kernel
+in its v4 `boot.img` and reboot normally. Record `uname -r`, the slot
+suffix and `sys.boot_completed` for the same boot. The expected kernel
+release is `6.18.32-myron-android`. To return to the tested recovery,
+restore the v8 boot image to the same slot and request a recovery boot.
+
 ## Reproduce the virtual UFS regression
 
 Run these tests on Linux with a QEMU build that includes the PCI UFS controller and SMMUv3. The tested version is 10.0.13.
