@@ -2,6 +2,7 @@
 /* Bounded, read-only Android boot observations for the Canoe test kernel. */
 #define pr_fmt(fmt) "MYRON BOOT " fmt
 
+#include <linux/firmware/qcom/smcinvoke.h>
 #include <linux/binfmts.h>
 #include <linux/bootconfig.h>
 #include <linux/ctype.h>
@@ -203,6 +204,11 @@ static void show_paths(struct task_struct *sm)
 		  path_status(&root, "dev/tee0"),
 		  path_status(&root, "sys/block/sda/queue/crypto/raw_keys"),
 		  path_status(&root, "sys/block/sda/queue/crypto/hw_wrapped_keys"));
+	if (IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE))
+		qcom_smcinvoke_report_status();
+	pr_notice("QTEE qsee_heap=%d ta_heap=%d\n",
+		  path_status(&root, "dev/dma_heap/qcom,qseecom"),
+		  path_status(&root, "dev/dma_heap/qcom,qseecom-ta"));
 	path_put(&root);
 put_init:
 	if (init)
@@ -242,7 +248,7 @@ static void sample(struct work_struct *work)
 		put_task_struct(task);
 	}
 
-	pr_notice("V10 sample=%u bootconfig_vendor_sku=%s odm_sku=%s\n",
+	pr_notice("V12 sample=%u bootconfig_vendor_sku=%s odm_sku=%s\n",
 		  ++samples, vendor_sku[0] ? vendor_sku : "-",
 		  odm_sku[0] ? odm_sku : "-");
 	show_paths(sm);

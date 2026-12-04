@@ -18,6 +18,11 @@
 #include <linux/dma-map-ops.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
+#include <linux/of.h>
+#include <linux/of_reserved_mem.h>
+#include <linux/firmware/qcom/qcom_scm.h>
+#include <linux/firmware/qcom/qcom_tzmem.h>
+#include <linux/firmware/qcom/qtee_heap.h>
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -30,6 +35,7 @@
 struct cma_heap {
 	struct dma_heap *heap;
 	struct cma *cma;
+	bool qtee;
 };
 
 struct cma_heap_buffer {
@@ -40,6 +46,11 @@ struct cma_heap_buffer {
 	struct page *cma_pages;
 	struct page **pages;
 	pgoff_t pagecount;
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	unsigned int bridge_users;
+	bool registered;
+	u64 bridge;
+#endif
 	int vmap_cnt;
 	void *vaddr;
 };
@@ -260,6 +271,14 @@ static void cma_heap_dma_buf_release(struct dma_buf *dmabuf)
 
 	/* free page list */
 	kfree(buffer->pages);
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	/* Do not recycle pages that secure firmware still has registered. */
+	if (buffer->registered && qcom_scm_shm_bridge_delete(buffer->bridge)) {
+		pr_err_ratelimited("keeping QTEE pages reserved after bridge removal failed\n");
+		kfree(buffer);
+		return;
+	}
+#endif
 	/* release memory */
 	cma_release(cma_heap->cma, buffer->cma_pages, buffer->pagecount);
 	kfree(buffer);
@@ -277,6 +296,55 @@ static const struct dma_buf_ops cma_heap_buf_ops = {
 	.vunmap = cma_heap_vunmap,
 	.release = cma_heap_dma_buf_release,
 };
+
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+int qcom_qtee_heap_share(struct dma_buf *dmabuf, phys_addr_t *phys)
+{
+	struct cma_heap_buffer *buffer;
+	int ret = 0;
+
+	if (dmabuf->ops != &cma_heap_buf_ops)
+		return -EOPNOTSUPP;
+	buffer = dmabuf->priv;
+	if (!buffer->heap->qtee || !qcom_tzmem_shm_bridge_enabled())
+		return -EACCES;
+
+	mutex_lock(&buffer->lock);
+	if (buffer->registered && !buffer->bridge_users) {
+		ret = -EIO;
+	} else if (buffer->bridge_users == UINT_MAX) {
+		ret = -EOVERFLOW;
+	} else if (!buffer->registered) {
+		ret = qcom_tzmem_shm_bridge_create(page_to_phys(buffer->cma_pages),
+						   buffer->len, &buffer->bridge);
+		if (!ret)
+			buffer->registered = true;
+	}
+	if (!ret) {
+		buffer->bridge_users++;
+		*phys = page_to_phys(buffer->cma_pages);
+	}
+	mutex_unlock(&buffer->lock);
+	return ret;
+}
+
+void qcom_qtee_heap_unshare(struct dma_buf *dmabuf)
+{
+	struct cma_heap_buffer *buffer = dmabuf->priv;
+
+	mutex_lock(&buffer->lock);
+	if (WARN_ON(!buffer->bridge_users))
+		goto out;
+	if (!--buffer->bridge_users) {
+		if (qcom_scm_shm_bridge_delete(buffer->bridge))
+			pr_err_ratelimited("failed to remove QTEE memory bridge\n");
+		else
+			buffer->registered = false;
+	}
+out:
+	mutex_unlock(&buffer->lock);
+}
+#endif
 
 static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 					 unsigned long len,
@@ -372,7 +440,7 @@ static const struct dma_heap_ops cma_heap_ops = {
 	.allocate = cma_heap_allocate,
 };
 
-static int __init __add_cma_heap(struct cma *cma, const char *name)
+static int __init __add_cma_heap(struct cma *cma, const char *name, bool qtee)
 {
 	struct dma_heap_export_info exp_info;
 	struct cma_heap *cma_heap;
@@ -381,6 +449,7 @@ static int __init __add_cma_heap(struct cma *cma, const char *name)
 	if (!cma_heap)
 		return -ENOMEM;
 	cma_heap->cma = cma;
+	cma_heap->qtee = qtee;
 
 	exp_info.name = name;
 	exp_info.ops = &cma_heap_ops;
@@ -397,16 +466,60 @@ static int __init __add_cma_heap(struct cma *cma, const char *name)
 	return 0;
 }
 
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+static int __init match_cma_area(struct cma *cma, void *area)
+{
+	return cma == area;
+}
+
+static void __init add_qtee_cma_heaps(void)
+{
+	struct device_node *parent;
+
+	if (!of_machine_is_compatible("qcom,canoe"))
+		return;
+	parent = of_find_compatible_node(NULL, NULL, "qcom,dma-heaps");
+	if (!parent)
+		return;
+	for_each_available_child_of_node_scoped(parent, node) {
+		struct device_node *pool;
+		struct reserved_mem *mem = NULL;
+		const char *name;
+		u32 type;
+		int ret = -ENODEV;
+
+		if (of_property_read_string(node, "qcom,dma-heap-name", &name) ||
+		    (strcmp(name, "qcom,qseecom") && strcmp(name, "qcom,qseecom-ta")) ||
+		    of_property_read_u32(node, "qcom,dma-heap-type", &type) || type != 2)
+			continue;
+		pool = of_parse_phandle(node, "memory-region", 0);
+		if (pool && of_device_is_compatible(pool, "shared-dma-pool") &&
+		    of_property_read_bool(pool, "reusable") &&
+		    !of_property_read_bool(pool, "no-map"))
+			mem = of_reserved_mem_lookup(pool);
+		if (mem && mem->priv && cma_for_each_area(match_cma_area, mem->priv))
+			ret = __add_cma_heap(mem->priv, name, true);
+		of_node_put(pool);
+		if (ret)
+			pr_err("could not register %s: %d\n", name, ret);
+	}
+	of_node_put(parent);
+}
+#endif
+
 static int __init add_default_cma_heap(void)
 {
 	struct cma *default_cma = dev_get_cma_area(NULL);
 	const char *legacy_cma_name;
 	int ret;
 
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	add_qtee_cma_heaps();
+#endif
 	if (!default_cma)
 		return 0;
 
-	ret = __add_cma_heap(default_cma, DEFAULT_CMA_NAME);
+	ret = __add_cma_heap(default_cma, DEFAULT_CMA_NAME, false);
 	if (ret)
 		return ret;
 
@@ -417,7 +530,7 @@ static int __init add_default_cma_heap(void)
 			return 0;
 		}
 
-		ret = __add_cma_heap(default_cma, legacy_cma_name);
+		ret = __add_cma_heap(default_cma, legacy_cma_name, false);
 		if (ret)
 			pr_warn("failed to add legacy heap: %pe\n",
 				ERR_PTR(ret));

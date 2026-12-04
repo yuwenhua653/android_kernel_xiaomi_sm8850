@@ -41,6 +41,15 @@ config QCOM_TZMEM_MODE_SHMBRIDGE
 
 endchoice
 
+config QCOM_CANOE_SMCINVOKE
+	bool "Canoe Android SMCInvoke object transport"
+	depends on ARCH_QCOM && QCOM_SCM=y && QCOM_TZMEM_MODE_SHMBRIDGE
+	depends on DMABUF_HEAPS_CMA=y && !QCOMTEE
+	help
+	  Provide the SMCInvoke userspace object and callback ABI used by the
+	  Canoe Android KeyMint and QSEE listener services. The two QSEE DMA
+	  heaps use their board-specific reserved memory regions.
+
 config QCOM_QSEECOM
 	bool "Qualcomm QSEECOM interface driver"
 	depends on QCOM_SCM=y
