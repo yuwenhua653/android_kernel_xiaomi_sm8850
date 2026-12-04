@@ -361,10 +361,11 @@ Use the same resulting archive for the recovery image and for the
 verify that `/dev/dri/card0` appears, that the connector reports
 `1200x2608`, and that the recovery menu is visible.
 
-The UI fragment also builds in the Qualcomm PON parent and its Gen3 key
-driver. On myron, `adb shell getevent -l` should report `KEY_POWER` from
-`pmic_pwrkey`, `KEY_VOLUMEDOWN` from `pmic_resin`, and `KEY_VOLUMEUP`
-from `gpio-keys`. Check both press and release events.
+The UI fragment builds in the Qualcomm PON parent and its Gen3 key driver.
+On a myron running recovery v8, `adb shell getevent -l` captured both press
+and release events for all three physical keys. The PON driver reported
+`KEY_POWER` from `pmic_pwrkey` and `KEY_VOLUMEDOWN` from `pmic_resin`.
+`gpio-keys` reported `KEY_VOLUMEUP`.
 
 ## Reproduce the virtual UFS regression
 
