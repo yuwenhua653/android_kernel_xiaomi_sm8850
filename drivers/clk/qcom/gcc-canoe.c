@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/units.h>
 
 #include <dt-bindings/clock/qcom,gcc-canoe.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
@@ -1191,6 +1192,11 @@ static const struct freq_tbl ftbl_gcc_ufs_phy_axi_clk_src[] = {
 	{ }
 };
 
+/*
+ * AXI, ICE and UniPro select a mux and divider from fixed GPLL outputs.
+ * Keep rate propagation on their leaf branches, but do not request a new
+ * GPLL rate on behalf of the RCG or disturb other users of the same PLL.
+ */
 static struct clk_rcg2 gcc_ufs_phy_axi_clk_src = {
 	.cmd_rcgr = 0x77034,
 	.mnd_width = 8,
@@ -1202,7 +1208,6 @@ static struct clk_rcg2 gcc_ufs_phy_axi_clk_src = {
 		.name = "gcc_ufs_phy_axi_clk_src",
 		.parent_data = gcc_parent_data_3,
 		.num_parents = ARRAY_SIZE(gcc_parent_data_3),
-		.flags = CLK_SET_RATE_PARENT,
 		.ops = &clk_rcg2_shared_no_init_park_ops,
 	},
 };
@@ -1226,7 +1231,6 @@ static struct clk_rcg2 gcc_ufs_phy_ice_core_clk_src = {
 		.name = "gcc_ufs_phy_ice_core_clk_src",
 		.parent_data = gcc_parent_data_3,
 		.num_parents = ARRAY_SIZE(gcc_parent_data_3),
-		.flags = CLK_SET_RATE_PARENT,
 		.ops = &clk_rcg2_shared_no_init_park_ops,
 	},
 };
@@ -1264,7 +1268,6 @@ static struct clk_rcg2 gcc_ufs_phy_unipro_core_clk_src = {
 		.name = "gcc_ufs_phy_unipro_core_clk_src",
 		.parent_data = gcc_parent_data_3,
 		.num_parents = ARRAY_SIZE(gcc_parent_data_3),
-		.flags = CLK_SET_RATE_PARENT,
 		.ops = &clk_rcg2_shared_no_init_park_ops,
 	},
 };
@@ -3674,9 +3677,20 @@ static int canoe_rate_level(const struct canoe_vdd_clock *vote, unsigned long ra
 {
 	size_t i;
 
-	for (i = 0; i < vote->count; i++)
-		if (rate <= vote->limits[i].rate)
+	/*
+	 * Use the downstream Fmax comparison in rounded kHz. A fractional
+	 * GPLL can put the readback a few Hz above the nominal OPP. Form
+	 * the upper bound from the table so even ULONG_MAX is rejected.
+	 */
+	for (i = 0; i < vote->count; i++) {
+		unsigned long khz = DIV_ROUND_CLOSEST(vote->limits[i].rate, HZ_PER_KHZ);
+
+		if (rate < khz * HZ_PER_KHZ + HZ_PER_KHZ / 2)
 			return vote->limits[i].level;
+	}
+
+	pr_err_ratelimited("canoe-gcc: clock=%s op=fmax hz=%lu rc=%d\n",
+			   clk_hw_get_name(vote->hw), rate, -ERANGE);
 	return -ERANGE;
 }
 
@@ -3747,6 +3761,8 @@ static int canoe_set_vote(struct canoe_vdd_clock *vote, unsigned int level)
 	vote->level = level;
 	ret = canoe_apply_votes();
 	if (ret) {
+		pr_err_ratelimited("canoe-gcc: clock=%s op=rail level=%u rc=%d\n",
+				   clk_hw_get_name(vote->hw), level, ret);
 		vote->level = previous;
 		if (canoe_apply_votes())
 			pr_err_ratelimited("canoe-gcc: failed to restore rail votes\n");

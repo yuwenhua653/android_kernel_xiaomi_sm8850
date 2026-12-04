@@ -250,6 +250,7 @@ struct bind_log {
 	bool overrun, returned;
 	int rc, step_rc;
 	char step[48];
+	char clock_error[144];
 	char errors[4][176];
 };
 
@@ -271,6 +272,15 @@ static void bind_record(struct bind_log *log, char *record)
 	/* Userspace uses LOG_USER. The probes and screen also write to kmsg. */
 	if (priority > 7)
 		return;
+	/* GCC reports independently of the host device. Keep only a vote
+	 * failure logged during this probe attempt.
+	 */
+	if (priority <= 4 && log->attempts && !log->returned &&
+	    !strncmp(msg, "canoe-gcc: clock=", sizeof("canoe-gcc: clock=") - 1)) {
+		snprintf(log->clock_error, sizeof(log->clock_error), "%.*s",
+			 (int)sizeof(log->clock_error) - 1, msg + sizeof("canoe-gcc: ") - 1);
+		return;
+	}
 	if (!strstr(msg, "1d84000.ufshc") && !strstr(msg, "1d80000.ufsphy_mem"))
 		return;
 
@@ -280,6 +290,7 @@ static void bind_record(struct bind_log *log, char *record)
 			log->attempts++;
 			log->returned = false;
 			log->step[0] = 0;
+			log->clock_error[0] = 0;
 			log->count = 0;
 		} else if (!strcmp(step, "platform_return") || !strcmp(step, "dma_domain")) {
 			log->returned = true;
@@ -297,6 +308,18 @@ static void bind_record(struct bind_log *log, char *record)
 	if (priority > 4 || strstr(msg, "sync_state() pending") ||
 	    strstr(msg, "Fixed dependency cycle"))
 		return;
+
+	mark = strstr(msg, "ufshcd_init_clocks: ");
+	if (mark && log->attempts && !log->returned) {
+		char name[48];
+		unsigned long hz;
+
+		if (sscanf(mark, "ufshcd_init_clocks: %47s clk set rate(%luHz) failed, %d",
+			   name, &hz, &rc) == 3 && rc < 0) {
+			strcpy(log->step, "init_clocks");
+			log->step_rc = rc;
+		}
+	}
 
 	/* Keep the first three distinct messages and the latest one. */
 	char text[sizeof(log->errors[0])];
@@ -353,8 +376,41 @@ static void report_host_log(void)
 	       tracer, log.attempts, rc, log.step[0] ? log.step : "unseen", step_rc);
 	report("stage=KMSG first_seq=%lld overrun=%u read_errno=%d stored=%u",
 	       log.first_seq, log.overrun, err, log.count);
+	if (*log.clock_error)
+		report("stage=CLKERR %s", log.clock_error);
 	for (unsigned int i = 0; i < log.count; i++)
 		report("stage=KERR msg=%s", log.errors[i]);
+}
+
+static const char *clock_attr(const char *dir, const char *attr, char *buf, size_t size)
+{
+	if (read_attr(dir, attr, buf, size) <= 0)
+		return "?";
+	buf[strcspn(buf, "\n")] = 0;
+	return buf;
+}
+
+static void report_ufs_clocks(void)
+{
+	static const char *const names[] = {
+		"gcc_gpll4", "gcc_ufs_phy_axi_clk_src", "gcc_ufs_phy_axi_clk",
+		"gcc_ufs_phy_unipro_core_clk_src", "gcc_ufs_phy_ice_core_clk_src",
+	};
+	char path[128], hz[32], parent[80], protected[16];
+	unsigned int seen = 0;
+
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		snprintf(path, sizeof(path), "/sys/kernel/debug/clk/%s", names[i]);
+		if (access(path, F_OK))
+			continue;
+		seen++;
+		report("stage=CLOCK name=%s hz=%s parent=%s protected=%s", names[i],
+		       clock_attr(path, "clk_rate", hz, sizeof(hz)),
+		       clock_attr(path, "clk_parent", parent, sizeof(parent)),
+		       clock_attr(path, "clk_protect_count", protected, sizeof(protected)));
+	}
+	if (!seen)
+		report("stage=CLOCK available=0");
 }
 
 static void report_host_suppliers(const char *host)
@@ -794,9 +850,11 @@ static int run_probe(bool booted_as_init)
 	}
 	report_screen_blocks(!strcmp(stage, "HOST") ? "" : host);
 	report_deferred();
-	if (screen_pipe >= 0 && !virt && !strcmp(stage, "BIND")) {
+	if (screen_pipe >= 0 && !virt && strcmp(stage, "HOST")) {
 		report_screen_bind(host);
-		report_host_suppliers(host);
+		if (!strcmp(stage, "BIND"))
+			report_host_suppliers(host);
+		report_ufs_clocks();
 		report_host_log();
 	}
 	report("result=FAIL reason=TIMEOUT waiting=%s luns=%u", stage, luns);
@@ -897,7 +955,7 @@ static void screen_hold(void)
 	int channel[2], status;
 	pid_t child;
 
-	screen_line("MYRON UFS SCREEN: ", "read-only PID1 active (host-bind v2)");
+	screen_line("MYRON UFS SCREEN: ", "read-only PID1 active (core-clk v3)");
 	/* One record per write, always below PIPE_BUF. O_DIRECT gives pipe
 	 * reads packet boundaries even when several records arrive at once.
 	 */

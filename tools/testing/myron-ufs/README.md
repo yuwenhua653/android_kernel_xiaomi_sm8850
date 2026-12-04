@@ -156,6 +156,10 @@ and Linux UAPI headers.
 
 The Canoe host acquires its lane sync clocks by name. On the two-lane myron DT the lane group is RX0, TX0 and RX1. TX1 is used only when described. The host core continues to manage the clocks in its operating-points table.
 
+The 100 and 403 MHz operating points select fixed GPLL outputs through the
+AXI, ICE and UniPro root clock generators. Canoe GCC compares readback
+rates with voltage limits at the nearest kHz, as the native driver does.
+
 The screen repeats the last result and recent stages every 12 seconds.
 `stage=BLOCKS` lists disks and partitions found under the physical UFS
 controller through sysfs, independently of Android's by-name links.
@@ -174,6 +178,14 @@ incomplete. On a physical BIND timeout the screen also reports:
 * `DEFERRED_SCAN` reports whether the kernel deferred-probe list was readable and how many target devices it contained.
 * `PROBE` reports whether the in-kernel trace switch is enabled and counts Canoe host probe entries in the retained kernel log and reports the last platform return code and the most recent recorded failing substep in that attempt. `return=unknown` means no matching return was retained. Read it together with `KMSG`, which reports the first readable sequence, record loss and read errors. `entries=0` alone cannot prove the driver never ran if records were lost.
 * `KERR` replays up to four distinct kernel warning/error messages naming the physical UFS host or PHY. The screen profile enables `ufs_qcom.trace_canoe_probe=1` and a 4 MiB printk buffer. No driver is rebound by the probe.
+
+On a timeout with a physical host present, the `core-clk v3` screen also
+reads the current clock rates, parents and protection counts from read-only
+debugfs into `CLOCK` rows. These are snapshots after probe. A `CLKERR` row
+preserves a GCC voltage-limit or rail error logged during the host probe
+interval. A failed UFS clock setup is identified as `step=init_clocks`.
+Clock and kernel records also remain visible when the host binds but no LUN
+or `super` partition appears.
 
 Actual rail voltage and UFS link state require further checks.
 Restore the display handoff boot to resume the
