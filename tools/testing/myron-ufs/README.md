@@ -361,6 +361,11 @@ Use the same resulting archive for the recovery image and for the
 verify that `/dev/dri/card0` appears, that the connector reports
 `1200x2608`, and that the recovery menu is visible.
 
+The UI fragment also builds in the Qualcomm PON parent and its Gen3 key
+driver. On myron, `adb shell getevent -l` should report `KEY_POWER` from
+`pmic_pwrkey`, `KEY_VOLUMEDOWN` from `pmic_resin`, and `KEY_VOLUMEUP`
+from `gpio-keys`. Check both press and release events.
+
 ## Reproduce the virtual UFS regression
 
 Run these tests on Linux with a QEMU build that includes the PCI UFS controller and SMMUv3. The tested version is 10.0.13.
