@@ -257,7 +257,8 @@ struct bind_log {
 static bool usb_component(const char *name)
 {
 	return strstr(name, "a600000.dwc3") || strstr(name, "88e3000.hsphy") ||
-	       strstr(name, "eusb2-repeater");
+	       strstr(name, "eusb2-repeater") || strstr(name, "c400000.arbiter") ||
+	       strstr(name, "pmic-spmi 1-07") || !strcmp(name, "1-07");
 }
 
 static void remember_error(struct bind_log *log, const char *msg)
@@ -803,30 +804,48 @@ static void request_bootloader(void)
 	fprintf(stderr, "myron-ufs: no bound reboot-reason provider\n");
 }
 
+#define USB_PMIC_DT DT "/soc/arbiter@c400000/spmi@c437000/qcom,pmih010x@7"
+#define USB_REPEATER_DT USB_PMIC_DT "/eusb2-repeater@fd00"
+
+/* Follow of_node instead of assuming a Linux bus number or the desired compatible. */
+static const char *of_driver_state(const char *bus, const char *node, const char *driver)
+{
+	struct stat wanted, actual;
+	struct dirent *entry;
+	const char *state = "unseen";
+	DIR *dir;
+
+	if (stat(node, &wanted))
+		return "dt_missing";
+	dir = opendir(bus);
+	if (!dir)
+		return "no_bus";
+	while ((entry = readdir(dir))) {
+		char path[PATH_MAX], of_path[PATH_MAX];
+		if (entry->d_name[0] == '.')
+			continue;
+		if (snprintf(path, sizeof(path), "%s/%s", bus, entry->d_name) >= (int)sizeof(path) ||
+		    snprintf(of_path, sizeof(of_path), "%s/of_node", path) >= (int)sizeof(of_path))
+			continue;
+		if (!stat(of_path, &actual) && actual.st_dev == wanted.st_dev &&
+		    actual.st_ino == wanted.st_ino) {
+			state = driver_bound(path, driver) ? "bound" : "unbound";
+			break;
+		}
+	}
+	closedir(dir);
+	return state;
+}
+
 static void report_recovery_usb(void)
 {
 	const char *core = "/sys/bus/platform/devices/a600000.dwc3";
 	const char *hsphy = "/sys/bus/platform/devices/88e3000.hsphy";
 	const char *udc = "/sys/class/udc/a600000.dwc3";
-	char group[32], state[48];
+	char group[32], state[48], compat[96];
 	bool registered = access(udc, F_OK) == 0;
-	DIR *dir;
-	struct dirent *e;
-	const char *repeater = "unseen";
-
-	dir = opendir("/sys/bus/platform/devices");
-	if (dir) {
-		while ((e = readdir(dir))) {
-			char path[PATH_MAX];
-
-			snprintf(path, sizeof(path), "/sys/bus/platform/devices/%s", e->d_name);
-			if (!stringlist_has(path, "of_node/compatible", "qcom,pm8550b-eusb2-repeater"))
-				continue;
-			repeater = driver_bound(path, "qcom-eusb2-repeater") ? "bound" : "unbound";
-			break;
-		}
-		closedir(dir);
-	}
+	const char *repeater = of_driver_state("/sys/bus/platform/devices", USB_REPEATER_DT,
+					      "qcom-eusb2-repeater");
 	const char *us = sysfs_attr(udc, "state", state, sizeof(state));
 	for (char *p = state; us == state && *p; p++)
 		if (*p == ' ')
@@ -837,10 +856,50 @@ static void report_recovery_usb(void)
 	       registered ? "present" : "absent", us);
 	report("stage=USB_PHY m31=%s repeater=%s",
 	       driver_bound(hsphy, "qcom-m31eusb2-phy") ? "bound" : "unbound", repeater);
+	report("stage=USB_SPMI sid7=%s repeater_compat=%s",
+	       of_driver_state("/sys/bus/spmi/devices", USB_PMIC_DT, "pmic-spmi"),
+	       sysfs_attr(USB_REPEATER_DT, "compatible", compat, sizeof(compat)));
 	if (!registered) {
 		report_deferred(true);
 		report_driver_log(true);
 	}
+}
+
+/* Android's first-stage init uses this explicit request to leave the recovery root. */
+static bool force_normal_boot(void)
+{
+	FILE *f = fopen("/proc/bootconfig", "r");
+	char *line = NULL, *save = NULL;
+	size_t cap = 0;
+	bool normal = false;
+
+	if (f) {
+		while (getline(&line, &cap, f) >= 0) {
+			char key[96], val[16];
+			if (sscanf(line, " %95[^ \t=] = %15s", key, val) == 2 &&
+			    !strcmp(key, "androidboot.force_normal_boot") &&
+			    (!strcmp(val, "\"1\"") || !strcmp(val, "1"))) {
+				normal = true;
+				break;
+			}
+		}
+		fclose(f);
+	}
+	f = fopen("/proc/cmdline", "r");
+	if (f) {
+		if (!normal && getline(&line, &cap, f) >= 0) {
+			for (char *word = strtok_r(line, " \t\r\n", &save); word;
+			     word = strtok_r(NULL, " \t\r\n", &save))
+				if (!strcmp(word, "androidboot.force_normal_boot=1") ||
+				    !strcmp(word, "androidboot.force_normal_boot=\"1\"")) {
+					normal = true;
+					break;
+				}
+		}
+		fclose(f);
+	}
+	free(line);
+	return normal;
 }
 
 static int run_probe(bool booted_as_init, bool recovery_usb)
@@ -910,6 +969,10 @@ static int run_probe(bool booted_as_init, bool recovery_usb)
 			}
 			if (recovery_usb && !virt)
 				report_recovery_usb();
+			if (recovery_usb && force_normal_boot()) {
+				report("result=FAIL reason=NORMAL_BOOT");
+				return 1;
+			}
 			report("result=%s", virt ? "QEMU_PASS" : "PHONE_PASS");
 			if (booted_as_init && !virt && recovery_flag("/myron-ufs-return-to-bootloader"))
 				request_bootloader();
@@ -1023,6 +1086,11 @@ static int64_t monotonic_seconds(void)
 	return now.tv_sec;
 }
 
+static int executable_errno(const char *path)
+{
+	return access(path, X_OK) == 0 ? 0 : errno;
+}
+
 static void screen_hold(bool handoff)
 {
 	struct screen_view view = { 0 };
@@ -1031,7 +1099,7 @@ static void screen_hold(bool handoff)
 	int channel[2], status;
 	pid_t child;
 
-	screen_line("MYRON UFS SCREEN: ", handoff ? "read-only preflight (recovery-usb v4)" :
+	screen_line("MYRON UFS SCREEN: ", handoff ? "read-only preflight (recovery-usb v5)" :
 		    "read-only PID1 active (core-clk v3)");
 	/* One record per write, always below PIPE_BUF. O_DIRECT gives pipe
 	 * reads packet boundaries even when several records arrive at once.
@@ -1116,10 +1184,16 @@ hold:
 	if (handoff && (!strcmp(view.result, "result=PHONE_PASS") ||
 			!strcmp(view.result, "result=QEMU_PASS"))) {
 		char *const init_argv[] = { "/init", NULL };
+		int init_err = executable_errno("/system/bin/init");
+		int recovery_err = executable_errno("/system/bin/recovery");
+		int adb_err = executable_errno("/system/bin/adbd");
+		char paths[128];
 
 		screen_show(&view);
-		if (access("/system/bin/recovery", X_OK) == 0 &&
-		    access("/system/bin/init", X_OK) == 0) {
+		snprintf(paths, sizeof(paths), "stage=RAMDISK init_errno=%d recovery_errno=%d adbd_errno=%d",
+			 init_err, recovery_err, adb_err);
+		screen_line("MYRON RECOVERY ", paths);
+		if (!recovery_err && !init_err) {
 			if (view.usb_absent) {
 				for (int i = 0; i < 5; i++) {
 					screen_line("MYRON RECOVERY ", "stage=USB_REPORT hold_seconds=60");
@@ -1132,7 +1206,9 @@ hold:
 			snprintf(view.result, sizeof(view.result),
 				 "result=FAIL reason=RECOVERY_EXEC errno=%d", errno);
 		} else {
-			strcpy(view.result, "result=FAIL reason=RECOVERY_RAMDISK");
+			snprintf(view.result, sizeof(view.result),
+				 "result=FAIL reason=RECOVERY_RAMDISK init_errno=%d recovery_errno=%d adbd_errno=%d",
+				 init_err, recovery_err, adb_err);
 		}
 	}
 	for (;;) {

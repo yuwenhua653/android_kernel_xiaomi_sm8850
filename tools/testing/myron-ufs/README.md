@@ -7,15 +7,24 @@ The recovery kernel builds the Canoe UFS host, PHY, clocks, regulators, intercon
 The v3 physical test enumerated six LUNs and 162 partitions through the
 Canoe UFS controller. It read 65536 bytes from `sda33` (super), verified both
 LP geometry copies and reported a translated DMA domain on SID `0x60/0`.
-The v4 recovery profile keeps that path and the firmware screen console.
-After the read succeeds, PID 1 executes the Android init shipped in the
-dedicated recovery ramdisk. The normal recovery can then use its own
-ueventd, USB configfs rules and adbd.
+The v4 handset reached the same storage result and reported an absent UDC,
+a deferred M31 PHY waiting for the PMIC repeater, and RECOVERY_RAMDISK.
+Android libufdt also rejected a board-local target in v4 fragment 308.
+The v5 recovery profile folds the USB properties into the fragment that
+creates the repeater, and includes the paired recovery userspace inside
+the kernel. The external ramdisks can still augment the built-in root.
+The private PID 1 executes the original /system/bin/init after a successful
+UFS read. An explicit androidboot.force_normal_boot=1 holds the diagnostic
+at NORMAL_BOOT. This boot image is intended for the recovery test slot.
 
 Starting from the screen-handoff kernel configuration and the paired v3
-images, build the static probe and the optional recovery board overlay. Set
-`dt_src` to the sm8850 device-tree checkout on branch `myron-6.18`.
-The commands use the kernel root as the current working directory.
+images, unpack vendor_boot and recovery using AOSP unpack_bootimg.
+Set `paired` to the directory containing the unpacked recovery and
+vendor_boot directories, `dt_src` to the sm8850 device-tree checkout on
+branch `myron-6.18`, and `ufdt_apply` to the Android host executable
+ufdt_apply_overlay. The hashes below select the prepared Evolution X
+ramdisks used for this test. The commands use the kernel root as the
+current working directory.
 
 ```sh
 src="$PWD"
@@ -24,20 +33,28 @@ out="$src/../out-myron-ufs-recovery"
 "${PROBE_CC:-aarch64-linux-musl-gcc}" -Os -static -s "$probe/probe.c" -o "$out/myron-recovery-init"
 "${HOSTCC:-cc}" -O2 usr/gen_init_cpio.c -o "$out/gen-myron-init-cpio"
 (
-    cd "$out" && ./gen-myron-init-cpio -t 0 "$probe/recovery-init.list" > myron-recovery-init.cpio
+    cd "$out" && ./gen-myron-init-cpio -t 0 "$probe/recovery-init.list" > myron-recovery-probe.cpio
 )
+python3 "$probe/build-recovery-root.py" --probe "$out/myron-recovery-probe.cpio" \
+    --recovery "$paired/recovery/ramdisk" --vendor "$paired/vendor_boot/vendor_ramdisk00" \
+    --recovery-sha256 a9bc92fabf449982aba3c4f1d06212559eb30881d34a57eb658da9e0f34e82ed \
+    --vendor-sha256 c12a1c643254a14042a9c6301cb79edf0376ab4e28dfaf944e2aa58e5a0411b5 \
+    --output "$out/myron-recovery-root.cpio"
 scripts/kconfig/merge_config.sh -m -O "$out" "$out/.config" arch/arm64/configs/vendor/myron-recovery-usb2.config
 make O="$out" ARCH=arm64 LLVM=1 olddefconfig
 make O="$out" ARCH=arm64 LLVM=1 Image
 cpp -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I include \
     "$dt_src/qcom/myron-recovery-usb2.dtso" -o "$out/myron-recovery-usb2.dts"
 dtc -@ -I dts -O dtb -o "$out/myron-recovery-usb2.dtbo" "$out/myron-recovery-usb2.dts"
-python3 "$probe/build-recovery-dtbo.py" --bases v3/vendor_boot-unpacked/dtb \
-    --table v3/dtbo.img --usb "$out/myron-recovery-usb2.dtbo" --out "$out/recovery-dtbo.raw"
+python3 "$probe/build-recovery-dtbo.py" --bases "$paired/vendor_boot/dtb" \
+    --table v3/dtbo.img --usb "$out/myron-recovery-usb2.dtbo" \
+    --android-apply "$ufdt_apply" --out "$out/recovery-dtbo.raw"
 ```
 
 The table builder checks the complete resolved tree on all eight bases
-against applying the two overlays in sequence. Package the raw result
+against applying the two overlays in sequence. With --android-apply it also
+compares the USB path, supplies, UFS, SMMU and firmware scanout properties
+resolved by Android libufdt. Package the raw result
 using the paired DTBO hash footer and its original partition padding.
 The flat DWC3 node supplies USB SID `0x40/0`. Its name preserves
 `androidboot.usbcontroller=a600000.dwc3`. This profile selects USB2 high
@@ -46,7 +63,9 @@ from its shipping `qcom,param-override-seq`.
 
 On the phone, `USB_CORE` shows driver binding, DMA domain and UDC state
 before Android init. `USB_PHY` reports the M31 PHY and PMIC repeater
-separately. If the UDC is absent, PID 1 repeats the USB status and
+separately. USB_SPMI reports the live DT compatible and the SID 7 PMIC
+parent binding. RAMDISK reports the executable checks for init, recovery
+and adbd. If the UDC is absent, PID 1 repeats the USB status and
 retained kernel errors for one minute before handing off. A failed UFS
 check keeps its error on screen. After `MYRON RECOVERY stage=EXEC_INIT`,
 check the active slot, kernel release and recovery service over ADB.
