@@ -11264,7 +11264,27 @@ static void __exit ufshcd_core_exit(void)
 	scsi_unregister_driver(&ufs_dev_wlun_template.gendrv);
 }
 
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && !defined(MODULE)
+/*
+ * Nezha firmware blacklists ufshcd_core_init. This build uses the
+ * built-in UFS core to register ufs_device_wlun. Without that supplier
+ * every disk LUN stays deferred. Use a board-specific initcall name
+ * at the same init level and keep the common registration path.
+ */
+static int __init nezha_ufshcd_core_init(void)
+{
+	int ret = ufshcd_core_init();
+
+	if (ret)
+		pr_err("nezha: UFS device WLUN driver registration failed (%d)\n", ret);
+	else
+		pr_info("nezha: UFS device WLUN driver registered\n");
+	return ret;
+}
+module_init(nezha_ufshcd_core_init);
+#else
 module_init(ufshcd_core_init);
+#endif
 module_exit(ufshcd_core_exit);
 
 MODULE_AUTHOR("Santosh Yaragnavi <santosh.sy@samsung.com>");

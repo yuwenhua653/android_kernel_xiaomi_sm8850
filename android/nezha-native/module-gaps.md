@@ -2,6 +2,13 @@
 
 适用于国行 nezha 的 nazha 分支，底包 OS4.0.7.0.XPACNXM。以能开机、通信、拍摄、充电及正常待机为验收目标。
 
+## 2026-12-05 Recovery 与 UFS 分区枚举
+
+- 实机更换设备树提交 `0897ecdf` 的 DTBO 后，Recovery 菜单和 ADB 已可用。两份板级覆盖层均恢复原厂 TLMM 保留列表。
+- 修复前，主控已探测到 6 个 UFS 数据 LUN，但磁盘驱动都在等待设备 WLUN `0:0:0:49488`。启动参数 `initcall_blacklist=ufshcd_core_init` 跳过了内建驱动的注册，Recovery 找不到 `misc`。Nezha 内建配置现在由 `nezha_ufshcd_core_init` 在原初始化阶段注册同一驱动。
+- ARM64 QEMU 使用 6 个带 GPT 分区和不同测试数据的 UFS LUN。保留原厂启动参数时，修复前可读分区为 0 个，修复后为 6 个。显式跳过新入口后再次复现等待 WLUN。打屏测试内核的 18,259 个导出符号 CRC 与原构建一致，483 个模块的 27,698 项导入校验通过。
+- 本次离线验证后，仍需在实机确认 `misc`、`super`、fastbootd 和系统首次启动。Recovery 可见菜单本身不能证明这些步骤通过。
+
 ## 2026-11-29 国行 UWB、有线协商、无线切换与相机测距
 
 | 功能 | 本批已完成 | 整机验收 |
