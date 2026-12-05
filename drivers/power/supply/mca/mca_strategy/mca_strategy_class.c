@@ -27,6 +27,7 @@
 #include <linux/kernel.h>
 #include <linux/device.h>
 #include <linux/platform_device.h>
+#include <mca/common/mca_nezha_report.h>
 #include <mca/strategy/strategy_class.h>
 
 struct mca_strategy_func_data {
@@ -168,6 +169,54 @@ static void __exit mca_strategy_class_exit(void)
 			mca_strategy_ops_unregister(i, entry->data);
 	}
 }
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+/* USB and wireless can probe and detach independently. */
+static DEFINE_MUTEX(nezha_source_lock);
+static struct platform_device *nezha_sources;
+static unsigned int nezha_source_users;
+
+static void nezha_sources_put(void *unused)
+{
+	guard(mutex)(&nezha_source_lock);
+	if (!--nezha_source_users) {
+		platform_device_unregister(nezha_sources);
+		nezha_sources = NULL;
+	}
+}
+
+struct power_supply *
+devm_nezha_register_source(struct device *provider, const struct power_supply_desc *desc,
+			   const struct power_supply_config *cfg)
+{
+	struct platform_device *group;
+	int ret;
+
+	if (desc->set_property || desc->property_is_writeable)
+		return ERR_PTR(-EINVAL);
+
+	mutex_lock(&nezha_source_lock);
+	group = nezha_sources;
+	if (!group)
+		group = nezha_report_group(provider, false);
+	if (!IS_ERR_OR_NULL(group)) {
+		nezha_sources = group;
+		nezha_source_users++;
+	}
+	mutex_unlock(&nezha_source_lock);
+	if (IS_ERR(group))
+		return ERR_CAST(group);
+	if (!group)
+		return devm_power_supply_register(provider, desc, cfg);
+
+	/* LIFO: unregister this supply before dropping the group reference. */
+	ret = devm_add_action_or_reset(provider, nezha_sources_put, NULL);
+	if (ret)
+		return ERR_PTR(ret);
+	return devm_nezha_report(provider, group, desc, cfg);
+}
+EXPORT_SYMBOL_GPL(devm_nezha_register_source);
+#endif
+
 module_init(mca_strategy_class_init);
 module_exit(mca_strategy_class_exit);
 

@@ -56,6 +56,9 @@
 #include <linux/of.h>
 
 #include <linux/power/bq27xxx_battery.h>
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+#include "mca/include/mca/common/mca_nezha_report.h"
+#endif
 
 #define BQ27XXX_MANUFACTURER	"Texas Instruments"
 
@@ -2328,6 +2331,57 @@ int bq27z561_nezha_fastcharge(struct power_supply *psy, bool enable)
 	return di->bus.write_bulk(di, 0x60, finish, sizeof(finish));
 }
 EXPORT_SYMBOL_GPL(bq27z561_nezha_fastcharge);
+
+static void bq27z561_remove_pack_group(void *group)
+{
+	platform_device_unregister(group);
+}
+
+/*
+ * Keep a BMS on the I2C device for the power-supplies phandle and its
+ * managed supplier link. Only the pack advertises type Battery. Both
+ * descriptors read the same gauge cache and propagate its errors.
+ */
+static int bq27z561_report_pack(struct bq27xxx_device_info *di,
+				struct power_supply_desc *pack,
+				const struct power_supply_config *cfg)
+{
+	static char *consumers[] = { "bms" };
+	struct power_supply_config pack_cfg = {
+		.drv_data = di,
+		.no_wakeup_source = true,
+		.supplied_to = consumers,
+		.num_supplicants = ARRAY_SIZE(consumers),
+	};
+	struct power_supply_desc *bms;
+	struct platform_device *group;
+	struct power_supply *gauge;
+	int ret;
+
+	group = nezha_report_group(di->dev, true);
+	if (IS_ERR(group))
+		return PTR_ERR(group);
+	if (!group) {
+		di->bat = devm_power_supply_register(di->dev, pack, cfg);
+		return PTR_ERR_OR_ZERO(di->bat);
+	}
+	ret = devm_add_action_or_reset(di->dev, bq27z561_remove_pack_group, group);
+	if (ret)
+		return ret;
+
+	bms = devm_kmemdup(di->dev, pack, sizeof(*pack), GFP_KERNEL);
+	if (!bms)
+		return -ENOMEM;
+	bms->name = "bms";
+	bms->type = POWER_SUPPLY_TYPE_UNKNOWN;
+	bms->external_power_changed = power_supply_changed;
+
+	di->bat = devm_nezha_report(di->dev, group, pack, &pack_cfg);
+	if (IS_ERR(di->bat))
+		return PTR_ERR(di->bat);
+	gauge = devm_power_supply_register(di->dev, bms, cfg);
+	return PTR_ERR_OR_ZERO(gauge);
+}
 #endif
 
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
@@ -2366,10 +2420,18 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	if (ret)
 		return ret;
 
-	di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
-	if (IS_ERR(di->bat))
-		return dev_err_probe(di->dev, PTR_ERR(di->bat),
-				     "failed to register battery\n");
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	if (di->chip == BQ27Z561 && !strcmp(di->name, "battery") &&
+	    of_property_read_bool(di->dev->of_node, "xiaomi,report-cell-manufacturer")) {
+		ret = bq27z561_report_pack(di, psy_desc, &psy_cfg);
+	} else
+#endif
+	{
+		di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
+		ret = PTR_ERR_OR_ZERO(di->bat);
+	}
+	if (ret)
+		return dev_err_probe(di->dev, ret, "failed to register battery\n");
 
 	bq27xxx_battery_settings(di);
 	bq27xxx_battery_update(di);

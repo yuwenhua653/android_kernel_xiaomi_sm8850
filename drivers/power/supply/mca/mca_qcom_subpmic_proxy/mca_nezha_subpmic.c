@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Nezha OS4 sub-PMIC transport. Charging policy belongs to the consumers. */
 #include <linux/module.h>
+#include <mca/common/mca_nezha_report.h>
 #include <linux/atomic.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -591,7 +592,7 @@ static int nezha_subpmic_probe(struct platform_device *pdev)
 	cfg.num_supplicants = ARRAY_SIZE(supplied_to);
 	sc->dev = &pdev->dev;
 	/* The Nezha business charger takes a reference to this supply. */
-	sc->usb = devm_power_supply_register(sc->dev, &nezha_usb_desc, &cfg);
+	sc->usb = devm_nezha_register_source(sc->dev, &nezha_usb_desc, &cfg);
 	if (IS_ERR(sc->usb))
 		return dev_err_probe(sc->dev, PTR_ERR(sc->usb), "register USB supply\n");
 	mutex_init(&sc->eu_lock);

@@ -26,7 +26,7 @@ condition = re.search(r'if \((IS_ENABLED\(CONFIG_TARGET_PRODUCT_NEZHA\).*?nezha_
                       r' \{[^}]*name = "bms";', gauge, re.S)
 assert condition
 pmic = (mca / "mca_qcom_subpmic_proxy/mca_nezha_subpmic.c").read_text()
-assert re.search(r'sc->dev = &pdev->dev;\s*/\*[^*]+\*/\s*sc->usb = devm_power_supply_register', pmic)
+assert re.search(r'sc->dev = &pdev->dev;\s*/\*[^*]+\*/\s*sc->usb = devm_nezha_register_source', pmic)
 cfg = (power / "Kconfig").read_text().split("config XIAOMI_MCA_NEZHA_FG_PSY\n", 1)[1].split("\nconfig ", 1)[0]
 assert "MYRON_MCA_COMPLETE_SERVICES = n" not in cfg
 

@@ -33,6 +33,7 @@
 #include <linux/of_device.h>
 #include <linux/of_gpio.h>
 #include <linux/module.h>
+#include <mca/common/mca_nezha_report.h>
 #include <linux/unaligned.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/notifier.h>
@@ -3508,7 +3509,7 @@ static int sc96281_charger_probe(struct i2c_client *client,
 			.num_supplicants = ARRAY_SIZE(consumers),
 		};
 
-		chip->psy = devm_power_supply_register(chip->dev, &sc96281_supply_desc, &cfg);
+		chip->psy = devm_nezha_register_source(chip->dev, &sc96281_supply_desc, &cfg);
 		if (IS_ERR(chip->psy))
 			return dev_err_probe(chip->dev, PTR_ERR(chip->psy), "register wireless supply\n");
 		chip->usb_nb.notifier_call = sc96281_usb_changed;
