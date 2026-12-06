@@ -38,6 +38,7 @@ audio_pkt_dlkm
 adsp_loader_dlkm
 pci-msm-drv
 mhi
+qrtr-mhi
 qcom_ramdump
 smem-mailbox
 cnss2

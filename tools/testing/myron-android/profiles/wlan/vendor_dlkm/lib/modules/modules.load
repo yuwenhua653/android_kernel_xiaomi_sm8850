@@ -29,6 +29,7 @@ rmnet_mem
 gsim
 pci_msm_drv
 mhi
+qrtr_mhi
 qcom_ramdump
 smem_mailbox
 cnss_plat_ipc_qmi_svc

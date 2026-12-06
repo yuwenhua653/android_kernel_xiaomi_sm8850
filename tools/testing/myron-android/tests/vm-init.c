@@ -291,6 +291,10 @@ void _start(void)
 	fd = op("/sys/module/qca_cld3_peach_v2", 0);
 	if (fd >= 0) {
 		closefd(fd);
+		fd = op("/sys/bus/mhi/drivers/qcom_mhi_qrtr", 0);
+		require(fd, "Peach IPCR transport registration");
+		closefd(fd);
+		say("MYRON_PEACH_IPCR_DRIVER_OK\n");
 		fd = op("/sys/bus/platform/drivers/cnss-peach-hdd", 0);
 		require(fd, "Peach platform driver registration");
 		closefd(fd);

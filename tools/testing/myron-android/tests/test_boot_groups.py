@@ -40,7 +40,9 @@ def main():
 
     groups = {
         "desktop": [],
-        "wlan": ["qca_cld3_peach_v2"],
+        # The WLAN firmware advertises its QMI service over the MHI IPCR channel.
+        # This is a runtime dependency even though qcacld imports no QRTR-MHI symbols.
+        "wlan": ["qrtr_mhi", "qca_cld3_peach_v2"],
         "modem": ["qcom_q6v5_pas", "rmnet_core", "smem_mailbox"],
         "audio": ["qcom_q6v5_pas", *(name for name in order if name.endswith("_dlkm"))],
     }

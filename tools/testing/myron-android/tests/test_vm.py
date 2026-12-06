@@ -170,6 +170,13 @@ def main():
             print("PASS Canoe ICC routing, PCIe client deferral and unrelated Root Port")
         if "qca_cld3_peach_v2" in ordered and "MYRON_PEACH_NO_ENDPOINT_OK" not in output:
             raise RuntimeError("missing no-endpoint control")
+        if "qca_cld3_peach_v2" in ordered:
+            if "MYRON_PEACH_IPCR_DRIVER_OK" not in output:
+                raise RuntimeError("Peach IPCR transport driver did not register on the MHI bus")
+            transport = a.signed_dir / "qrtr_mhi.ko" if a.signed_dir else objects["qrtr_mhi"]
+            if "mhi:IPCR" not in value(transport, "alias").splitlines():
+                raise RuntimeError("Peach IPCR channel has no matching QRTR module alias")
+            print("PASS registered MHI driver and module alias for the Peach IPCR firmware channel")
         if a.fixtures:
             if "MYRON29_MOCK_GAUGE_OK" not in output or "MYRON27_VM_EVDEV_OK" not in output:
                 raise RuntimeError("missing fixture confirmation")

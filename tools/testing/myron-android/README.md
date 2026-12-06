@@ -6,7 +6,7 @@ On the K90 Pro Max, the v32 package stayed on the text console and ADB did not a
 
 ## Hardware profile
 
-The [v32 profile](profiles/hardware/vendor_dlkm) enables the real audio HAL and the three TFA98xx speaker links. Its module load list includes all 27 v30 modules and their rebuilt dependencies. The resulting 81-module image includes the Peach CNSS/qcacld station driver, IPA/RMNET, the modem and ADSP transports, and the Canoe machine and codec drivers. Keep both images from one build together. Wi-Fi association, SIM registration/mobile data, and actual speaker output still require a phone.
+The [hardware profile](profiles/hardware/vendor_dlkm) enables the real audio HAL and the three TFA98xx speaker links. Its current 82-module load list includes all 27 v30 modules, the Peach CNSS/qcacld station driver and its QRTR transport, IPA/RMNET, the modem and ADSP transports, and the Canoe machine and codec drivers. Keep both images from one build together. Wi-Fi association, SIM registration/mobile data, and actual speaker output still require a phone.
 
 The kernel uses the stock PCIe ITS/MSI and SMMU mappings. The WLAN client binds after its CNSS supplier. The modem uses a 4 MiB RMTFS UIO mapping and a dedicated below-4-GiB allocation for PAS metadata. The kernel starts the ADSP and exposes the modem through remoteproc to the vendor power-management service. The I²C controller admits the three speaker addresses on QUP3 and keeps the QUP1 fuel gauge read-only.
 
@@ -51,7 +51,10 @@ The group test boots four guests on the same Image. Each includes the v30 module
 
 For a Wi-Fi-only device trial, pair the v30 `vendor_dlkm/etc` files with
 `profiles/wlan/vendor_dlkm/lib/modules/modules.load`. The list contains the
-desktop modules and the Peach dependencies. Run the extracted-image test with
+desktop modules and the Peach dependencies. The v34 image omitted the QRTR
+transport for the MHI IPCR firmware channel. The guest now checks that a
+Peach profile registers the MHI transport driver, and the host checks the
+signed module's IPCR alias. Run the extracted-image test with
 that image's own `modules.load`. The guest reads the running Canoe driver's
 fabric tables and checks PCIe node 4003 through DDR node 4512, the IPA clock,
 and the six BCM resource indices. The host checks the five CRM power states
