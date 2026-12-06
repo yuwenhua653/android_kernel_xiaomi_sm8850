@@ -107,6 +107,32 @@ enum qcom_socinfo_feature_code {
 #define SOCINFO_FC_Yn(n)		(0xf1 + (n))
 #define SOCINFO_FC_INT_MAX		SOCINFO_FC_Yn(0xf)
 
+enum subset_part_type {
+	PART_UNKNOWN,
+	PART_GPU,
+	PART_VIDEO,
+	PART_CAMERA,
+	PART_DISPLAY,
+	PART_AUDIO,
+	PART_MODEM,
+	PART_WLAN,
+	PART_COMP,
+	PART_SENSORS,
+	PART_NPU,
+	PART_SPSS,
+	PART_NAV,
+	PART_COMP1,
+	PART_DISPLAY1,
+	PART_NSP,
+	PART_EVA,
+	PART_PCIE,
+	PART_CPU,
+	PART_DDR,
+	PART_SLC,
+	NUM_PARTS_MAX,
+};
+int qcom_socinfo_part_word(enum subset_part_type part, bool feature, u32 *value);
+
 /* Product codes */
 #define SOCINFO_PC_UNKNOWN		0
 #define SOCINFO_PCn(n)			((n) + 1)

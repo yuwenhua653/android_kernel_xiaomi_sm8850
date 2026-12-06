@@ -29,6 +29,7 @@
 	"8e18b30be5eed8a2c542f75c1bf1fae525f1b6f0744728887475b31cb573815e"
 #define SHA_GL_PROP \
 	"df2c9d14502ab1fe1e001e6a63cf866c268b7fb9b11e43c64bf9dab6e4aa2978"
+#define SHA_HARDWARE_PROP "6caf23155a01fb1c7a6eeafd1e548a9123bf9eccd06dd8950f8ba5882ba12ed0"
 #define SHA_AUDIO_XML \
 	"6f48e7d7648c130b6049e8593f6329893e832a7bcb782d054bb5cc3145fbf6e5"
 #define SHA_SENSORS_CONF \
@@ -133,19 +134,23 @@ static void myron_exec(void *unused, struct task_struct *task,
 static void bind_test_configs(struct callback_head *unused)
 {
 	struct path prop;
-	int ret, audio, sensors;
+	int ret, audio = 0, sensors;
+	bool hardware;
 
 	unregister_trace_sched_process_exec(myron_exec, NULL);
-	ret = checked_data("/vendor_dlkm/etc/build.prop",
-			   SHA_ORIGINAL_PROP, &prop, true);
+	ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_HARDWARE_PROP, &prop, true);
+	hardware = !ret;
+	if (ret == -EBADMSG)
+		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_ORIGINAL_PROP, &prop, true);
 	if (ret) {
 		pr_notice("disabled build.prop ret=%d\n", ret);
 		return;
 	}
 	path_put(&prop);
 
-	audio = bind_data("/vendor_dlkm/etc/myron25_audio.xml", SHA_AUDIO_XML,
-			  myron_audio, SHA_ORIGINAL_XML);
+	if (!hardware)
+		audio = bind_data("/vendor_dlkm/etc/myron25_audio.xml", SHA_AUDIO_XML,
+				  myron_audio, SHA_ORIGINAL_XML);
 	sensors = bind_data("/vendor_dlkm/etc/myron25_sensors.conf",
 			    SHA_SENSORS_CONF, myron_sensors, SHA_ORIGINAL_CONF);
 	pr_notice("readonly binds audio=%d sensors=%d\n", audio, sensors);

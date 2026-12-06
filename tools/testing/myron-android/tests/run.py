@@ -45,3 +45,10 @@ if __name__ == "__main__":
     check("audio", a.modules / "qcom/opensource/audio-kernel/dsp/msm_audio_ion.c",
           ["msm_audio_sg_phys_range", "msm_audio_set_ownership", "msm_audio_release_entry"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
+    check("wlan_iova", a.modules / "qcom/opensource/wlan/platform/cnss2/pci_qcom.c", ["cnss_parse_iova_window"])
+    check("i2c", a.kernel / "drivers/i2c/busses/myron/i2c-msm-geni.c", ["myron_i2c_messages_allowed"])
+    check("rmtfs", a.kernel / "drivers/uio/uio_qcom_rmtfs.c", ["rmtfs_phys_range", "rmtfs_share", "rmtfs_reclaim"])
+    check("pcie_wake", a.kernel / "drivers/pci/controller/pci-msm.c",
+          ["msm_pcie_cesta_enable_drv", "msm_pcie_cesta_disable_drv"])
+    check("wlan_probe", a.modules / "qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c",
+          ["hdd_peach_probe", "hdd_peach_remove"])

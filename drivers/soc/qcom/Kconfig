@@ -162,6 +162,17 @@ config QCOM_RAMP_CTRL
 	  cores on some Qualcomm SoCs.
 	  Say y here to enable support for the ramp controller.
 
+config QCOM_PCIE_PDC
+	bool "Qualcomm PCIe wake interrupt controller"
+	depends on ARCH_QCOM && OF
+
+config QCOM_RAMDUMP
+	tristate "Qualcomm ELF peripheral dumps"
+	depends on ARCH_QCOM
+	select WANT_DEV_COREDUMP
+	help
+	  Export Qualcomm peripheral dump segments through devcoredump.
+
 config QCOM_RMTFS_MEM
 	tristate "Qualcomm Remote Filesystem memory driver"
 	depends on ARCH_QCOM || COMPILE_TEST

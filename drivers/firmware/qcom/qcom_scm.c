@@ -590,9 +590,10 @@ static void qcom_scm_set_download_mode(u32 dload_mode)
  * track the metadata allocation, this needs to be released by invoking
  * qcom_scm_pas_metadata_release() by the caller.
  */
-int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
+static int scm_pas_init_image(struct device *dma_dev, u32 peripheral, const void *metadata, size_t size,
 			    struct qcom_scm_pas_metadata *ctx)
 {
+	struct device *alloc_dev = dma_dev ? dma_dev : __scm->dev;
 	dma_addr_t mdata_phys;
 	void *mdata_buf;
 	int ret;
@@ -659,13 +660,17 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
 			memset(mdata_buf, 0, SZ_64K);
 		}
 	} else {
-		mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys, GFP_KERNEL);
+		mdata_buf = dma_alloc_coherent(alloc_dev, size, &mdata_phys, GFP_KERNEL);
 	}
 	if (!mdata_buf) {
 		ret = -ENOMEM;
 		goto report;
 	}
 
+	if (dma_dev && (mdata_phys > U32_MAX || size - 1 > U32_MAX - mdata_phys)) {
+		ret = -ERANGE;
+		goto out;
+	}
 	memcpy(mdata_buf, metadata, size);
 
 	stage = "clk";
@@ -693,7 +698,7 @@ out:
 	if (slot && ret < 0) {
 		smp_store_release(&slot->owner, NULL);
 	} else if (ret < 0 || !ctx) {
-		dma_free_coherent(__scm->dev, size, mdata_buf, mdata_phys);
+		dma_free_coherent(alloc_dev, size, mdata_buf, mdata_phys);
 	} else if (ctx) {
 		ctx->ptr = mdata_buf;
 		ctx->phys = mdata_phys;
@@ -715,7 +720,33 @@ report:
 	}
 	return result;
 }
+int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
+			    struct qcom_scm_pas_metadata *ctx)
+{
+	return scm_pas_init_image(NULL, peripheral, metadata, size, ctx);
+}
 EXPORT_SYMBOL_GPL(qcom_scm_pas_init_image);
+
+int qcom_scm_pas_init_image_dma32(struct device *dma_dev, u32 peripheral,
+				  const void *metadata, size_t size,
+				  struct qcom_scm_pas_metadata *ctx)
+{
+	if (!dma_dev || !ctx || !size || (peripheral != 4 && peripheral != 0x26))
+		return -EINVAL;
+	if (ctx->ptr)
+		return -EBUSY;
+	return scm_pas_init_image(dma_dev, peripheral, metadata, size, ctx);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_pas_init_image_dma32);
+
+void qcom_scm_pas_release_dma32(struct device *dma_dev, struct qcom_scm_pas_metadata *ctx)
+{
+	if (!ctx->ptr)
+		return;
+	dma_free_coherent(dma_dev, ctx->size, ctx->ptr, ctx->phys);
+	memset(ctx, 0, sizeof(*ctx));
+}
+EXPORT_SYMBOL_GPL(qcom_scm_pas_release_dma32);
 
 /**
  * qcom_scm_pas_metadata_release() - release metadata context
@@ -1167,6 +1198,46 @@ int qcom_scm_mem_protect_sd_ctrl(u32 devid, phys_addr_t mem_addr, u64 mem_size,
 	return ret ? ret : res.result[0];
 }
 EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_sd_ctrl);
+
+int qcom_scm_get_sec_dump_state(u32 *dump_state)
+{
+	int ret;
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_UTIL,
+		.cmd = QCOM_SCM_UTIL_GET_SEC_DUMP_STATE,
+		.owner = ARM_SMCCC_OWNER_SIP
+	};
+	struct qcom_scm_res res;
+
+	if (!dump_state)
+		return -EINVAL;
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+
+	if (!ret)
+		*dump_state = res.result[0];
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_scm_get_sec_dump_state);
+
+int qcom_scm_mem_protect_region_id(phys_addr_t paddr, size_t size)
+{
+	struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_MP,
+		.cmd = QCOM_SCM_MP_MEM_PROTECT_REGION_ID,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.args[0] = paddr,
+		.args[1] = size,
+		.arginfo = QCOM_SCM_ARGS(2),
+	};
+
+	if (!qcom_scm_is_available())
+		return -EPROBE_DEFER;
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_region_id);
 
 static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
 				 size_t mem_sz, phys_addr_t src, size_t src_sz,

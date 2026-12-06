@@ -13,7 +13,7 @@ ext=$build/external
 mkdir -p "$out" "$ext"
 out=$(realpath "$out")
 ext=$(realpath "$ext")
-export ARCH=arm64 LLVM=1
+export ARCH=arm64 LLVM=1 LOCALVERSION=
 jobs=${JOBS:-4}
 fragment=$kernel/arch/arm64/configs/vendor/myron_6_18_hardware.config
 "$kernel/scripts/kconfig/merge_config.sh" -m -O "$out" "$here/source/baseline.config" "$fragment"
@@ -34,17 +34,12 @@ external synx-kernel KBUILD_EXTRA_SYMBOLS= ipclite.ko
 external display-drivers KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/hfi_core/Module.symvers" msm_drm.ko
 external graphics-kernel KBUILD_EXTRA_SYMBOLS= msm_kgsl.ko
 external dsp-kernel KBUILD_EXTRA_SYMBOLS= frpc-adsprpc.ko
-external datarmnet-ext/mem KBUILD_EXTRA_SYMBOLS= rmnet_mem.ko
-external dataipa KBUILD_EXTRA_SYMBOLS= gsim.ko
-external audio-kernel KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/msm_ext_display/Module.symvers" \
-    gpr_dlkm.ko audio_pkt_dlkm.ko audpkt_ion_dlkm.ko adsp_loader_dlkm.ko \
-    q6_notifier_dlkm.ko q6_pdr_dlkm.ko snd_event_dlkm.ko spf_core_dlkm.ko
-external wlan/platform cnss2/power.o
-external datarmnet rmnet_ctl.o rmnet_core.o
+external audio-kernel KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/msm_ext_display/Module.symvers" modules
+bash "$here/check-network-build.sh"
 make "${args[@]}" M="$here/tests/fixtures" MO="$build/vm-fixtures" modules
 python3 "$here/tests/run.py" "$kernel" "$modules"
 python3 "$here/tests/gdsc-check.py" "$kernel"
 python3 "$here/tests/zap-check.py" "$modules"
 python3 "$here/tests/test-scm.py" "$kernel"
-python3 "$here/tests/test_vm.py" --out "$out" --ext "$ext" --modules "$here/tests/vm-modules.txt" \
+python3 "$here/tests/test_vm.py" --out "$out" --ext "$ext" --modules "$here/tests/vm-hardware-modules.txt" \
     --fixtures "$build/vm-fixtures" --log "$build/qemu.log"

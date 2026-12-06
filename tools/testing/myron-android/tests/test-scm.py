@@ -3,7 +3,7 @@ import os,subprocess,tempfile,sys
 from pathlib import Path
 kernel = Path(sys.argv[1] if len(sys.argv) > 1 else "kernel")
 src = (kernel / "drivers/firmware/qcom/qcom_scm.c").read_text()
-func=src[src.index("int qcom_scm_pas_init_image("):src.index("EXPORT_SYMBOL_GPL(qcom_scm_pas_metadata_release);")]
+func=src[src.index("static int scm_pas_init_image("):src.index("EXPORT_SYMBOL_GPL(qcom_scm_pas_metadata_release);")]
 stubs=r"""
 #include <stdbool.h>
 #include <stdint.h>
@@ -33,7 +33,12 @@ struct qcom_scm_res {uint64_t result[3];};
 #define cmpxchg(p,old,new) __sync_val_compare_and_swap(p,old,new)
 #define smp_store_release(p,v) __atomic_store_n(p,v,__ATOMIC_RELEASE)
 struct myron_pas_slot { void *buf; dma_addr_t dma; struct qcom_scm_pas_metadata *owner; };
-struct scm {struct myron_pas_slot adsp[2]; int dev, zap_lock; void *zap_buf; dma_addr_t zap_dma; bool zap_try_dynamic;} obj, *__scm=&obj;
+struct device { int id; };
+#define U32_MAX UINT32_MAX
+static struct device low_dev;
+static bool high_dma;
+static void *last_cpu;
+struct scm {struct myron_pas_slot adsp[2]; struct device *dev; int zap_lock; void *zap_buf; dma_addr_t zap_dma; bool zap_try_dynamic;} obj, *__scm=&obj;
 static char pool[SZ_64K],md[SZ_64K+1];
 static int alloc_fail, clk, bw, clkerr,bwerr,callerr,reply;
 static int frees,calls;
@@ -41,19 +46,19 @@ static size_t n;
 static bool used_pool;
 static void mutex_lock(int *l){assert(!*l);*l=1;}
 static void mutex_unlock(int *l){assert(*l);*l=0;}
-static void *dma_alloc_coherent(int d,size_t s,dma_addr_t *a,int f){
+static void *dma_alloc_coherent(struct device *d,size_t s,dma_addr_t *a,int f){
  if(alloc_fail)return NULL;
- void *p=malloc(s);*a=(uintptr_t)p;return p;}
-static void dma_free_coherent(int d,size_t s,void *p,dma_addr_t a){
- assert(p!=(void*)pool && (void*)a==p);free(p);frees++;}
+ void *p=malloc(s);last_cpu=p;*a=d==&low_dev?(high_dma ? (uint64_t)UINT32_MAX-1 : 0x1000):(uintptr_t)p;return p;}
+static void dma_free_coherent(struct device *d,size_t s,void *p,dma_addr_t a){
+ assert(p!=(void*)pool && ((void*)a==p || (d==&low_dev && p==last_cpu)));free(p);frees++;}
 static int qcom_scm_clk_enable(void){if(!clkerr)clk++;return clkerr;}
 static void qcom_scm_clk_disable(void){clk--;}
 static int qcom_scm_bw_enable(void){if(!bwerr)bw++;return bwerr;}
 static void qcom_scm_bw_disable(void){bw--;}
-static int qcom_scm_call(int d,struct qcom_scm_desc *desc,struct qcom_scm_res *r){
+static int qcom_scm_call(struct device *d,struct qcom_scm_desc *desc,struct qcom_scm_res *r){
  assert(clk==1 && bw==1 && desc->cmd==QCOM_SCM_PIL_PAS_INIT_IMAGE);
  used_pool=desc->args[1]==(uintptr_t)pool;
- assert(!memcmp((void*)desc->args[1],md,n));calls++;r->result[0]=reply;return callerr;}
+ assert(!memcmp(desc->args[1]==0x1000?last_cpu:(void*)desc->args[1],md,n));calls++;r->result[0]=reply;return callerr;}
 """
 tests=r"""
 static int run(int id,struct qcom_scm_pas_metadata *ctx){
@@ -104,6 +109,13 @@ int main(void){
  qcom_scm_pas_metadata_release(&a);
  assert(run(18,&c)==0 && c.ptr!=img && c.ptr!=dtb);
  qcom_scm_pas_metadata_release(&c);
+ n=32;assert(qcom_scm_pas_init_image_dma32(&low_dev,4,md,n,&c)==0 && c.phys==0x1000);
+ assert(qcom_scm_pas_init_image_dma32(&low_dev,4,md,n,&c)==-EBUSY);
+ qcom_scm_pas_release_dma32(&low_dev,&c);qcom_scm_pas_release_dma32(&low_dev,&c);
+ high_dma=true;count=calls;assert(qcom_scm_pas_init_image_dma32(&low_dev,0x26,md,n,&c)==-ERANGE && calls==count && !c.ptr);
+ assert(qcom_scm_pas_init_image_dma32(&low_dev,13,md,n,&c)==-EINVAL);
+ high_dma=false;callerr=-EIO;assert(qcom_scm_pas_init_image_dma32(&low_dev,4,md,n,&c)==-EIO && !c.ptr);
+ puts("PASS modem PAS 4 and 38: device-local CMA, 32-bit end bounds, busy context, release and transport failure");
  puts("MYRON31_ADSP_SCM_OK overlapping DTB and image, contention, reuse, size bounds, errors and GPU independence");
  puts("MYRON29_SCM_TEST_OK low-memory, bounds, transport, secure errors, clock, bandwidth, context and other peripherals");
 }

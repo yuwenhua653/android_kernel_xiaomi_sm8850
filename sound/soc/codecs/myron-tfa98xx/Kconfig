@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config MYRON_TFA98XX
+	tristate "NXP TFA98xx amplifiers on Xiaomi Myron"
+	depends on I2C && SND_SOC && OF && GPIOLIB
+	select REGMAP_I2C
+	default n
+	help
+	  ASoC component for the three I2C amplifiers on the Myron primary
+	  TDM bus. The device-specific TFA container is supplied by Android.

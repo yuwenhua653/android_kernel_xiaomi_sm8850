@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_platform.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
@@ -38,6 +39,7 @@
 #define MAX_ASSIGN_COUNT 3
 
 struct qcom_pas_data {
+	bool needs_rmtfs;
 	unsigned int canoe_rails;
 	unsigned int boot_delay;
 	int crash_reason_smem;
@@ -66,6 +68,7 @@ struct qcom_pas_data {
 };
 
 struct qcom_pas {
+	bool dma32;
 	unsigned int canoe_rails;
 	unsigned int rails_on;
 	unsigned int assigned_mask;
@@ -291,6 +294,14 @@ static void canoe_deferred_boot(struct work_struct *work)
 	dev_info(pas->dev, "MYRON28 %s firmware boot rc=%d\n", pas->info_name, rc);
 }
 
+static void canoe_release_metadata(struct qcom_pas *pas, struct qcom_scm_pas_metadata *ctx)
+{
+	if (pas->dma32)
+		qcom_scm_pas_release_dma32(pas->dev, ctx);
+	else
+		qcom_scm_pas_metadata_release(ctx);
+}
+
 static void qcom_pas_handover(struct qcom_q6v5 *q6v5);
 
 /* The main image depends on its DTB. Keep the owned resources on a
@@ -350,9 +361,9 @@ static int qcom_pas_unprepare(struct rproc *rproc)
 	 * auth_and_reset() was successful, but in other cases clean it up
 	 * here.
 	 */
-	qcom_scm_pas_metadata_release(&pas->pas_metadata);
+	canoe_release_metadata(pas, &pas->pas_metadata);
 	if (pas->dtb_pas_id)
-		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
+		canoe_release_metadata(pas, &pas->dtb_pas_metadata);
 
 	return 0;
 }
@@ -399,7 +410,10 @@ static int canoe_mdt_init(struct qcom_pas *pas, const struct firmware *fw,
 	do {
 		if (tries)
 			msleep(40 * tries);
-		rc = qcom_mdt_pas_init(pas->dev, fw, name, id, base, ctx);
+		if (pas->dma32)
+			rc = qcom_mdt_pas_init_dma32(pas->dev, fw, name, id, base, ctx);
+		else
+			rc = qcom_mdt_pas_init(pas->dev, fw, name, id, base, ctx);
 		if (pas->canoe_rails && (tries || rc))
 			dev_info(pas->dev, "MYRON28 %s metadata try=%u rc=%d\n",
 				 name, tries, rc);
@@ -436,7 +450,7 @@ static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 						    pas->dtb_mem_size, &pas->dtb_mem_reloc);
 		release_firmware(dtb);
 		if (ret) {
-			qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
+			canoe_release_metadata(pas, &pas->dtb_pas_metadata);
 			return ret;
 		}
 	}
@@ -528,9 +542,9 @@ static int qcom_pas_start(struct rproc *rproc)
 		goto power_down;
 	}
 
-	qcom_scm_pas_metadata_release(&pas->pas_metadata);
+	canoe_release_metadata(pas, &pas->pas_metadata);
 	if (pas->dtb_pas_id)
-		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
+		canoe_release_metadata(pas, &pas->dtb_pas_metadata);
 
 	return 0;
 
@@ -867,6 +881,42 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	}
 }
 
+static void canoe_release_cma(void *data)
+{
+	of_reserved_mem_device_release(data);
+}
+
+static int canoe_modem_link_rmtfs(struct device *dev)
+{
+	struct platform_device *supplier;
+	struct device_node *np;
+	struct device_link *link;
+	u32 client;
+	int ret = -EPROBE_DEFER;
+
+	for_each_compatible_node(np, NULL, "qcom,sharedmem-uio") {
+		if (!of_device_is_available(np) ||
+		    of_property_match_string(np, "reg-names", "rmtfs") != 0 ||
+		    of_property_read_u32(np, "qcom,client-id", &client) || client != 1)
+			continue;
+		supplier = of_find_device_by_node(np);
+		of_node_put(np);
+		if (!supplier)
+			return -EPROBE_DEFER;
+		if (device_trylock(&supplier->dev)) {
+			if (device_is_bound(&supplier->dev)) {
+				link = device_link_add(dev, &supplier->dev,
+						       DL_FLAG_AUTOREMOVE_CONSUMER);
+				ret = link ? 0 : -EINVAL;
+			}
+			device_unlock(&supplier->dev);
+		}
+		put_device(&supplier->dev);
+		return ret;
+	}
+	return -ENODEV;
+}
+
 static int qcom_pas_probe(struct platform_device *pdev)
 {
 	const struct qcom_pas_data *desc;
@@ -882,6 +932,21 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;
+
+	if (desc->needs_rmtfs) {
+		ret = of_reserved_mem_device_init_by_idx(&pdev->dev, pdev->dev.of_node, 2);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "modem metadata CMA\n");
+		ret = devm_add_action_or_reset(&pdev->dev, canoe_release_cma, &pdev->dev);
+		if (ret)
+			return ret;
+		ret = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "modem 32-bit DMA mask\n");
+		ret = canoe_modem_link_rmtfs(&pdev->dev);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "waiting for modem RMTFS UIO\n");
+	}
 
 	fw_name = desc->firmware_name;
 	ret = of_property_read_string(pdev->dev.of_node, "firmware-name",
@@ -913,6 +978,7 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	pas = rproc->priv;
 	pas->dev = &pdev->dev;
 	pas->canoe_rails = desc->canoe_rails;
+	pas->dma32 = desc->needs_rmtfs;
 	INIT_DELAYED_WORK(&pas->deferred_boot, canoe_deferred_boot);
 	pas->rproc = rproc;
 	pas->minidump_id = desc->minidump_id;
@@ -1667,6 +1733,7 @@ static const struct qcom_pas_data canoe_adsp = {
 };
 
 #if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
+#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM)
 static const struct qcom_pas_data canoe_cdsp = {
 	.canoe_rails = 3, .boot_delay = 36,
 	.crash_reason_smem = 601, .smem_host_id = 5, .minidump_id = 7,
@@ -1675,7 +1742,9 @@ static const struct qcom_pas_data canoe_cdsp = {
 	.load_state = "cdsp", .ssr_name = "cdsp", .sysmon_name = "cdsp", .ssctl_id = 0x17,
 };
 
+#endif
 static const struct qcom_pas_data canoe_modem = {
+	.needs_rmtfs = true,
 	.canoe_rails = 2, .crash_reason_smem = 421, .minidump_id = 3,
 	.firmware_name = "modem.mdt", .dtb_firmware_name = "modem_dtb.mdt",
 	.pas_id = 4, .dtb_pas_id = 0x26, .decrypt_shutdown = true,
@@ -1688,7 +1757,9 @@ static const struct qcom_pas_data canoe_modem = {
 static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,canoe-adsp-pas", .data = &canoe_adsp },
 #if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
+#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM)
 	{ .compatible = "qcom,canoe-cdsp-pas", .data = &canoe_cdsp },
+#endif
 	{ .compatible = "qcom,canoe-modem-pas", .data = &canoe_modem },
 #endif
 	{ .compatible = "qcom,milos-adsp-pas", .data = &sm8550_adsp_resource},

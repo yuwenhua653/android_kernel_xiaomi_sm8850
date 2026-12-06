@@ -247,6 +247,14 @@ config QCOM_MYRON_PAS_ADSP_ONLY
 	  Omit Canoe CDSP and modem from the PAS driver's device table.
 	  Android can request a remote processor even with auto-boot off.
 
+config QCOM_MYRON_PAS_MODEM
+	bool "Myron audio DSP and demand-started modem"
+	depends on TARGET_PRODUCT_MYRON && QCOM_Q6V5_PAS && !QCOM_MYRON_PAS_ADSP_ONLY
+	depends on UIO_QCOM_RMTFS
+	help
+	  Keep CDSP disabled. Require the RMTFS UIO supplier before exposing
+	  the modem to Android's remote processor loader.
+
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"
 	depends on OF && ARCH_QCOM

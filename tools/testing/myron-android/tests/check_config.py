@@ -25,6 +25,8 @@ if __name__ == "__main__":
     ko = a.out / "drivers/remoteproc/qcom_q6v5_pas.ko"
     aliases = subprocess.check_output(["modinfo","-F","alias",ko],text=True)
     assert "qcom,canoe-adsp-pas" in aliases
-    assert "qcom,canoe-cdsp-pas" not in aliases and "qcom,canoe-modem-pas" not in aliases
-    print("PASS final .config: desktop/QRTR base, 12 requested hardware entries and six selected providers")
-    print("PASS linked PAS ELF: Canoe ADSP present, no Canoe modem or CDSP alias")
+    assert "qcom,canoe-cdsp-pas" not in aliases
+    modem = new.get("CONFIG_QCOM_MYRON_PAS_MODEM") == "y"
+    assert ("qcom,canoe-modem-pas" in aliases) == modem
+    print(f"PASS final .config: desktop/QRTR base, {len(config(a.fragment))} requested hardware entries and six selected providers")
+    print(f"PASS linked PAS ELF: Canoe ADSP present, modem={modem}, CDSP disabled")

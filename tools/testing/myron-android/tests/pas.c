@@ -51,7 +51,7 @@ static int canoe_mdt_init(struct qcom_pas *p, const struct firmware *fw, const c
 static int qcom_mdt_load_no_init(void *dev, const struct firmware *fw, const char *name,
                                  void *region, unsigned long phys, size_t size, unsigned long *reloc)
 { return fail == (fw->image == 36 ? DTB_LOAD : MAIN_LOAD) ? -EIO : 0; }
-static void qcom_scm_pas_metadata_release(struct meta *m) { m->owned = false; }
+static void canoe_release_metadata(struct qcom_pas *p, struct meta *m) { m->owned = false; }
 static int qcom_scm_pas_auth_and_reset(int id) { return fail == (id == 36 ? DTB_AUTH : MAIN_AUTH) ? -EACCES : 0; }
 static int qcom_scm_pas_shutdown(int id) { assert(nseq < 12); seq[nseq++] = id; return fail_shutdown == id ? -EBUSY : 0; }
 static int qcom_pas_shutdown_poll_decrypt(struct qcom_pas *p) { return qcom_scm_pas_shutdown(p->pas_id); }

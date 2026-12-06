@@ -21,4 +21,9 @@ struct qcom_kgsl_csw *qcom_kgsl_csw_alloc(struct iommu_domain *domain,
 					  unsigned long iova, size_t size);
 void qcom_kgsl_csw_free(struct qcom_kgsl_csw *csw);
 
+struct notifier_block;
+int qcom_smmu_register_fault_notifier(struct iommu_domain *domain,
+				     struct notifier_block *notifier);
+void qcom_smmu_unregister_fault_notifier(struct iommu_domain *domain,
+					struct notifier_block *notifier);
 #endif

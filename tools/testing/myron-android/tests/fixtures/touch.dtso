@@ -43,3 +43,11 @@
 		compatible = "mca,business_battery";
 	};
 };
+
+&{/} {
+	/* Allow the vendor QMI services to register on QRTR. QEMU has no radio. */
+	wlan-service-test {
+		compatible = "qcom,cnss-peach";
+		qcom,wlan;
+	};
+};

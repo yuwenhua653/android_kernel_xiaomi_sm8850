@@ -22,6 +22,8 @@ def main():
     p.add_argument("--log", type=Path, required=True)
     p.add_argument("--modules", type=Path, required=True)
     p.add_argument("--fixtures", type=Path, help="Directory containing the built fixture.ko and myron_bq_mock.ko")
+    p.add_argument("--signed-dir", type=Path, help="Extracted lib/modules from the candidate EROFS image")
+    p.add_argument("--image", type=Path, help="Kernel extracted from the candidate Android boot image")
     a = p.parse_args()
     normalize = lambda name: name.replace("-", "_")
     objects = {normalize(k.stem): k for directory in (a.out, a.ext) for k in directory.rglob("*.ko")}
@@ -52,7 +54,13 @@ def main():
                 unsigned = t / "unsigned"
                 shutil.copyfile(f, unsigned)
                 entries.append(f"file /unsigned.ko {unsigned} 0400 0 0")
-            run([a.out / "scripts/sign-file", "sha1", a.out / "certs/signing_key.pem", a.out / "certs/signing_key.x509", f])
+            if a.signed_dir:
+                source = a.signed_dir / f.name
+                if not value(source, "signer") or value(source, "vermagic") != value(objects[name],"vermagic"):
+                    raise ValueError(f"unmatched signed module: {name}")
+                shutil.copyfile(source, f)
+            else:
+                run([a.out / "scripts/sign-file", "sha1", a.out / "certs/signing_key.pem", a.out / "certs/signing_key.x509", f])
             entries.append(f"file /modules/{f.name} {f} 0400 0 0")
         if a.fixtures:
             for src, dst in (("fixture.ko","fixture.ko"),("myron_bq_mock.ko","gauge-test.ko")):
@@ -61,6 +69,13 @@ def main():
                 run(["llvm-strip","--strip-debug",f])
                 run([a.out / "scripts/sign-file", "sha1", a.out / "certs/signing_key.pem", a.out / "certs/signing_key.x509", f])
                 entries.append(f"file /{dst} {f} 0400 0 0")
+        if a.signed_dir:
+            if a.signed_dir.joinpath("modules.load").read_text().split() != ordered:
+                raise ValueError("guest insertion order differs from the EROFS boot load list")
+            if set(ordered) != {normalize(k.stem) for k in a.signed_dir.glob("*.ko")}:
+                raise ValueError("guest inventory differs from the EROFS module set")
+            if a.signed_dir.joinpath("modules.options").read_text().split() != ["options", "machine_dlkm", "myron_tfa_links=1"]:
+                raise ValueError("missing three-codec machine option")
         listing = t / "order"
         listing.write_text("".join(n+".ko\n" for n in ordered))
         entries.append(f"file /modules.order {listing} 0400 0 0")
@@ -71,7 +86,7 @@ def main():
         cpio.write_bytes(gzip.compress(archive, compresslevel=1))
         command = ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "max", "-m", "1408", "-smp", "2",
                    "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
-                   "-kernel", a.out / "arch/arm64/boot/Image", "-initrd", cpio,
+                   "-kernel", a.image or a.out / "arch/arm64/boot/Image", "-initrd", cpio,
                    "-append", "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init module.sig_enforce=1 printk.devkmsg=on panic=-1 nokaslr"]
         if a.fixtures:
             run(["qemu-system-aarch64","-M",f"virt,gic-version=3,dumpdtb={t / 'base.dtb'}","-cpu","max",
@@ -85,6 +100,10 @@ def main():
         loaded = re.findall(r"PASS module ([\w-]+)\.ko", output)
         if loaded != ordered or "MYRON_618_OFFLINE_PASS" not in output or "MYRON_TEST_FAILED" in output:
             raise RuntimeError(f"only {len(loaded)} of {len(ordered)} completed; inspect {a.log}")
+        if re.search(r"BUG:|Oops:|Kernel panic|WARNING: CPU:", output):
+            raise RuntimeError("guest kernel reported a fault or warning")
+        if a.signed_dir and "MYRON_PEACH_NO_ENDPOINT_OK" not in output:
+            raise RuntimeError("missing no-endpoint control")
         if a.fixtures:
             if "MYRON29_MOCK_GAUGE_OK" not in output or "MYRON27_VM_EVDEV_OK" not in output:
                 raise RuntimeError("missing fixture confirmation")

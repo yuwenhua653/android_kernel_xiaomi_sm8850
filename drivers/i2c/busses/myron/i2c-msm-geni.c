@@ -175,6 +175,7 @@ struct gsi_i2c_tre_queue {
 };
 
 struct geni_i2c_dev {
+	bool speaker_bus;
 	struct device *dev;
 	void __iomem *base;
 	unsigned int tx_wm;
@@ -2936,6 +2937,30 @@ geni_i2c_execute_xfer_exit:
 	return ret;
 }
 
+static bool myron_i2c_messages_allowed(bool speaker_bus, const struct i2c_msg *msgs, int num)
+{
+	int i;
+
+	if (!msgs || num <= 0)
+		return false;
+	if (speaker_bus) {
+		/* Dedicated QUP3 SE0. All three I2C clients are NXP audio amplifiers. */
+		for (i = 0; i < num; i++) {
+			if (msgs[i].addr < 0x34 || msgs[i].addr > 0x36 ||
+			    (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
+				return false;
+		}
+		return true;
+	}
+	/* Shared QUP1 SE5. Only the BQ27Z561 status and capacity reads are owned here. */
+	return num == 2 && msgs[0].addr == 0x55 && msgs[1].addr == 0x55 &&
+	       !(msgs[0].flags & ~I2C_M_DMA_SAFE) &&
+	       (msgs[1].flags & ~I2C_M_DMA_SAFE) == I2C_M_RD &&
+	       msgs[0].len == 1 && msgs[0].buf &&
+	       ((msgs[0].buf[0] == 0x06 && msgs[1].len == 16) ||
+		(msgs[0].buf[0] == 0x2a && msgs[1].len == 6));
+}
+
 /**
  * geni_i2c_xfer() - Performs non GSI mode data transfer
  * @adap: Master controller handle
@@ -2953,15 +2978,7 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 	unsigned long long start_time;
 	u32 i = 0;
 
-	/* SE5 is shared with remote clients and has charge pumps at other
-	 * addresses. Admit only the gauge's two pointer + read transfers.
-	 */
-	if (num != 2 || msgs[0].addr != 0x55 || msgs[1].addr != 0x55 ||
-	    (msgs[0].flags & ~I2C_M_DMA_SAFE) ||
-	    (msgs[1].flags & ~I2C_M_DMA_SAFE) != I2C_M_RD ||
-	    msgs[0].len != 1 ||
-	    !((msgs[0].buf[0] == 0x06 && msgs[1].len == 16) ||
-	      (msgs[0].buf[0] == 0x2a && msgs[1].len == 6)))
+	if (!myron_i2c_messages_allowed(gi2c->speaker_bus, msgs, num))
 		return -EOPNOTSUPP;
 
 	start_time = geni_capture_start_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
@@ -3297,13 +3314,16 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
 	    !of_machine_is_compatible("qcom,canoe") ||
-	    !res || resource_size(res) != 0x4000 || res->start != 0x00a94000 ||
-	    !of_property_read_bool(dev->of_node, "qcom,shared"))
+	    !res || resource_size(res) != 0x4000)
+		return -ENODEV;
+	/* QUP1 SE5 is shared with the gauge; QUP3 SE0 serves the three amps. */
+	if (!((res->start == 0x00a94000 && of_property_read_bool(dev->of_node, "qcom,shared")) ||
+	      (res->start == 0x01980000 && !of_property_read_bool(dev->of_node, "qcom,shared"))))
 		return -ENODEV;
 	if (!dev->parent || !iommu_get_domain_for_dev(dev->parent) ||
 	    !iommu_is_dma_domain(iommu_get_domain_for_dev(dev->parent)))
-		return dev_err_probe(dev, -EPROBE_DEFER, "MYRON28 QUP1 DMA domain\n");
-	dev_info(dev, "MYRON28 shared SE5 I2C probe\n");
+		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for the QUP DMA domain\n");
+	dev_dbg(dev, "GENI I2C at %pa\n", &res->start);
 	gi2c = devm_kzalloc(&pdev->dev, sizeof(*gi2c), GFP_KERNEL);
 	if (!gi2c)
 		return -ENOMEM;
@@ -3313,6 +3333,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		gi2c_dev_dbg[arr_idx++] = gi2c;
 
 	gi2c->dev = dev;
+	gi2c->speaker_bus = res->start == 0x01980000;
 
 	pr_info("boot_kpi: M - DRIVER GENI_I2C Init\n");
 
@@ -3920,4 +3941,4 @@ module_exit(i2c_dev_exit);
 MODULE_LICENSE("GPL");
 MODULE_ALIAS("platform:i2c_geni");
 
-MODULE_DESCRIPTION("Myron shared QUP1 BQ27Z561 read transport");
+MODULE_DESCRIPTION("Myron QUP1 fuel gauge and QUP3 audio I2C transport");

@@ -783,6 +783,38 @@ static void socinfo_debugfs_init(struct qcom_socinfo *qcom_socinfo,
 static void socinfo_debugfs_exit(struct qcom_socinfo *qcom_socinfo) {  }
 #endif /* CONFIG_DEBUG_FS */
 
+/* Read a single 32-bit part entry from the versioned SMEM table. */
+int qcom_socinfo_part_word(enum subset_part_type part, bool feature, u32 *value)
+{
+	const struct socinfo *info;
+	size_t size;
+	u32 offset, version;
+
+	if (!value || part <= PART_UNKNOWN || part >= NUM_PARTS_MAX)
+		return -EINVAL;
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	if (size < offsetofend(struct socinfo, nsubset_parts_array_offset))
+		return -ENODATA;
+	version = le32_to_cpu(info->fmt);
+	if (version < SOCINFO_VERSION(0, 14) ||
+	    part >= le32_to_cpu(info->num_subset_parts))
+		return -ENODATA;
+	if (feature && version >= SOCINFO_VERSION(0, 21)) {
+		if (size < offsetofend(struct socinfo, nsubpart_feat_array_offset))
+			return -ENODATA;
+		offset = le32_to_cpu(info->nsubpart_feat_array_offset);
+	} else {
+		offset = le32_to_cpu(info->nsubset_parts_array_offset);
+	}
+	if (!offset || offset > size || (size - offset) / sizeof(__le32) <= part)
+		return -EINVAL;
+	*value = get_unaligned_le32((const u8 *)info + offset + sizeof(__le32) * part);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_socinfo_part_word);
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;

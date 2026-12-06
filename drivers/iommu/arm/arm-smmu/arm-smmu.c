@@ -528,6 +528,7 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 			flags |= IOMMU_FAULT_TRANSACTION_STALLED;
 	}
 
+	atomic_notifier_call_chain(&smmu_domain->fault_notifiers, flags, &cfi.iova);
 	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova, flags);
 
 	if (ret == -ENOSYS && __ratelimit(&rs))
@@ -1014,6 +1015,7 @@ static struct iommu_domain *arm_smmu_domain_alloc_paging(struct device *dev)
 		return NULL;
 
 	mutex_init(&smmu_domain->init_mutex);
+	ATOMIC_INIT_NOTIFIER_HEAD(&smmu_domain->fault_notifiers);
 	spin_lock_init(&smmu_domain->cb_lock);
 	smmu_domain->domain.pgsize_bitmap = smmu->pgsize_bitmap;
 
@@ -1753,6 +1755,26 @@ int qcom_iommu_get_asid_nr(struct iommu_domain *domain)
 	return arm_smmu_context_id(domain, true);
 }
 EXPORT_SYMBOL_GPL(qcom_iommu_get_asid_nr);
+
+/* DMA domains already own their IOVA cookie. Fault observers must coexist
+ * with the DMA API and the normal IOMMU fault disposition.
+ */
+int qcom_smmu_register_fault_notifier(struct iommu_domain *domain,
+				     struct notifier_block *notifier)
+{
+	if (!domain || domain->ops != arm_smmu_ops.default_domain_ops)
+		return -EOPNOTSUPP;
+	return atomic_notifier_chain_register(&to_smmu_domain(domain)->fault_notifiers,
+					      notifier);
+}
+EXPORT_SYMBOL_GPL(qcom_smmu_register_fault_notifier);
+
+void qcom_smmu_unregister_fault_notifier(struct iommu_domain *domain,
+					struct notifier_block *notifier)
+{
+	atomic_notifier_chain_unregister(&to_smmu_domain(domain)->fault_notifiers, notifier);
+}
+EXPORT_SYMBOL_GPL(qcom_smmu_unregister_fault_notifier);
 
 static const struct iommu_ops arm_smmu_ops = {
 	.identity_domain	= &arm_smmu_identity_domain,

@@ -164,4 +164,12 @@ config UIO_DFL
 	    opae-sdk/tools/libopaeuio/
 
 	  If you compile this as a module, it will be called uio_dfl.
+
+config UIO_QCOM_RMTFS
+	bool "Qualcomm modem dynamic RMTFS shared memory"
+	depends on UIO=y && ARCH_QCOM && QCOM_SCM=y && OF && MMU && HAS_DMA
+	help
+	  Allocate the dynamic region described by qcom,sharedmem-uio and expose
+	  the RMTFS UIO ABI once secure firmware grants the modem access.
+
 endif

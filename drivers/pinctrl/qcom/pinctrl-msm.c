@@ -767,6 +767,7 @@ out:
 struct msm_gpio_wake_request {
 	struct device_node *controller;
 	unsigned int offset;
+	bool enable;
 	int *result;
 };
 
@@ -795,7 +796,11 @@ static int msm_gpio_set_wake_match(struct gpio_chip *chip, const void *data)
 	raw_spin_lock_irqsave(&pctrl->lock, flags);
 	cfg = msm_readl_intr_cfg(pctrl, g);
 	if (cfg & BIT(g->intr_wakeup_present_bit)) {
-		msm_writel_intr_cfg(cfg | BIT(g->intr_wakeup_enable_bit), pctrl, g);
+		if (request->enable)
+			cfg |= BIT(g->intr_wakeup_enable_bit);
+		else
+			cfg &= ~BIT(g->intr_wakeup_enable_bit);
+		msm_writel_intr_cfg(cfg, pctrl, g);
 		*request->result = 0;
 	}
 	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
@@ -803,11 +808,11 @@ static int msm_gpio_set_wake_match(struct gpio_chip *chip, const void *data)
 }
 
 /* The firmware list contains controller-relative line numbers. */
-int qcom_tlmm_enable_gpio_wakeup(struct device_node *controller, unsigned int offset)
+int qcom_tlmm_set_gpio_wakeup(struct device_node *controller, unsigned int offset, bool enable)
 {
 	int ret = -EPROBE_DEFER;
 	struct msm_gpio_wake_request request = {
-		.controller = controller, .offset = offset, .result = &ret,
+		.controller = controller, .offset = offset, .enable = enable, .result = &ret,
 	};
 	struct gpio_device *gdev;
 
@@ -815,6 +820,12 @@ int qcom_tlmm_enable_gpio_wakeup(struct device_node *controller, unsigned int of
 	if (gdev)
 		gpio_device_put(gdev);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_tlmm_set_gpio_wakeup);
+
+int qcom_tlmm_enable_gpio_wakeup(struct device_node *controller, unsigned int offset)
+{
+	return qcom_tlmm_set_gpio_wakeup(controller, offset, true);
 }
 EXPORT_SYMBOL_GPL(qcom_tlmm_enable_gpio_wakeup);
 

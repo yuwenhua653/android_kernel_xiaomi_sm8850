@@ -359,6 +359,15 @@ config PCIE_XILINX_CPM
 	  Xilinx Versal CPM host bridge.
 
 source "drivers/pci/controller/cadence/Kconfig"
+config PCI_MSM
+	tristate "Qualcomm downstream PCIe host controller"
+	depends on ARCH_QCOM && OF && PCI_MSI && GPIOLIB && PCIEAER
+	depends on QCOM_RPROC_COMMON
+	select PCI_ECAM
+	help
+	  PCIe root complexes described by the Qualcomm qcom,pci-msm binding,
+	  including the root port used by the Canoe WLAN device.
+
 source "drivers/pci/controller/dwc/Kconfig"
 source "drivers/pci/controller/mobiveil/Kconfig"
 source "drivers/pci/controller/plda/Kconfig"

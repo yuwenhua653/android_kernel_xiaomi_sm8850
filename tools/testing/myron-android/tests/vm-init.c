@@ -245,7 +245,13 @@ void _start(void)
 		}
 		line[len] = 0;
 		fd = op(line,0); require(fd,line);
-		require(call(273,fd,(word)"",0,0,0), line); closefd(fd);
+		const char *opts = "";
+		const char *machine = "machine_dlkm.ko";
+		unsigned i = 0;
+		while (line[prefix+i] && line[prefix+i] == machine[i]) i++;
+		if (!line[prefix+i] && !machine[i])
+			opts = "myron_tfa_links=1";
+		require(call(273,fd,(word)opts,0,0,0), line); closefd(fd);
 		/* One printk record keeps asynchronous driver messages out of this name. */
 		char record[sizeof(line) + sizeof("<5>PASS module ")] = "<5>PASS module ";
 		unsigned offset = sizeof("<5>PASS module ") - 1;
@@ -258,6 +264,15 @@ void _start(void)
 	}
 	require(ret,"read manifest"); closefd(manifest); closefd(kmsg);
 	if (len != prefix) require(-22,"incomplete manifest");
+	fd = op("/sys/module/qca_cld3_peach_v2", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/cnss-peach-hdd", 0);
+		require(fd, "Peach platform driver registration");
+		closefd(fd);
+		require(op("/sys/class/net/wlan0", 0) == -2 ? 0 : -22, "radio without endpoint");
+		say("MYRON_PEACH_NO_ENDPOINT_OK\n");
+	}
 #ifdef MYRON_QEMU_FIXTURES
 	validate_events();
 	fd = op("/gauge-test.ko", 0); require(fd, "gauge fixture");

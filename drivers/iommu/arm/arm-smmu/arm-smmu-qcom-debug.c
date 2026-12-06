@@ -398,6 +398,10 @@ irqreturn_t qcom_smmu_context_fault(int irq, void *dev)
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
+	atomic_notifier_call_chain(&smmu_domain->fault_notifiers,
+				   cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ?
+				   IOMMU_FAULT_WRITE : IOMMU_FAULT_READ, &cfi.iova);
+
 	if (list_empty(&tbu_list)) {
 		ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
 					 cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);

@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Validate Myron supplier phandles and userspace/firmware inputs from the matching ROM."""
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import struct
+import zlib
+
+from check_boards import nodes, strings
+
+def cells(b):
+    return struct.unpack(f">{len(b) // 4}I", b)
+
+def board(blob):
+    tree = nodes(blob)
+    refs = {cells(p["phandle"])[0]: (n, p) for n, p in tree.items() if "phandle" in p}
+    def with_compat(name):
+        return [(n, p) for n, p in tree.items() if name in strings(p.get("compatible", b""))]
+    def one(name):
+        (item,) = with_compat(name)
+        return item
+    _, pci = one("qcom,pci-msm")
+    assert "pcie_sm" in strings(pci["reg-names"])
+    assert cells(pci["qcom,pcie-clkreq-pin"]) == (103,)
+    assert "qcom,canoe-tlmm" in strings(refs[cells(pci["wake-gpio"])[0]][1]["compatible"])
+    for key, target in [("msi-map","arm,gic-v3-its"), ("iommu-map","arm,mmu-500")]:
+        rid, supplier, sid, length, rid2, supplier2, sid2, length2 = cells(pci[key])
+        assert (rid, sid, length, rid2, sid2, length2) == (0,0x1400,1,0x100,0x1401,1)
+        assert supplier == supplier2 and target in strings(refs[supplier][1]["compatible"])
+    gcc, core, gcc2, phy = cells(pci["resets"])
+    assert gcc == gcc2 and (core, phy) == (6, 9) and cells(pci["power-domains"]) == (gcc, 1)
+    assert "qcom,canoe-gcc" in strings(refs[gcc][1]["compatible"])
+    assert cells(one("qcom,canoe-pcie-pdc")[1]["reg"]) == (0,0xb370000,0,0x10000)
+    assert strings(one("qcom,pcie-crm-v3")[1]["label"]) == ["pcie_crm"]
+    _, cnss = one("qcom,cnss-peach")
+    assert cells(cnss["supported-ids"]) == (0x110e,) and cells(cnss["qcom,wlan-rc-num"]) == (0,)
+    assert cells(cnss["mpm_wake_set_gpios"]) == (18,19)
+    (ep,) = [p["iommu-addresses"] for n,p in tree.items() if "/cnss_pci0/" in n and "iommu-addresses" in p]
+    ranges = cells(ep)
+    assert ranges[0] == ranges[6] and refs[ranges[0]][0].endswith("/cnss_pci0")
+    assert ranges[1:6] == (0,0,0,0,0x88000000) and ranges[7:] == (0,0,0xb0000000,0,0x50000000)
+    n,modem = one("qcom,canoe-modem-pas")
+    adsp_name,adsp = one("qcom,canoe-adsp-pas")
+    regions = [refs[x] for x in cells(modem["memory-region"])]
+    assert [x.split("/")[-1].split("@")[0] for x,_ in regions] == [
+        "mpss_region","q6_mpss_dtb_region","linux,cma","dsm_partition_1_region","dsm_partition_2_region"]
+    assert cells(regions[2][1]["alloc-ranges"]) == (0,0,0,0xffffffff)
+    assert strings(modem["firmware-name"]) == ["modem.mdt","modem_dtb.mdt"]
+    assert strings(adsp["firmware-name"]) == ["adsp.mdt","adsp_dtb.mdt"]
+    for node in (n, adsp_name):
+        assert any("IPCRTR" in strings(p.get("qcom,glink-channels",b"")) for k,p in tree.items() if k.startswith(node+"/"))
+    _, rmt = one("qcom,sharedmem-uio")
+    assert strings(rmt["reg-names"]) == ["rmtfs"] and cells(rmt["qcom,client-id"]) == (1,)
+    assert cells(rmt["reg"]) == (0,0,0,4*1024*1024)
+    amps = with_compat("tfa,tfa98xx")
+    assert sorted(cells(p["reg"])[0] for _,p in amps) == [0x34,0x35,0x36]
+    buses = {path.rsplit("/",1)[0] for path,_ in amps}
+    bus, = buses
+    assert cells(tree[bus]["reg"])[0] == 0x01980000
+    gpi = refs[cells(tree[bus]["dmas"])[0]][1]
+    assert cells(gpi["reg"])[1] == 0x01900000 and cells(gpi["qcom,gpii-mask"]) == (0x1e,)
+    assert strings(one("qcom,canoe-asoc-snd")[1]["qcom,model"]) == ["canoe-mtp-snd-card"]
+    return {name: (cells(refs[x][1]["reg"])[1], cells(refs[x][1]["reg"])[3])
+            for p in (adsp,modem) for name,x in zip(strings(p["firmware-name"]),cells(p["memory-region"]))}
+
+def mdt(directory, name, region):
+    b = (directory/name).read_bytes()
+    header = struct.unpack_from("<16sHHIIIIIHHHHHH", b)
+    assert header[0][:6] == b"\x7fELF\x01\x01" and header[9] == 32
+    ph = [struct.unpack_from("<8I", b, header[5]+i*32) for i in range(header[10])]
+    hashes = [a for a in ph if (a[6]>>24)&7 == 2]
+    assert len(hashes) == 1 and ph[0][0] != 1 and len(b) == ph[0][4]+hashes[0][4]
+    loads = [(i,a) for i,a in enumerate(ph) if a[0] == 1 and (a[6]>>24)&7 != 2 and a[5]]
+    base = min(a[3] for _,a in loads) if any(a[6] & (1<<27) for _,a in loads) else region[0]
+    for i,a in loads:
+        assert a[5] >= a[4] and 0 <= a[3]-base <= region[1]-a[5], (name, i, "carveout")
+        if a[4]:
+            assert (directory/f"{name[:-3]}b{i:02d}").stat().st_size == a[4], (name,i,"split size")
+    print(f"PASS {name} metadata and {len(loads)} load segments inside the board carveout")
+
+def runtime(dirs, tfa, rmt_storage, pm_service, options):
+    b=tfa.read_bytes()
+    assert b[:6] == b"PM3_01" and struct.unpack_from("<II", b,6) == (len(b), zlib.crc32(b[14:]))
+    count, profiles=struct.unpack_from("<HH", b,40)
+    assert (count,profiles) == (3,10)
+    offsets=[int.from_bytes(b[46+i*4:49+i*4], "little") for i in range(count)]
+    assert sorted(b[o+2] for o in offsets) == [0x34,0x35,0x36]
+    assert options.read_text().split() == ["options","machine_dlkm","myron_tfa_links=1"]
+    rmt = rmt_storage.read_bytes()
+    assert all(s in rmt for s in (b"/sys/class/uio/uio%u/name",b"rmtfs\x00",b"/dev/uio%u",b"maps/map0/addr",b"maps/map0/size"))
+    assert b"/dev/remoteproc" in pm_service.read_bytes() and b"start\x00" in pm_service.read_bytes()
+    for name in ("peach/amss20.bin", "peach/bd_p11u.elf", "fw_ipa_gsi_5.5_p.elf"):
+        assert (dirs/name).stat().st_size > 4096, name
+    print("PASS P11U board data, Peach firmware, IPA 5.5 firmware, TFA container and userspace interfaces")
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("boards",type=Path)
+    parser.add_argument("--firmware",type=Path,help="Merged image/ contents of modem and modemfirmware")
+    for opt in ("tfa","rmt-storage","pm-service","options"):
+        parser.add_argument("--"+opt,type=Path)
+    a=parser.parse_args()
+    known=json.loads(Path(__file__).with_name("known-boards.json").read_text())["boards"]
+    resources=[]
+    for expected in known:
+        blob=(a.boards/f"{expected['index']}.dtb").read_bytes()
+        assert hashlib.sha256(blob).hexdigest() == expected["merged_sha256"]
+        resources.append(board(blob))
+    assert len(resources) == 8
+    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC/CRM, modem CMA/DSM/UIO and ADSP/TDM/3 I2C amplifiers")
+    if a.firmware:
+        for name in resources[0]:
+            for region in sorted({board_regions[name] for board_regions in resources}):
+                mdt(a.firmware, name, region)
+        runtime(a.firmware,a.tfa,a.rmt_storage,a.pm_service,a.options)
+if __name__ == "__main__":
+    main()
