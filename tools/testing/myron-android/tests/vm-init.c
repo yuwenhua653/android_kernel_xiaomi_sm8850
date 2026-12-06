@@ -256,6 +256,7 @@ void _start(void)
 		fd = op(line,0); require(fd,line);
 		const char *opts = "";
 		char pcie_options[128];
+		unsigned pcie_size = 0;
 
 		if (same_name(line + prefix, "machine_dlkm.ko"))
 			opts = "myron_tfa_links=1";
@@ -270,12 +271,23 @@ void _start(void)
 					"PCIe board option size");
 				pcie_options[size] = 0;
 				opts = pcie_options;
-				say("MYRON_VM_PCIE_BOOT_OPTION "); say(opts); say("\n");
+				pcie_size = size;
 			} else {
 				require(config == -2 ? 0 : config, "PCIe board option lookup");
 			}
 		}
 		require(call(273,fd,(word)opts,0,0,0), line); closefd(fd);
+		if (pcie_size) {
+			char message[sizeof("<5>MYRON_VM_PCIE_BOOT_OPTION ") +
+				     sizeof(pcie_options)] = "<5>MYRON_VM_PCIE_BOOT_OPTION ";
+			unsigned int position = sizeof("<5>MYRON_VM_PCIE_BOOT_OPTION ") - 1;
+
+			memcpy(message + position, opts, pcie_size);
+			position += pcie_size;
+			message[position++] = '\n';
+			ret = call(64, kmsg, (word)message, position, 0, 0);
+			require(ret == position ? 0 : -5, "record applied PCIe option");
+		}
 		/* One printk record keeps asynchronous driver messages out of this name. */
 		char record[sizeof(line) + sizeof("<5>PASS module ")] = "<5>PASS module ";
 		unsigned offset = sizeof("<5>PASS module ") - 1;
@@ -295,6 +307,20 @@ void _start(void)
 		require(fd, "GENI HS UART platform driver");
 		closefd(fd);
 		say("MYRON_HSUART_DRIVER_OK\n");
+	}
+	fd = op("/sys/module/synx_driver", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/msm-hw-fence", 0);
+		require(fd, "SOCCP hardware fence driver registration");
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/ipclite-synx", 0);
+		require(fd, "IPCLite SYNX service driver registration");
+		closefd(fd);
+		/* The virtual board has no IPCLite. No userspace fence service is ready. */
+		fd = op("/sys/class/SYNX_DEVICE_NAME/synx_device/dev", 0);
+		require(fd == -2 ? 0 : -22, "SYNX published without supplier");
+		say("MYRON_FENCE_DRIVERS_OK\n");
 	}
 	fd = op("/sys/module/cambistmclkcc_canoe", 0);
 	if (fd >= 0) {

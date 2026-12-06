@@ -15,6 +15,7 @@
 struct soccp {
 	struct rproc *rp;
 	struct qcom_rproc_glink glink;
+	struct qcom_rproc_ssr ssr;
 	struct qcom_smem_state *out;
 	unsigned int bit, attempts;
 	struct completion pong;
@@ -101,8 +102,14 @@ static int soccp_probe(struct platform_device *pdev)
 	qcom_add_glink_subdev(rp, &cp->glink, "soccp");
 	if (!cp->glink.node)
 		return -ENODEV;
+	qcom_add_ssr_subdev(rp, &cp->ssr, "soccp");
+	if (!cp->ssr.info) {
+		qcom_remove_glink_subdev(rp, &cp->glink);
+		return -ENOMEM;
+	}
 	rc = rproc_add(rp);
 	if (rc) {
+		qcom_remove_ssr_subdev(rp, &cp->ssr);
 		qcom_remove_glink_subdev(rp, &cp->glink);
 		return rc;
 	}
@@ -120,6 +127,7 @@ static void soccp_remove(struct platform_device *pdev)
 	if (cp->rp->state == RPROC_ATTACHED)
 		rproc_detach(cp->rp);
 	rproc_del(cp->rp);
+	qcom_remove_ssr_subdev(cp->rp, &cp->ssr);
 	qcom_remove_glink_subdev(cp->rp, &cp->glink);
 }
 

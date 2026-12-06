@@ -44,7 +44,7 @@ def main():
         # This is a runtime dependency even though qcacld imports no QRTR-MHI symbols.
         "wlan": ["qrtr_mhi", "qca_cld3_peach_v2"],
         "bluetooth": ["msm_geni_serial", "btpower"],
-        "camera": ["llcc_qcom", "cambistmclkcc_canoe", "qcom_q6v5_pas", "frpc_adsprpc"],
+        "camera": ["msm_hw_fence", "synx_driver", "llcc_qcom", "cambistmclkcc_canoe", "qcom_q6v5_pas", "frpc_adsprpc"],
         "modem": ["qcom_q6v5_pas", "rmnet_core", "smem_mailbox"],
         "audio": ["qcom_q6v5_pas", *(name for name in order if name.endswith("_dlkm"))],
     }

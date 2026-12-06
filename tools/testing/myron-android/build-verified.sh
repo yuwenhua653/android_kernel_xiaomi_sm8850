@@ -30,7 +30,8 @@ external() {
 external mm-drivers/hfi_core KBUILD_EXTRA_SYMBOLS= msm_hfi_core.ko
 external mm-drivers/msm_ext_display KBUILD_EXTRA_SYMBOLS= msm_ext_display.ko
 external mm-drivers/sync_fence KBUILD_EXTRA_SYMBOLS= sync_fence.ko
-external synx-kernel KBUILD_EXTRA_SYMBOLS= ipclite.ko
+external mm-drivers/hw_fence KBUILD_EXTRA_SYMBOLS= msm_hw_fence.ko
+external synx-kernel KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/hw_fence/Module.symvers" modules
 external display-drivers KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/hfi_core/Module.symvers" msm_drm.ko
 external graphics-kernel KBUILD_EXTRA_SYMBOLS= msm_kgsl.ko
 external dsp-kernel KBUILD_EXTRA_SYMBOLS= frpc-adsprpc.ko

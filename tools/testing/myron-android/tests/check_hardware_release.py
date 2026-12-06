@@ -24,7 +24,8 @@ ALIASES = {
     "Modem": ("of:N*T*Cqcom,canoe-modem-pas", "of:N*T*Cqcom,rmnet-ipa3"),
     "Audio": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,canoe-asoc-snd", "i2c:tfa98xx"),
     "Camera": ("of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
-               "of:N*T*Cqcom,canoe-camcc", "of:N*T*Cqcom,canoe-llcc"),
+               "of:N*T*Cqcom,canoe-camcc", "of:N*T*Cqcom,canoe-llcc",
+               "of:N*T*Cqcom,msm-hw-fence", "platform:ipclite-synx"),
 }
 
 

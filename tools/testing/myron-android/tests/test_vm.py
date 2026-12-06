@@ -172,6 +172,10 @@ def main():
             uart = a.signed_dir / "msm_geni_serial.ko" if a.signed_dir else objects["msm_geni_serial"]
             if "MYRON_HSUART_DRIVER_OK" not in output or "Cqcom,msm-geni-serial-hs" not in value(uart, "alias"):
                 raise RuntimeError("missing GENI high-speed UART driver or board alias")
+        if "synx_driver" in ordered:
+            if "MYRON_FENCE_DRIVERS_OK" not in output:
+                raise RuntimeError("hardware fence or IPCLite SYNX supplier gating failed")
+            print("PASS SOCCP and SYNX platform registration, with character device withheld on a board without IPCLite")
         if "cambistmclkcc_canoe" in ordered:
             mclk = a.signed_dir / "cambistmclkcc_canoe.ko" if a.signed_dir else objects["cambistmclkcc_canoe"]
             if "MYRON_SENSOR_MCLK_DRIVER_OK" not in output or "Cqcom,canoe-cambistmclkcc" not in value(mclk, "alias"):

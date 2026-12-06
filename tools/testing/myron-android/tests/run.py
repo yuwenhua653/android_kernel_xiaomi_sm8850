@@ -61,6 +61,10 @@ if __name__ == "__main__":
     check("ipa_dump", a.modules / "qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_elf_dump.c",
           ["ipa_ssr_driver_dump_register_region", "ipa_ssr_driver_dump_init", "ipa_ipc_logs_register_each_page"])
     subprocess.run([sys.executable, here / "test_camera_client.py", a.kernel, a.modules], check=True)
+    check("soccp_fence", a.modules / "qcom/opensource/mm-drivers/hw_fence/src/hw_fence_drv_utils.c",
+          ["_init_soccp_mem", "hw_fence_utils_release_mem"])
+    check("synx_layout", a.modules / "qcom/opensource/synx-kernel/msm/synx/synx_global.c",
+          ["synx_global_layout"])
     check("cache_frame", a.kernel / "drivers/soc/qcom/llcc-qcom.c",
           ["llcc_configure_staling_mode", "llcc_notif_staling_inc_counter"])
     check("audio", a.modules / "qcom/opensource/audio-kernel/dsp/msm_audio_ion.c",
