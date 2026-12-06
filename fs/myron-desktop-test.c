@@ -27,6 +27,8 @@
 /* SHA-256 of the paired build.prop and the two pairs of config files. */
 #define SHA_ORIGINAL_PROP \
 	"8e18b30be5eed8a2c542f75c1bf1fae525f1b6f0744728887475b31cb573815e"
+#define SHA_GL_PROP \
+	"df2c9d14502ab1fe1e001e6a63cf866c268b7fb9b11e43c64bf9dab6e4aa2978"
 #define SHA_AUDIO_XML \
 	"6f48e7d7648c130b6049e8593f6329893e832a7bcb782d054bb5cc3145fbf6e5"
 #define SHA_SENSORS_CONF \
@@ -87,6 +89,14 @@ static int checked_data(const char *name, const char *expected,
 	}
 	sha256(buf, size, digest);
 	if (memcmp(want, digest, sizeof(want))) {
+		/* Same partition and identity, plus two HWUI test settings. */
+		if (dlkm && !strcmp(name, "/vendor_dlkm/etc/build.prop") &&
+		    !strcmp(expected, SHA_ORIGINAL_PROP) &&
+		    !hex2bin(want, SHA_GL_PROP, sizeof(want)) &&
+		    !memcmp(want, digest, sizeof(want))) {
+			pr_notice("MYRON27 matched GL test properties\n");
+			goto out_free;
+		}
 		pr_notice("mismatch %s sha256=%*phN\n", name,
 			  SHA256_DIGEST_SIZE, digest);
 		ret = -EBADMSG;

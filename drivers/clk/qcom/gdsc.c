@@ -147,6 +147,31 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 			return ret;
 	}
 
+	/*
+	 * On Canoe the display driver transfers control to CESTA.
+	 * SKIP_DIS drops the supply vote at runtime suspend, leaving
+	 * HW_CONTROL set. Balance that vote on resume, but don't change
+	 * SW_COLLAPSE or wait for an ON acknowledgement here: CESTA
+	 * will request ON with the next display transaction. Check the
+	 * actual mode each time so the first software power-up still polls.
+	 */
+	if (status == GDSC_ON && (sc->flags & SKIP_DIS) &&
+	    (sc->flags & HW_CTRL_TRIGGER)) {
+		unsigned int val;
+
+		ret = regmap_read(sc->regmap, sc->gdscr, &val);
+		if (ret) {
+			if (sc->rsupply)
+				regulator_disable(sc->rsupply);
+			return ret;
+		}
+		if (val & HW_CONTROL_MASK) {
+			pr_info_once("MYRON27 %s resumed in CESTA hardware mode\n",
+				     sc->pd.name);
+			return 0;
+		}
+	}
+
 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
 
 	/* If disabling votable gdscs, don't poll on status */

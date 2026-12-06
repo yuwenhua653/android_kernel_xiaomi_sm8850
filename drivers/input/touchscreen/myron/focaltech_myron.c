@@ -48,6 +48,8 @@ struct fts_myron {
 	bool irq_enabled, suspended, stopping;
 	u16 active, chip_id;
 	u32 valid_frames, faults, recoveries;
+	u32 sequences, ends, non_touch;
+	unsigned int stray;
 };
 
 /* All controller I/O and input reporting run under ts->lock after probe. */
@@ -200,10 +202,20 @@ static void fts_publish(struct fts_myron *ts, const struct fts_myron_frame *fram
 	input_mt_sync_frame(ts->input);
 	input_report_key(ts->input, BTN_TOUCH, !!frame->active);
 	input_sync(ts->input);
-	ts->active = frame->active;
 	ts->valid_frames++;
-	if (ts->valid_frames == 1)
-		dev_info(&ts->spi->dev, "MYRON26 first validated protocol-v2 input frame\n");
+	ts->stray = 0;
+	if (!ts->active && frame->active)
+		ts->sequences++;
+	if (ts->active && !frame->active) {
+		ts->ends++;
+		/* Bound diagnostics for Android builds that restrict sysfs. */
+		if (ts->ends == 1 || ts->ends == 4 || ts->ends == 16)
+			dev_info(&ts->spi->dev,
+				 "MYRON27 evdev frames=%u starts=%u ends=%u faults=%u skip=%u\n",
+				 ts->valid_frames, ts->sequences, ts->ends,
+				 ts->faults, ts->non_touch);
+	}
+	ts->active = frame->active;
 }
 
 static void fts_mask_irq(struct fts_myron *ts)
@@ -232,9 +244,22 @@ static irqreturn_t fts_irq_thread(int irq, void *data)
 	if (!ts->irq_enabled || ts->suspended || ts->stopping)
 		goto out;
 	ret = fts_read(ts, FTS_REG_REPORT, ts->report, FTS_MYRON_REPORT_LEN);
-	if (!ret)
+	if (!ret) {
+		/*
+		 * Some IRQs after TIC selection drain a CRC-valid packet
+		 * other than a contact report. Do not drop the next press
+		 * by masking the line for 250 ms solely for such a packet.
+		 * Never guess its format. Keep the fault path when active
+		 * or on the third consecutive unexpected IRQ (stuck level).
+		 */
+		if (!ts->active && (ts->report[1] >> 4) != 2 &&
+		    ++ts->stray < 3) {
+			ts->non_touch++;
+			goto out;
+		}
 		ret = fts_myron_decode(ts->report, FTS_MYRON_REPORT_LEN,
 				       &ts->geometry, &frame);
+	}
 	if (!ret) {
 		fts_publish(ts, &frame);
 	} else {
@@ -282,6 +307,7 @@ static void fts_recover_work(struct work_struct *work)
 	if (!ret)
 		fts_publish(ts, &frame);
 	ts->recoveries++;
+	ts->stray = 0;
 	fts_unmask_irq(ts);
 out:
 	mutex_unlock(&ts->lock);
@@ -336,10 +362,10 @@ static int fts_power_on(struct fts_myron *ts)
 
 	ts->avdd = devm_regulator_get_optional(dev, "avdd");
 	if (IS_ERR(ts->avdd))
-		return dev_err_probe(dev, PTR_ERR(ts->avdd), "MYRON26 need AVDD\n");
+		return dev_err_probe(dev, PTR_ERR(ts->avdd), "MYRON27 need AVDD\n");
 	ts->iovdd = devm_regulator_get_optional(dev, "iovdd");
 	if (IS_ERR(ts->iovdd))
-		return dev_err_probe(dev, PTR_ERR(ts->iovdd), "MYRON26 need IOVDD\n");
+		return dev_err_probe(dev, PTR_ERR(ts->iovdd), "MYRON27 need IOVDD\n");
 	/* Require real OF suppliers; do not silently use a dummy regulator. */
 	if (!device_property_present(dev, "avdd-supply") ||
 	    !device_property_present(dev, "iovdd-supply"))
@@ -372,7 +398,7 @@ static int fts_probe(struct spi_device *spi)
 	unsigned int attempt;
 	int ret;
 
-	dev_info(dev, "MYRON26 FocalTech probe irq=%d\n", spi->irq);
+	dev_info(dev, "MYRON27 FocalTech probe irq=%d\n", spi->irq);
 	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
 	if (!ts)
 		return -ENOMEM;
@@ -462,7 +488,7 @@ static int fts_probe(struct spi_device *spi)
 	fts_unmask_irq(ts);
 	mutex_unlock(&ts->lock);
 	dev_info(dev,
-		"MYRON26 TIC ready: app=%04x, 3120-byte reads, 10 slots, 119999x260799, factor 100\n",
+		"MYRON27 TIC ready: app=%04x, 3120-byte reads, 10 slots, 119999x260799, factor 100\n",
 		ts->chip_id);
 	return 0;
 }
@@ -537,9 +563,10 @@ static ssize_t myron_touch_status_show(struct device *dev,
 
 	mutex_lock(&ts->lock);
 	len = sysfs_emit(buf,
-			 "chip=%04x irq_on=%u suspended=%u frames=%u faults=%u recoveries=%u\n",
+			 "chip=%04x irq_on=%u suspended=%u frames=%u faults=%u recoveries=%u starts=%u ends=%u skipped=%u\n",
 			 ts->chip_id, ts->irq_enabled, ts->suspended,
-			 ts->valid_frames, ts->faults, ts->recoveries);
+			 ts->valid_frames, ts->faults, ts->recoveries,
+			 ts->sequences, ts->ends, ts->non_touch);
 	mutex_unlock(&ts->lock);
 	return len;
 }
@@ -580,4 +607,4 @@ module_spi_driver(fts_driver);
 
 MODULE_DESCRIPTION("Myron FT3683 direct SPI multitouch test driver");
 MODULE_LICENSE("GPL");
-MODULE_VERSION("myron-v26");
+MODULE_VERSION("myron-v27");
