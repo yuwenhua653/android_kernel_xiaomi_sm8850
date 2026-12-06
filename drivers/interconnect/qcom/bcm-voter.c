@@ -38,6 +38,7 @@ struct bcm_voter {
 	struct list_head ws_list;
 	struct list_head voter_node;
 	u32 tcs_wait;
+	bool no_amc;
 	const char *crm_name;
 	u32 crm_idx;
 	u32 crm_states;
@@ -337,43 +338,33 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 		goto out;
 	}
 
-	/*
-	 * Pre sort the BCMs based on VCD for ease of generating a command list
-	 * that groups the BCMs with the same VCD together. VCDs are numbered
-	 * with lowest being the most expensive time wise, ensuring that
-	 * those commands are being sent the earliest in the queue. This needs
-	 * to be sorted every commit since we can't guarantee the order in which
-	 * the BCMs are added to the list.
-	 */
-	list_sort(NULL, &voter->commit_list, cmp_vcd);
-
-	/*
-	 * Construct the command list based on a pre ordered list of BCMs
-	 * based on VCD.
-	 */
-	tcs_list_gen(voter, QCOM_ICC_BUCKET_AMC, cmds, commit_idx);
-	if (!commit_idx[0])
+	/* Camera RSC voters have only wake and sleep TCSes. */
+	if (list_empty(&voter->commit_list))
 		goto out;
-
+	if (!voter->no_amc) {
+		/* Keep commands in the same voltage domain together. */
+		list_sort(NULL, &voter->commit_list, cmp_vcd);
+		tcs_list_gen(voter, QCOM_ICC_BUCKET_AMC, cmds, commit_idx);
+		if (!commit_idx[0])
+			goto out;
+	}
 	rpmh_invalidate(voter->dev);
-
-	ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
-			       cmds, commit_idx);
-	if (ret) {
-		pr_err("Error sending AMC RPMH requests (%d)\n", ret);
-		goto out;
+	if (!voter->no_amc) {
+		ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
+				       cmds, commit_idx);
+		if (ret) {
+			pr_err("Error sending AMC RPMH requests (%d)\n", ret);
+			goto out;
+		}
 	}
 
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->commit_list, list)
 		list_del_init(&bcm->list);
 
 	list_for_each_entry_safe(bcm, bcm_tmp, &voter->ws_list, ws_list) {
-		/*
-		 * Only generate WAKE and SLEEP commands if a resource's
-		 * requirements change as the execution environment transitions
-		 * between different power states.
-		 */
-		if (bcm->vote_x[QCOM_ICC_BUCKET_WAKE] !=
+		/* Without an active TCS, even equal wake/sleep votes need slots. */
+		if (voter->no_amc ||
+		    bcm->vote_x[QCOM_ICC_BUCKET_WAKE] !=
 		    bcm->vote_x[QCOM_ICC_BUCKET_SLEEP] ||
 		    bcm->vote_y[QCOM_ICC_BUCKET_WAKE] !=
 		    bcm->vote_y[QCOM_ICC_BUCKET_SLEEP])
@@ -453,6 +444,7 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 
 	voter->dev = &pdev->dev;
 	voter->np = np;
+	voter->no_amc = of_property_read_bool(np, "qcom,no-amc");
 
 	ret = bcm_voter_configure_crm(voter, np);
 	if (ret)

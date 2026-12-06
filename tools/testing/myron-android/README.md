@@ -1,6 +1,6 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
-The two companion repositories use the `myron-6.18` branch. The hardware profile targets the AOSP vendor stack for SM8850/Canoe. The last phone-tested baseline paired the v29 `#29` kernel with the [v30 profile](profiles/v30/vendor_dlkm). It displayed the desktop and battery level, stayed on for two minutes, and woke after about 40 seconds with the display off.
+The two companion repositories use the `myron-6.18` branch. The hardware profile targets the AOSP vendor stack for SM8850/Canoe. The v30 desktop baseline paired the v29 `#29` kernel with the [v30 profile](profiles/v30/vendor_dlkm). It displayed the desktop and battery level, stayed on for two minutes, and woke after about 40 seconds with the display off.
 
 On the K90 Pro Max, the v32 package stayed on the text console and ADB did not appear. The last active driver on the handset is unknown. The PCIe changes after v32 have been tested offline. The v32 ZIP contains the matched v30 rollback images in `restore/`.
 
@@ -47,7 +47,7 @@ python3 "$d/test_mdt_firmware.py" "$PWD" /path/to/merged/boards/0.dtb /path/to/f
 
 The board directory holds all eight numbered merged DTBs. The firmware directory combines the matching ROM's modem and modemfirmware image directories. The checks verify board hashes and suppliers, the Peach P11U board file, IPA 5.5 firmware, TFA container and the userspace device interfaces. The real MDT loader runs against split ADSP, modem and CDSP images with a mock secure monitor. On-device authentication and radio or audio behavior require the actual hardware.
 
-The group test boots desktop, WLAN, Bluetooth, modem, audio and camera-supplier groups on the same Image. Each includes the v30 module names rebuilt for the current kernel. The WLAN group pulls in IPA through qcacld. The modem and audio groups share the PAS driver. The test verifies that the union covers the signed image and keeps the original load order for each subset.
+The group test boots desktop, WLAN, Bluetooth, modem, audio and camera-supplier groups on the same Image. Each includes the v30 module names rebuilt for the current kernel. The WLAN group pulls in IPA through qcacld. The modem and audio groups share the PAS driver. The test verifies that the union covers the signed image and keeps the original load order for each subset. The camera supplier group also probes the compiled interconnect graph for all four camera inputs on each IFE. When the signed inventory includes the camera driver, any missing IFE-to-DDR path fails the guest test.
 
 For a Wi-Fi-only device trial, pair the v30 `vendor_dlkm/etc` files with
 `profiles/wlan/vendor_dlkm/lib/modules/modules.load`. The list contains the

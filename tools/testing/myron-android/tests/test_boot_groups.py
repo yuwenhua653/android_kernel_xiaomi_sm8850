@@ -38,6 +38,7 @@ def main():
                 pending.extend(dependencies[name])
         return result
 
+    audio_modules = {p.stem.replace("-", "_") for p in (args.ext / "audio-kernel").rglob("*.ko")}
     groups = {
         "desktop": [],
         # The WLAN firmware advertises its QMI service over the MHI IPCR channel.
@@ -46,8 +47,10 @@ def main():
         "bluetooth": ["msm_geni_serial", "btpower"],
         "camera": ["msm_hw_fence", "synx_driver", "llcc_qcom", "cambistmclkcc_canoe", "qcom_q6v5_pas", "frpc_adsprpc"],
         "modem": ["qcom_q6v5_pas", "rmnet_core", "smem_mailbox"],
-        "audio": ["qcom_q6v5_pas", *(name for name in order if name.endswith("_dlkm"))],
+        "audio": ["qcom_q6v5_pas", "tfa98xx_dlkm", *(name for name in order if name in audio_modules)],
     }
+    if "camera" in dependencies:
+        groups["camera"].append("camera")
     sets = {group: closure(baseline + roots) for group, roots in groups.items()}
     if set().union(*sets.values()) != set(order):
         raise ValueError("hardware groups do not cover the signed image")

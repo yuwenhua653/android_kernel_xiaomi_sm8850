@@ -62,7 +62,7 @@ static bool has_bcm(const struct qcom_icc_desc *desc,
 }
 
 /* Traverse links across fabric boundaries, including the ordinary HLOS paths. */
-static bool reachable(u16 from, u16 to)
+static bool reachable(u16 from, u16 to, const char *voter)
 {
 	u16 queue[256] = { from };
 	size_t head = 0, tail = 1;
@@ -71,7 +71,7 @@ static bool reachable(u16 from, u16 to)
 		const struct qcom_icc_node *node = find_node(queue[head++], NULL, NULL);
 		size_t i, j;
 
-		if (!node)
+		if (!node || (voter && (!node->voter_name || strcmp(node->voter_name, voter))))
 			continue;
 		if (node->id == to)
 			return true;
@@ -86,6 +86,31 @@ static bool reachable(u16 from, u16 to)
 		}
 	}
 	return false;
+}
+
+/*
+ * All four inputs for each IFE must reach that client's DDR endpoint.
+ * Report missing paths individually during bring-up. A camera release
+ * requires all three sets in the QEMU boot of its own kernel.
+ */
+static void check_camera_routes(void)
+{
+	static const char * const voters[] = { "cam_ife_0", "cam_ife_1", "cam_ife_2" };
+	unsigned int i, input;
+
+	for (i = 0; i < ARRAY_SIZE(voters); i++) {
+		u16 base = (i + 1) * 1000;
+		const struct qcom_icc_node *ddr = find_node(base + 512, "qcom,canoe-mc_virt", NULL);
+		unsigned int mask = 0;
+
+		for (input = 1; input <= 4; input++) {
+			const struct qcom_icc_node *src = find_node(base + input, "qcom,canoe-mmss_noc", NULL);
+
+			if (src && ddr && reachable(src->id, ddr->id, voters[i]))
+				mask |= BIT(input - 1);
+		}
+		pr_info("MYRON_VM_CAM_IFE %u mask=%#x\n", i, mask);
+	}
 }
 
 static int __init myron_icc_mock_init(void)
@@ -128,11 +153,12 @@ static int __init myron_icc_mock_init(void)
 			return -EINVAL;
 	}
 	for (i = 0; i < ARRAY_SIZE(routes); i++) {
-		if (!reachable(routes[i][0], routes[i][1])) {
+		if (!reachable(routes[i][0], routes[i][1], NULL)) {
 			pr_err("myron-icc: missing path %u to %u\n", routes[i][0], routes[i][1]);
 			return -ENETUNREACH;
 		}
 	}
+	check_camera_routes();
 	pr_info("MYRON_VM_ICC_OK 4003 to 4512, IPA clock, six CRM resources, CNSS/IPA/DSP/display paths\n");
 	return 0;
 }

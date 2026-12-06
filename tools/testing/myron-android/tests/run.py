@@ -78,6 +78,8 @@ if __name__ == "__main__":
     check("crm_channel", a.kernel / "drivers/soc/qcom/crm-v2.c",
           ["crm_channel_switch_complete", "crm_write_pwr_states"])
     check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
+    check("bcm_no_amc", a.kernel / "drivers/interconnect/qcom/bcm-voter.c",
+          ["qcom_icc_bcm_voter_commit"], ["-I", str(a.kernel / "tools/include")])
     check("bcm_crm", a.kernel / "drivers/interconnect/qcom/bcm-voter.c",
           ["bcm_voter_configure_crm", "bcm_commit_crm"])
     check("pcie_sm", a.kernel / "drivers/pci/controller/pci-msm.c",

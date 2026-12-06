@@ -72,6 +72,9 @@ def main():
         ordered.append(name)
     for name in wanted: visit(name)
     check_pcie = bool(a.fixtures and "pci_msm_drv" in ordered)
+    check_camera_routes = "camera" in ordered or "cambistmclkcc_canoe" in ordered
+    if "camera" in ordered and not a.fixtures:
+        raise ValueError("a camera release requires the compiled Canoe routing fixture")
     check_ipa_dump = bool(a.fixtures and "ipam" in ordered)
     with tempfile.TemporaryDirectory() as scratch:
         t = Path(scratch)
@@ -106,8 +109,9 @@ def main():
         if a.fixtures:
             fixtures = [("fixture.ko", "fixture.ko"), ("myron_bq_mock.ko", "gauge-test.ko")]
             if check_pcie:
-                fixtures.extend([("myron_pcie_mock.ko", "pcie-test.ko"),
-                                 ("myron_icc_mock.ko", "icc-test.ko")])
+                fixtures.append(("myron_pcie_mock.ko", "pcie-test.ko"))
+            if check_pcie or check_camera_routes:
+                fixtures.append(("myron_icc_mock.ko", "icc-test.ko"))
             if check_ipa_dump:
                 fixtures.append((build_ipa_dump_fixture(a.out, a.ext, a.signed_dir, t), "ipa-dump-test.ko"))
             for src, dst in fixtures:
@@ -168,6 +172,18 @@ def main():
             if "MYRON_VM_ICC_OK" not in output:
                 raise RuntimeError("missing compiled Canoe ICC path checks")
             print("PASS Canoe ICC routing, PCIe client deferral and unrelated Root Port")
+        if a.fixtures and check_camera_routes:
+            paths = re.findall(r"MYRON_VM_CAM_IFE (\d+) mask=(0x[0-9a-f]+|0)\b", output)
+            if len(paths) != 3 or {i for i, _ in paths} != {"0", "1", "2"}:
+                raise RuntimeError("camera interconnect fixture returned incomplete results")
+            missing = [i for i, mask in paths if int(mask, 0) != 0xf]
+            if missing:
+                msg = "missing camera-to-DDR paths for IFE " + ", ".join(missing)
+                if "camera" in ordered:
+                    raise RuntimeError(msg)
+                print("Camera supplier-only group: " + msg)
+            else:
+                print("PASS four input-to-DDR routes on each of three camera IFE voters")
         if "msm_geni_serial" in ordered:
             uart = a.signed_dir / "msm_geni_serial.ko" if a.signed_dir else objects["msm_geni_serial"]
             if "MYRON_HSUART_DRIVER_OK" not in output or "Cqcom,msm-geni-serial-hs" not in value(uart, "alias"):
