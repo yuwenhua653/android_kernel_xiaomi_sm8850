@@ -31,6 +31,7 @@
 	"df2c9d14502ab1fe1e001e6a63cf866c268b7fb9b11e43c64bf9dab6e4aa2978"
 #define SHA_NATIVE_PROP "bd4b8e4e9202534e90820f4c14cd00897fbed7b342832a3e7d24d3f8295e8fa2"
 #define SHA_HARDWARE_PROP "6caf23155a01fb1c7a6eeafd1e548a9123bf9eccd06dd8950f8ba5882ba12ed0"
+#define SHA_DESKTOP_AUDIO_PROP "39eaf14bfc9476d09e7db2784bd6da701806c619d2d334a4f6aa3d4eabd0d5a3"
 #define SHA_AUDIO_XML \
 	"6f48e7d7648c130b6049e8593f6329893e832a7bcb782d054bb5cc3145fbf6e5"
 #define SHA_SENSORS_CONF \
@@ -145,6 +146,16 @@ static void bind_test_configs(struct callback_head *unused)
 		path_put(&prop);
 		pr_notice("using vendor audio and sensor HAL configurations\n");
 		return;
+	}
+	if (ret == -EBADMSG) {
+		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_DESKTOP_AUDIO_PROP, &prop, true);
+		if (!ret) {
+			path_put(&prop);
+			audio = bind_data("/vendor_dlkm/etc/myron25_audio.xml", SHA_AUDIO_XML,
+					  myron_audio, SHA_ORIGINAL_XML);
+			pr_notice("desktop audio policy bind=%d, vendor sensor HALs\n", audio);
+			return;
+		}
 	}
 	if (ret == -EBADMSG)
 		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_HARDWARE_PROP, &prop, true);

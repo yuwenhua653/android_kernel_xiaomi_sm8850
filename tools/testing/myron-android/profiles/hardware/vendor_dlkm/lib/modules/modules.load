@@ -58,6 +58,9 @@ audio_prm_dlkm
 hdmi_dlkm
 wcd_core_dlkm
 swr_dlkm
+btpower
+btfmcodec
+bt_fm_swr
 swr_ctrl_dlkm
 lpass_bt_swr_dlkm
 lpass_cdc_dlkm
@@ -75,14 +78,13 @@ wcd939x_dlkm
 wcd937x_dlkm
 wsa883x_dlkm
 wsa884x_dlkm
-machine_dlkm
-pinctrl_lpi_dlkm
 q6_dlkm
 stub_dlkm
 swr_haptics_dlkm
+machine_dlkm
+pinctrl_lpi_dlkm
 qca_cld3_peach_v2
 msm_geni_serial
-btpower
 cambistmclkcc_canoe
 msm_hw_fence
 synx_driver

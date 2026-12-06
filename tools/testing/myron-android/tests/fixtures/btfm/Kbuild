@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += myron_btfm_test.o
+ccflags-y += -I$(MYRON_AUDIO_INCLUDE)

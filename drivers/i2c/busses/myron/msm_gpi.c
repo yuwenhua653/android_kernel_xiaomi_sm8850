@@ -4497,19 +4497,20 @@ static int gpi_probe(struct platform_device *pdev)
 	u32 max, mask, ee;
 
 	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
-	    !of_machine_is_compatible("qcom,canoe") ||
+	    (!of_machine_is_compatible("qcom,canoe") &&
+	     !of_machine_is_compatible("qcom,canoep")) ||
 	    !res || resource_size(res) != 0x60000 ||
 	    of_property_read_u32(pdev->dev.of_node, "qcom,max-num-gpii", &max) ||
 	    of_property_read_u32(pdev->dev.of_node, "qcom,gpii-mask", &mask) ||
 	    of_property_read_u32(pdev->dev.of_node, "qcom,gpi-ee-offset", &ee) ||
 	    max != 12 || ee != 0x10000 ||
-	    !((res->start == 0x00a00000 && mask == 0x1f) ||
+	    !(((res->start == 0x00800000 || res->start == 0x00a00000) && mask == 0x1f) ||
 	      (res->start == 0x01900000 && mask == 0x1e)))
 		return -ENODEV;
 	dom = iommu_get_domain_for_dev(&pdev->dev);
 	if (!dom || !iommu_is_dma_domain(dom))
 		return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "MYRON28 GPI DMA domain\n");
-	dev_info(&pdev->dev, "MYRON28 QUP1 GPI probe\n");
+	dev_dbg(&pdev->dev, "QUP GPI at %pa, channel mask %#x\n", &res->start, mask);
 	gpi_dev = devm_kzalloc(&pdev->dev, sizeof(*gpi_dev), GFP_KERNEL);
 	if (!gpi_dev)
 		return -ENOMEM;

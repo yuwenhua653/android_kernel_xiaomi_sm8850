@@ -113,6 +113,14 @@ def main():
                 fixtures.append(("myron_pcie_mock.ko", "pcie-test.ko"))
             if check_pcie or check_camera_routes:
                 fixtures.append(("myron_icc_mock.ko", "icc-test.ko"))
+            if "bt_fm_swr" in ordered:
+                fixture = t / "btfm"
+                shutil.copytree(Path(__file__).with_name("fixtures") / "btfm", fixture)
+                audio = (a.ext / "audio-kernel").resolve()
+                run(["make", "-s", "-C", a.out, "ARCH=arm64", "LLVM=1", f"M={fixture}",
+                     f"MYRON_AUDIO_INCLUDE={audio / 'source/include'}",
+                     f"KBUILD_EXTRA_SYMBOLS={audio / 'Module.symvers'}", "modules"])
+                fixtures.append((fixture / "myron_btfm_test.ko", "btfm-test.ko"))
             if check_ipa_dump:
                 fixtures.append((build_ipa_dump_fixture(a.out, a.ext, a.signed_dir, t), "ipa-dump-test.ko"))
             for src, dst in fixtures:
@@ -206,6 +214,10 @@ def main():
                        for heap in ("system", "display")):
                     raise RuntimeError("missing secure heap userspace regression")
                 print("PASS gralloc allocation/mmap, VM fd validation, ownership and failed loan isolation")
+        if a.fixtures and "bt_fm_swr" in ordered:
+            if "MYRON_VM_WCN_CARD_OK" not in output:
+                raise RuntimeError("WCN SoundWire codec and ASoC card did not bind twice")
+            print("PASS WCN SoundWire probe, four ASoC DAIs, synthetic card, removal and rebind")
         if "btpower" in ordered:
             driver = a.signed_dir / "btpower.ko" if a.signed_dir else objects["btpower"]
             if "MYRON_BTPOWER_DRIVER_OK" not in output or "Cqcom,wcn786x" not in value(driver, "alias"):

@@ -44,11 +44,11 @@ def main():
         # The WLAN firmware advertises its QMI service over the MHI IPCR channel.
         # This is a runtime dependency even though qcacld imports no QRTR-MHI symbols.
         "wlan": ["qrtr_mhi", "qca_cld3_peach_v2"],
-        "bluetooth": ["msm_geni_serial", "btpower"],
+        "bluetooth": ["msm_geni_serial", "btpower", "btfmcodec", "bt_fm_swr"],
         "camera": ["camera", "camcc_canoe", "msm_mmrm", "smmu_proxy_dlkm", "msm_hw_fence", "synx_driver", "llcc_qcom", "cambistmclkcc_canoe", "qcom_q6v5_pas", "frpc_adsprpc"],
         "sensors": ["qcom_q6v5_pas", "frpc_adsprpc", "pdr_interface", "qcom_pdr_msg"],
         "modem": ["qcom_q6v5_pas", "rmnet_core", "smem_mailbox"],
-        "audio": ["qcom_q6v5_pas", "tfa98xx_dlkm", *(name for name in order if name in audio_modules)],
+        "audio": ["qcom_q6v5_pas", "bt_fm_swr", "tfa98xx_dlkm", *(name for name in order if name in audio_modules)],
     }
     sets = {group: closure(baseline + roots) for group, roots in groups.items()}
     if set().union(*sets.values()) != set(order):

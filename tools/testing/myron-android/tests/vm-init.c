@@ -455,6 +455,12 @@ void _start(void)
 		say("MYRON_PEACH_NO_ENDPOINT_OK\n");
 	}
 #ifdef MYRON_QEMU_FIXTURES
+	fd = op("/btfm-test.ko", 0);
+	if (fd >= 0) {
+		ret = call(273, fd, (word)"", 0, 0, 0);
+		closefd(fd);
+		require(ret, "WCN SoundWire and ASoC binding");
+	}
 	fd = op("/ipa-dump-test.ko", 0);
 	if (fd >= 0) {
 		require(call(273, fd, (word)"", 0, 0, 0), "IPA post-firmware dump and extraction");

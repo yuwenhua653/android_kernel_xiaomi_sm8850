@@ -2,19 +2,21 @@
 
 The two companion repositories use the `myron-6.18` branch. The hardware profile targets the AOSP vendor stack for SM8850/Canoe. The v30 desktop baseline paired the v29 `#29` kernel with the [v30 profile](profiles/v30/vendor_dlkm). It displayed the desktop and battery level, stayed on for two minutes, and woke after about 40 seconds with the display off.
 
-On the K90 Pro Max, the v32 package stayed on the text console and ADB did not appear. The last active driver on the handset is unknown. The PCIe changes after v32 have been tested offline. The v34 handset capture showed Wi-Fi disabled before and after toggling it. The v36 candidate includes the matched v30 rollback images in `restore/`.
+On the K90 Pro Max, the v32 package stayed on the text console and ADB did not appear. The last active driver on the handset is unknown. The PCIe changes after v32 have been tested offline. The v34 handset capture showed Wi-Fi disabled before and after toggling it. The v36 handset reached the sensor service, then repeatedly waited for Android audio policy. Its audio HAL process was running and its three amps probed, while ALSA exposed only the timer. The v36 PCIe controller enumerated 17cb:110e, but CNSS timed out on MHI POWER_ON and WLAN did not expose a station interface. Its camera request manager deferred for qcom,eeprom2. The v37 package includes the matched v30 rollback images in `restore/`.
 
 ## Hardware profile
 
-The [hardware profile](profiles/hardware/vendor_dlkm) selects the original vendor audio and sensor services and enables all three TFA98xx speaker links. Its v36 92-module load list includes all 27 v30 modules, the Peach CNSS/qcacld station driver and its QRTR/MHI transport, IPA/RMNET, the modem, ADSP and CDSP transports, the three speaker links, Bluetooth high-speed UART and power, and the camera request manager and its suppliers. Keep both images from one build together. Wi-Fi association, SIM registration/mobile data, and actual speaker output still require a phone.
+The [hardware profile](profiles/hardware/vendor_dlkm) selects the original vendor audio and sensor services and enables all three TFA98xx speaker links. Its v37 94-module load list includes all 27 v30 modules, the Peach CNSS/qcacld station driver and its QRTR/MHI transport, IPA/RMNET, the modem, ADSP and CDSP transports, the three speaker links, Bluetooth high-speed UART and power, and the camera request manager and its suppliers. Keep both images from one build together. Wi-Fi association, SIM registration/mobile data, and actual speaker output still require a phone.
 
-The kernel uses the stock PCIe ITS/MSI and SMMU mappings. The WLAN client binds after its CNSS supplier. The modem uses a 4 MiB RMTFS UIO mapping and a dedicated below-4-GiB allocation for PAS metadata. The kernel starts the ADSP and exposes the modem through remoteproc to the vendor power-management service. The I²C controller admits the three speaker addresses on QUP3 and keeps the QUP1 fuel gauge read-only.
+The kernel uses the stock PCIe ITS/MSI and SMMU mappings. The WLAN client binds after its CNSS supplier. The modem uses a 4 MiB RMTFS UIO mapping and a dedicated below-4-GiB allocation for PAS metadata. The kernel starts the ADSP and exposes the modem through remoteproc to the vendor power-management service. The I²C controller admits the three speaker addresses on QUP3 and keeps the QUP1 fuel gauge read-only. The two camera I²C controllers on QUP2 use their board stream IDs and expose one sensor and a read-only calibration EEPROM each.
 
 The complete camera module links 145 objects. Its clock provider uses the Canoe CRM frequency table, distinct average and peak bandwidth votes, three software power states, and dedicated PLL calibration voltage. The trusted-camera path uses the CSF 2.5.0/2.5.1 protocol, the board's Gunyah queue, and 64-bit SCM ownership masks for VMIDs 45 and 49. Stock gralloc allocates on `qcom,system` or `qcom,display`, then lends the fd through `/dev/membuf`. The heaps preserve ordinary CPU and DMA access. A loan requires a fresh buffer with no prior host access. Legacy firmware uses camera VMID 13, CDSP VMID 42 and the EVA non-pixel context bank at VMID 11. The secure display preview grant for VMID 29 is read-only. The CSF 2.5 path lends to the board's trusted VM and optional OEM VM. A failed reclaim keeps the pages reserved until firmware returns ownership.
 
 The ROM starts `sscrpcd sensorspd adsp` with the original QSH, dynamic and touch detection HALs. Its modem partition describes both ADSP protection domains at QMI instance 74. The FastRPC driver waits for the root IOMMU context bank before exposing the service and unwinds partially registered listeners on a retry. The original LSM6DSV, QMC6309, STK6B9X and GLS6151 registry records explicitly list SoC 660. Sensor enumeration and samples on a 661 device need handset verification. [myron mainline sensor service](https://github.com/Freak21227/myron-linux-mainline/blob/85b7f0134583019027da2d18a2fd16ba6ac49f45/myron-setup/files/systemd/myron-sensors.service)
 
 The mainline myron port documents tested WCN7860 Wi-Fi, b3e Bluetooth NVM, modem calls, two speakers and three microphones. Its camera and third speaker are listed as unfinished. Android uses the stock Peach qcacld and vendor HALs. The comparison used the same-board firmware list, the sheng 6.18.39 driver port, and Qualcomm's 6.18.63 CAMSS and power-domain implementations. [myron board firmware](https://github.com/Freak21227/myron-linux-mainline/blob/85b7f0134583019027da2d18a2fd16ba6ac49f45/firmware/README.md) · [sheng kernel](https://github.com/peiyuesheng666/android_kernel_xiaomi_sheng/tree/af73671210501b4c66765e1e0551af81e40a6e34) · [Qualcomm kernel](https://github.com/qualcomm-linux/kernel/tree/446058cd9f670b3e4650cef81dbe209c5d1c474c)
+
+The default v37 image uses the [desktop audio profile](profiles/desktop-audio/vendor_dlkm/etc/build.prop). It pairs the v30 audio policy with the original sensor configuration. The alternate native-audio image uses the same 94 drivers and load options with the original vendor audio policy. Test the primary audio route after ALSA registers a card. The QEMU SoundWire test binds the physical endpoint driver to an emulated bus, registers a test card with four matching DAIs, removes it, and repeats.
 
 ## Rebuild and run
 
@@ -24,7 +26,7 @@ Use Android Clang r584948c (22.0.1), Android Rust 1.93.1 with library sources, b
 export KERNEL_DIR="$PWD"
 export MODULES_DIR="$(realpath ../android_kernel_xiaomi_sm8850-modules)"
 export OUT_DIR="$PWD/../out-myron-618"
-export RUSTC_BOOTSTRAP=1 KBUILD_BUILD_VERSION=36
+export RUSTC_BOOTSTRAP=1 KBUILD_BUILD_VERSION=37
 bash tools/testing/myron-android/build-verified.sh
 ```
 
@@ -76,7 +78,7 @@ python3 "$d/check_hardware_release.py" --out "$OUT_DIR/kernel" --image /path/to/
     --signed-dir /path/to/extracted/lib/modules --properties /path/to/extracted/etc/build.prop
 ```
 
-A nonzero exit lists missing hardware dependencies. Run this check together
+For the desktop image, add `--audio-profile desktop` to check its audio policy and original sensor configuration. The audit also checks ordering of pre-dependencies declared by packaged modules. A nonzero exit lists missing hardware dependencies. Run this check together
 with the eight board and firmware checks and signed guest tests above. QEMU
 exercises module loading and driver registration. Real RF, the secure DSPs,
 audio playback and camera streaming require the phone.

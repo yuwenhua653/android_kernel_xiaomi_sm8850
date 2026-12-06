@@ -198,6 +198,27 @@ def board(blob):
     assert cells(tree[bus]["reg"])[0] == 0x01980000
     gpi = refs[cells(tree[bus]["dmas"])[0]][1]
     assert cells(gpi["reg"])[1] == 0x01900000 and cells(gpi["qcom,gpii-mask"]) == (0x1e,)
+    _, sound_card = one("qcom,canoe-asoc-snd")
+    assert cells(sound_card["qcom,wcn-bt"]) == (1,)
+    slave_path, slave = one("qcom,btfmswr_slave")
+    master = tree[slave_path.rsplit("/", 1)[0]]
+    assert "qcom,swr-mstr" in strings(master["compatible"])
+    assert cells(master["qcom,swr_master_id"]) == (5,) and cells(slave["reg"]) == (2, 0x8170220)
+    for index, (sensor, calibration) in enumerate(((0x36, 0x50), (0x10, 0x51))):
+        base = 0x880000 + index * 0x4000
+        path, props = next((n, p) for n, p in with_compat("qcom,i2c-geni") if cells(p["reg"])[0] == base)
+        assert cells(props["reg"]) == (base, 0x4000) and cells(props["qcom,clk-freq-out"]) == (1000000,)
+        assert "qcom,shared" not in props and "qcom,pm-ctrl-client" in props
+        assert strings(props["status"]) in (["ok"], ["okay"])
+        dma = cells(props["dmas"])
+        assert dma == (dma[0], 0, index, 3, 0x400, 0, dma[0], 1, index, 3, 0x400, 0)
+        engine = refs[dma[0]][1]
+        assert cells(engine["reg"]) == (0, 0x800000, 0, 0x60000)
+        assert cells(engine["qcom,gpii-mask"]) == (0x1f,) and cells(engine["iommus"])[1] == 0x436
+        assert cells(tree[path.rsplit("/", 1)[0]]["iommus"])[1] == 0x423
+        for compatible, addr in (("qcom,cam-i2c-sensor", sensor), ("qcom,cam-i2c-eeprom", calibration)):
+            child, = [p for n, p in with_compat(compatible) if n.rsplit("/", 1)[0] == path]
+            assert cells(child["reg"]) == (addr,) and strings(child["status"]) in (["ok"], ["okay"])
     assert strings(one("qcom,canoe-asoc-snd")[1]["qcom,model"]) == ["canoe-mtp-snd-card"]
     return {name: (cells(refs[x][1]["reg"])[1], cells(refs[x][1]["reg"])[3])
             for p in (adsp,modem,cdsp) for name,x in zip(strings(p["firmware-name"]),cells(p["memory-region"]))}
@@ -278,6 +299,7 @@ def main():
     assert len(resources) == 8
     print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
     print("PASS sensor ADSP/GLINK, root and sensor SMMU CBs, protected display CMA, EVA bank and camera-display proxy on eight P11U trees")
+    print("PASS WCN SoundWire master and slave, QUP2 DMA streams, both camera I2C controllers and their four clients on all eight boards")
     if a.bluetooth:
         bluetooth_firmware(a.bluetooth)
     if a.firmware:

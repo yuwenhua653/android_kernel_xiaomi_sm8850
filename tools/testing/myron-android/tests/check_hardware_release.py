@@ -12,9 +12,9 @@ import sys
 REQUIRED = {
     "Wi-Fi": ("cnss2", "mhi", "qrtr_mhi", "qca_cld3_peach_v2"),
     "Sensors": ("qcom_q6v5_pas", "frpc_adsprpc", "pdr_interface", "qcom_pdr_msg"),
-    "Bluetooth": ("msm_geni_serial", "btpower"),
+    "Bluetooth": ("msm_geni_serial", "btpower", "btfmcodec", "bt_fm_swr"),
     "Modem": ("qcom_q6v5_pas", "rmnet_core", "ipam", "smem_mailbox"),
-    "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm"),
+    "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm", "btfmcodec", "bt_fm_swr", "swr_ctrl_dlkm", "lpass_bt_swr_dlkm"),
     "Camera": ("camera", "camcc_canoe", "frpc_adsprpc", "qcom_q6v5_pas", "synx_driver",
                "msm_hw_fence", "msm_mmrm", "smmu_proxy_dlkm"),
 }
@@ -22,7 +22,7 @@ ALIASES = {
     "Wi-Fi": ("platform:cnss-peach-hdd", "mhi:IPCR", "of:N*T*Cqcom,cnss-peach"),
     "Sensors": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,fastrpc"),
     "Bluetooth": ("of:N*T*Cqcom,wcn786x", "of:N*T*Cqcom,pmh0104-gpio",
-                  "of:N*T*Cqcom,msm-geni-serial-hs"),
+                  "of:N*T*Cqcom,msm-geni-serial-hs", "of:N*T*Cqcom,btfmswr_slave"),
     "Modem": ("of:N*T*Cqcom,canoe-modem-pas", "of:N*T*Cqcom,rmnet-ipa3"),
     "Audio": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,canoe-asoc-snd", "i2c:tfa98xx"),
     "Camera": ("of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
@@ -78,6 +78,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("out", "image", "signed-dir", "properties"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--audio-profile", choices=("native", "desktop"), default="native")
     args = parser.parse_args()
     out, modules = args.out, args.signed_dir
     errors = []
@@ -91,6 +92,7 @@ def main():
     # Each built-in record has a module name prefix, e.g. pinctrl_spmi_gpio.alias=...
     records = (out / "modules.builtin.modinfo").read_bytes().decode().split("\0")
     aliases = {record.split(".alias=", 1)[1] for record in records if ".alias=" in record}
+    expected_pre = {"lpass_bt_swr_dlkm": "bt_fm_swr", "machine_dlkm": "btfmcodec"}
     loaded = set()
     for name in order:
         if name not in paths:
@@ -109,6 +111,18 @@ def main():
         missing = sorted(set(filter(None, deps)) - loaded)
         if missing:
             errors.append(f"{name}: unavailable earlier in modules.load: {', '.join(missing)}")
+        pre = set()
+        for record in fields.get("softdep", []):
+            mode = None
+            for token in record.split():
+                if token in ("pre:", "post:"):
+                    mode = token
+                elif mode == "pre:":
+                    pre.add(token.replace("-", "_"))
+        if name in expected_pre and expected_pre[name] not in pre:
+            errors.append(f"{name}: missing declared prerequisite {expected_pre[name]}")
+        for supplier in sorted((pre & paths.keys()) - loaded):
+            errors.append(f"{name}: soft dependency {supplier} must load earlier")
         loaded.add(name)
 
     baseline = Path(__file__).resolve().parents[1] / "profiles/v30/vendor_dlkm/lib/modules/modules.load"
@@ -125,12 +139,24 @@ def main():
         gaps = sorted(set(required) - loaded) + sorted(set(ALIASES[group]) - aliases)
         if group == "Sensors":
             # Only this paired digest selects the stock sensor HAL list in init.
-            profile = baseline.parents[4] / "hardware/vendor_dlkm/etc/build.prop"
+            variant = "desktop-audio" if args.audio_profile == "desktop" else "hardware"
+            profile = baseline.parents[4] / variant / "vendor_dlkm/etc/build.prop"
             if digest(args.properties) != digest(profile) or digest(profile).hex().encode() not in args.image.read_bytes():
                 gaps.append("Image and EROFS do not select the physical sensor profile")
         if group == "Audio":
-            if props.get("vendor.audio.hal.stubmode") != "0":
-                gaps.append("physical audio HAL disabled")
+            if props.get("vendor.audio.hal.stubmode") != ("1" if args.audio_profile == "desktop" else "0"):
+                gaps.append("unexpected audio profile")
+            if {"machine_dlkm", "btfmcodec", "bt_fm_swr"} <= loaded:
+                if order.index("bt_fm_swr") > order.index("machine_dlkm"):
+                    gaps.append("SoundWire endpoint loads after machine driver")
+                for name in ("btaudio_fm_tx", "btaudio_tx", "btaudio_rx", "btaudio_tx2"):
+                    dai = name.encode() + b"\0"
+                    if any(dai not in paths[key].read_bytes() for key in ("machine_dlkm", "bt_fm_swr")):
+                        gaps.append("unmatched WCN audio DAI " + name)
+            if args.audio_profile == "desktop":
+                audio_xml = args.properties.with_name("myron25_audio.xml")
+                if not audio_xml.is_file() or digest(audio_xml).hex().encode() not in args.image.read_bytes():
+                    gaps.append("desktop audio policy absent or unmatched")
             if not any(o[:2] == ["options", "machine_dlkm"] and "myron_tfa_links=1" in o[2:] for o in links):
                 gaps.append("missing TFA links option")
         if group == "Camera":

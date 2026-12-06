@@ -96,3 +96,14 @@
 		compatible = "smmu-proxy-sender";
 	};
 };
+
+&{/} {
+	myron-test-swr {
+		#address-cells = <2>;
+		#size-cells = <0>;
+		btswr-slave@2,8170220 {
+			compatible = "qcom,btfmswr_slave";
+			reg = <2 0x08170220>;
+		};
+	};
+};

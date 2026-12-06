@@ -80,7 +80,12 @@ if __name__ == "__main__":
           ["msm_audio_sg_phys_range", "msm_audio_set_ownership", "msm_audio_release_entry"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
     check("wlan_iova", a.modules / "qcom/opensource/wlan/platform/cnss2/pci_qcom.c", ["cnss_parse_iova_window"])
-    check("i2c", a.kernel / "drivers/i2c/busses/myron/i2c-msm-geni.c", ["myron_i2c_messages_allowed"])
+    desktop = a.kernel / "fs/myron-desktop-test.c"
+    hashes = desktop.read_text().split("/* SHA-256", 1)[1].split("static const char", 1)[0]
+    check("desktop_policy", desktop, ["bind_test_configs"], types=hashes[hashes.index("#define"):])
+    i2c = a.kernel / "drivers/i2c/busses/myron/i2c-msm-geni.c"
+    buses = re.search(r"enum myron_i2c_bus \{[^}]+\};", i2c.read_text())[0]
+    check("i2c", i2c, ["myron_i2c_messages_allowed"], types=buses)
     check("rmtfs", a.kernel / "drivers/uio/uio_qcom_rmtfs.c", ["rmtfs_phys_range", "rmtfs_share", "rmtfs_reclaim"])
     check("pcie_wake", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_cesta_enable_drv", "msm_pcie_cesta_disable_drv"])

@@ -174,8 +174,15 @@ struct gsi_i2c_tre_queue {
 	u8 *dma_buf[MAX_NUM_TRE_MSGS];
 };
 
+enum myron_i2c_bus {
+	MYRON_I2C_GAUGE,
+	MYRON_I2C_SPEAKERS,
+	MYRON_I2C_CAMERA_SE0,
+	MYRON_I2C_CAMERA_SE1,
+};
+
 struct geni_i2c_dev {
-	bool speaker_bus;
+	enum myron_i2c_bus bus;
 	struct device *dev;
 	void __iomem *base;
 	unsigned int tx_wm;
@@ -2937,13 +2944,13 @@ geni_i2c_execute_xfer_exit:
 	return ret;
 }
 
-static bool myron_i2c_messages_allowed(bool speaker_bus, const struct i2c_msg *msgs, int num)
+static bool myron_i2c_messages_allowed(enum myron_i2c_bus bus, const struct i2c_msg *msgs, int num)
 {
 	int i;
 
 	if (!msgs || num <= 0)
 		return false;
-	if (speaker_bus) {
+	if (bus == MYRON_I2C_SPEAKERS) {
 		/* Dedicated QUP3 SE0. All three I2C clients are NXP audio amplifiers. */
 		for (i = 0; i < num; i++) {
 			if (msgs[i].addr < 0x34 || msgs[i].addr > 0x36 ||
@@ -2952,6 +2959,26 @@ static bool myron_i2c_messages_allowed(bool speaker_bus, const struct i2c_msg *m
 		}
 		return true;
 	}
+	if (bus == MYRON_I2C_CAMERA_SE0 || bus == MYRON_I2C_CAMERA_SE1) {
+		unsigned int sensor = bus == MYRON_I2C_CAMERA_SE0 ? 0x36 : 0x10;
+		unsigned int eeprom = bus == MYRON_I2C_CAMERA_SE0 ? 0x50 : 0x51;
+
+		for (i = 0; i < num; i++) {
+			if (msgs[i].addr != msgs[0].addr ||
+			    (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
+				return false;
+		}
+		if (msgs[0].addr == sensor)
+			return true;
+		if (msgs[0].addr != eeprom)
+			return false;
+		/* Allow calibration reads and their register-address prefix. */
+		return (num == 1 && (msgs[0].flags & I2C_M_RD)) ||
+		       (num == 2 && !(msgs[0].flags & I2C_M_RD) &&
+			msgs[0].len && msgs[0].len <= 4 && (msgs[1].flags & I2C_M_RD));
+	}
+	if (bus != MYRON_I2C_GAUGE)
+		return false;
 	/* Shared QUP1 SE5. Only the BQ27Z561 status and capacity reads are owned here. */
 	return num == 2 && msgs[0].addr == 0x55 && msgs[1].addr == 0x55 &&
 	       !(msgs[0].flags & ~I2C_M_DMA_SAFE) &&
@@ -2978,7 +3005,7 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 	unsigned long long start_time;
 	u32 i = 0;
 
-	if (!myron_i2c_messages_allowed(gi2c->speaker_bus, msgs, num))
+	if (!myron_i2c_messages_allowed(gi2c->bus, msgs, num))
 		return -EOPNOTSUPP;
 
 	start_time = geni_capture_start_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
@@ -3309,16 +3336,32 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	struct geni_i2c_dev *gi2c;
 	struct resource *res;
 	int ret;
+	enum myron_i2c_bus bus;
 	struct device *dev = &pdev->dev;
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
-	    !of_machine_is_compatible("qcom,canoe") ||
+	    (!of_machine_is_compatible("qcom,canoe") &&
+	     !of_machine_is_compatible("qcom,canoep")) ||
 	    !res || resource_size(res) != 0x4000)
 		return -ENODEV;
-	/* QUP1 SE5 is shared with the gauge; QUP3 SE0 serves the three amps. */
-	if (!((res->start == 0x00a94000 && of_property_read_bool(dev->of_node, "qcom,shared")) ||
-	      (res->start == 0x01980000 && !of_property_read_bool(dev->of_node, "qcom,shared"))))
+	switch (res->start) {
+	case 0x00a94000:
+		bus = MYRON_I2C_GAUGE;
+		break;
+	case 0x01980000:
+		bus = MYRON_I2C_SPEAKERS;
+		break;
+	case 0x00880000:
+		bus = MYRON_I2C_CAMERA_SE0;
+		break;
+	case 0x00884000:
+		bus = MYRON_I2C_CAMERA_SE1;
+		break;
+	default:
+		return -ENODEV;
+	}
+	if (of_property_read_bool(dev->of_node, "qcom,shared") != (bus == MYRON_I2C_GAUGE))
 		return -ENODEV;
 	if (!dev->parent || !iommu_get_domain_for_dev(dev->parent) ||
 	    !iommu_is_dma_domain(iommu_get_domain_for_dev(dev->parent)))
@@ -3333,7 +3376,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		gi2c_dev_dbg[arr_idx++] = gi2c;
 
 	gi2c->dev = dev;
-	gi2c->speaker_bus = res->start == 0x01980000;
+	gi2c->bus = bus;
 
 	pr_info("boot_kpi: M - DRIVER GENI_I2C Init\n");
 
