@@ -95,6 +95,13 @@ config QCOM_PD_MAPPER
 	  implementation of the service. It is a simpler alternative to the
 	  userspace daemon.
 
+config QCOM_MYRON_FASTRPC
+	tristate "Support the Myron vendor FastRPC driver"
+	depends on TARGET_PRODUCT_MYRON && NET && RPMSG_QCOM_GLINK_SMEM
+	select QCOM_PDR_HELPERS
+	help
+	  Provide the PDR client required by the external FastRPC driver.
+
 config QCOM_PDR_HELPERS
 	tristate
 	select QCOM_QMI_HELPERS

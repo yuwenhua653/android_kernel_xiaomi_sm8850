@@ -239,6 +239,14 @@ config QCOM_Q6V5_PAS
 	  subsystems such as ADSP (Audio DSP), CDSP (Compute DSP), MPSS (Modem
 	  Peripheral SubSystem), and SLPI (Sensor Low Power Island).
 
+config QCOM_MYRON_PAS_ADSP_ONLY
+	bool "Limit Myron PAS to the audio DSP"
+	depends on TARGET_PRODUCT_MYRON && QCOM_Q6V5_PAS
+	default y
+	help
+	  Omit Canoe CDSP and modem from the PAS driver's device table.
+	  Android can request a remote processor even with auto-boot off.
+
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"
 	depends on OF && ARCH_QCOM

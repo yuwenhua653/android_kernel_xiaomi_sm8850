@@ -5,7 +5,10 @@
 #include <linux/types.h>
 
 struct resource;
+struct device_node;
 
 bool msm_gpio_get_pin_address(unsigned int gpio, struct resource *res);
+
+int qcom_tlmm_enable_gpio_wakeup(struct device_node *controller, unsigned int offset);
 
 #endif

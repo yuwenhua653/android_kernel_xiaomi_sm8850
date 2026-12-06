@@ -7,6 +7,7 @@
 #include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/gpio/driver.h>
+#include <linux/pinctrl/qcom-pinctrl.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/log2.h>
@@ -762,6 +763,60 @@ out:
 	kfree(tmp);
 	return ret;
 }
+
+struct msm_gpio_wake_request {
+	struct device_node *controller;
+	unsigned int offset;
+	int *result;
+};
+
+static int msm_gpio_set_wake_match(struct gpio_chip *chip, const void *data)
+{
+	const struct msm_gpio_wake_request *request = data;
+	struct msm_pinctrl *pctrl;
+	const struct msm_pingroup *g;
+	unsigned long flags;
+	u32 cfg;
+
+	if (chip->get != msm_gpio_get || !chip->parent ||
+	    chip->parent->of_node != request->controller)
+		return 0;
+	pctrl = gpiochip_get_data(chip);
+	if (request->offset >= chip->ngpio || request->offset >= pctrl->soc->ngroups ||
+	    !gpiochip_line_is_valid(chip, request->offset)) {
+		*request->result = -EINVAL;
+		return 1;
+	}
+	g = &pctrl->soc->groups[request->offset];
+	*request->result = -EOPNOTSUPP;
+	if (!g->intr_wakeup_present_bit)
+		return 1;
+
+	raw_spin_lock_irqsave(&pctrl->lock, flags);
+	cfg = msm_readl_intr_cfg(pctrl, g);
+	if (cfg & BIT(g->intr_wakeup_present_bit)) {
+		msm_writel_intr_cfg(cfg | BIT(g->intr_wakeup_enable_bit), pctrl, g);
+		*request->result = 0;
+	}
+	raw_spin_unlock_irqrestore(&pctrl->lock, flags);
+	return 1;
+}
+
+/* The firmware list contains controller-relative line numbers. */
+int qcom_tlmm_enable_gpio_wakeup(struct device_node *controller, unsigned int offset)
+{
+	int ret = -EPROBE_DEFER;
+	struct msm_gpio_wake_request request = {
+		.controller = controller, .offset = offset, .result = &ret,
+	};
+	struct gpio_device *gdev;
+
+	gdev = gpio_device_find(&request, msm_gpio_set_wake_match);
+	if (gdev)
+		gpio_device_put(gdev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_tlmm_enable_gpio_wakeup);
 
 static const struct gpio_chip msm_gpio_template = {
 	.direction_input  = msm_gpio_direction_input,

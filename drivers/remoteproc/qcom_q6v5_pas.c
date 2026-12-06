@@ -68,7 +68,7 @@ struct qcom_pas_data {
 struct qcom_pas {
 	unsigned int canoe_rails;
 	unsigned int rails_on;
-	unsigned int assigned;
+	unsigned int assigned_mask;
 	struct regulator *rail[3];
 	u32 vote[3][2];
 	struct icc_path *crypto;
@@ -100,7 +100,8 @@ struct qcom_pas {
 	const char *info_name;
 
 	const struct firmware *firmware;
-	const struct firmware *dtb_firmware;
+	bool main_active;
+	bool dtb_active;
 
 	struct completion start_done;
 	struct completion stop_done;
@@ -290,32 +291,53 @@ static void canoe_deferred_boot(struct work_struct *work)
 	dev_info(pas->dev, "MYRON28 %s firmware boot rc=%d\n", pas->info_name, rc);
 }
 
-static int qcom_pas_prepare(struct rproc *rp)
+static void qcom_pas_handover(struct qcom_q6v5 *q6v5);
+
+/* The main image depends on its DTB. Keep the owned resources on a
+ * refused shutdown, so a retry cannot reuse memory still in use.
+ */
+static int qcom_pas_power_down(struct qcom_pas *pas)
 {
-	struct qcom_pas *pas = rp->priv;
-	int rc;
+	int ret;
 
-	if (!pas->canoe_rails)
-		return 0;
+	if (pas->main_active) {
+		ret = qcom_scm_pas_shutdown(pas->pas_id);
+		if (ret && pas->decrypt_shutdown)
+			ret = qcom_pas_shutdown_poll_decrypt(pas);
+		if (ret) {
+			dev_err(pas->dev, "main image shutdown failed: %d\n", ret);
+			return ret;
+		}
+		pas->main_active = false;
+	}
 
-	/* The modem is demand-started. Never donate its DSM ranges just
-	 * because the platform driver was registered.
-	 */
-	rc = qcom_pas_assign_memory_region(pas);
-	if (rc)
-		goto undo;
-	rc = icc_set_bw(pas->crypto, 0, UINT_MAX);
-	if (rc)
-		goto undo;
+	if (pas->dtb_active) {
+		ret = qcom_scm_pas_shutdown(pas->dtb_pas_id);
+		if (ret) {
+			dev_err(pas->dev, "DTB shutdown failed: %d\n", ret);
+			return ret;
+		}
+		pas->dtb_active = false;
+	}
+
+	pas->q6v5.running = false;
+	if (qcom_q6v5_unprepare(&pas->q6v5))
+		qcom_pas_handover(&pas->q6v5);
+
 	return 0;
-undo:
-	qcom_pas_unassign_memory_region(pas);
-	return rc;
 }
 
 static int qcom_pas_unprepare(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
+
+	pas->firmware = NULL;
+	if (pas->main_active || pas->dtb_active) {
+		int ret = qcom_pas_power_down(pas);
+
+		if (ret)
+			return ret;
+	}
 
 	if (pas->canoe_rails) {
 		icc_set_bw(pas->crypto, 0, 0);
@@ -333,6 +355,36 @@ static int qcom_pas_unprepare(struct rproc *rproc)
 		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
 
 	return 0;
+}
+
+static int qcom_pas_prepare(struct rproc *rp)
+{
+	struct qcom_pas *pas = rp->priv;
+	int rc;
+
+	/* Finish a refused shutdown before reusing memory or proxy resources. */
+	if (pas->main_active || pas->dtb_active) {
+		rc = qcom_pas_unprepare(rp);
+		if (rc)
+			return rc;
+	}
+
+	if (!pas->canoe_rails)
+		return 0;
+
+	/* The modem is demand-started. Never donate its DSM ranges just
+	 * because the platform driver was registered.
+	 */
+	rc = qcom_pas_assign_memory_region(pas);
+	if (rc)
+		goto undo;
+	rc = icc_set_bw(pas->crypto, 0, UINT_MAX);
+	if (rc)
+		goto undo;
+	return 0;
+undo:
+	qcom_pas_unassign_memory_region(pas);
+	return rc;
 }
 
 /* Match the bounded allocation retry needed by the #27 GPU loader.
@@ -358,10 +410,11 @@ static int canoe_mdt_init(struct qcom_pas *pas, const struct firmware *fw,
 static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 {
 	struct qcom_pas *pas = rproc->priv;
+	const struct firmware *dtb;
 	int ret;
 
-	/* Store firmware handle to be used in qcom_pas_start() */
-	pas->firmware = fw;
+	if (pas->main_active || pas->dtb_active)
+		return -EBUSY;
 
 	if (pas->lite_pas_id)
 		qcom_scm_pas_shutdown(pas->lite_pas_id);
@@ -369,45 +422,37 @@ static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 		qcom_scm_pas_shutdown(pas->lite_dtb_pas_id);
 
 	if (pas->dtb_pas_id) {
-		ret = request_firmware(&pas->dtb_firmware, pas->dtb_firmware_name, pas->dev);
+		ret = request_firmware(&dtb, pas->dtb_firmware_name, pas->dev);
+		if (ret)
+			return dev_err_probe(pas->dev, ret, "request firmware %s\n",
+					     pas->dtb_firmware_name);
+
+		ret = canoe_mdt_init(pas, dtb, pas->dtb_firmware_name,
+				     pas->dtb_pas_id, pas->dtb_mem_phys,
+				     &pas->dtb_pas_metadata);
+		if (!ret)
+			ret = qcom_mdt_load_no_init(pas->dev, dtb, pas->dtb_firmware_name,
+						    pas->dtb_mem_region, pas->dtb_mem_phys,
+						    pas->dtb_mem_size, &pas->dtb_mem_reloc);
+		release_firmware(dtb);
 		if (ret) {
-			dev_err(pas->dev, "request_firmware failed for %s: %d\n",
-				pas->dtb_firmware_name, ret);
+			qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
 			return ret;
-		}
-
-		ret = canoe_mdt_init(pas, pas->dtb_firmware, pas->dtb_firmware_name,
-					pas->dtb_pas_id, pas->dtb_mem_phys,
-					&pas->dtb_pas_metadata);
-		if (ret)
-			goto release_dtb_firmware;
-
-		ret = qcom_mdt_load_no_init(pas->dev, pas->dtb_firmware, pas->dtb_firmware_name,
-					    pas->dtb_mem_region, pas->dtb_mem_phys,
-					    pas->dtb_mem_size, &pas->dtb_mem_reloc);
-		if (ret)
-			goto release_dtb_metadata;
-		if (pas->canoe_rails) {
-			release_firmware(pas->dtb_firmware);
-			pas->dtb_firmware = NULL;
 		}
 	}
 
+	/* remoteproc owns this reference until the start attempt has finished. */
+	pas->firmware = fw;
 	return 0;
-
-release_dtb_metadata:
-	qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
-
-release_dtb_firmware:
-	release_firmware(pas->dtb_firmware);
-
-	return ret;
 }
 
 static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
+	const struct firmware *fw = pas->firmware;
 	int ret;
+
+	pas->firmware = NULL;
 
 	ret = canoe_enable_rails(pas);
 	if (ret)
@@ -447,20 +492,21 @@ static int qcom_pas_start(struct rproc *rproc)
 		if (ret) {
 			dev_err(pas->dev,
 				"failed to authenticate dtb image and release reset\n");
-			goto disable_px_supply;
+			goto power_down;
 		}
+		pas->dtb_active = true;
 	}
 
-	ret = canoe_mdt_init(pas, pas->firmware, rproc->firmware, pas->pas_id,
+	ret = canoe_mdt_init(pas, fw, rproc->firmware, pas->pas_id,
 				pas->mem_phys, &pas->pas_metadata);
 	if (ret)
-		goto disable_px_supply;
+		goto power_down;
 
-	ret = qcom_mdt_load_no_init(pas->dev, pas->firmware, rproc->firmware,
+	ret = qcom_mdt_load_no_init(pas->dev, fw, rproc->firmware,
 				    pas->mem_region, pas->mem_phys, pas->mem_size,
 				    &pas->mem_reloc);
 	if (ret)
-		goto release_pas_metadata;
+		goto power_down;
 
 	qcom_pil_info_store(pas->info_name, pas->mem_phys, pas->mem_size);
 
@@ -468,35 +514,31 @@ static int qcom_pas_start(struct rproc *rproc)
 	if (ret) {
 		dev_err(pas->dev,
 			"failed to authenticate image and release reset\n");
-		goto release_pas_metadata;
+		goto power_down;
 	}
+
+	pas->main_active = true;
 
 	if (pas->canoe_rails)
 		icc_set_bw(pas->crypto, 0, 0);
 
 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
-	if (ret == -ETIMEDOUT) {
-		dev_err(pas->dev, "start timed out\n");
-		qcom_scm_pas_shutdown(pas->pas_id);
-		goto release_pas_metadata;
+	if (ret) {
+		dev_err(pas->dev, "waiting for firmware start failed: %d\n", ret);
+		goto power_down;
 	}
 
 	qcom_scm_pas_metadata_release(&pas->pas_metadata);
 	if (pas->dtb_pas_id)
 		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
 
-	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
-	pas->firmware = NULL;
-
 	return 0;
 
-release_pas_metadata:
-	qcom_scm_pas_metadata_release(&pas->pas_metadata);
-	if (pas->dtb_pas_id)
-		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
-disable_px_supply:
-	if (pas->px_supply)
-		regulator_disable(pas->px_supply);
+power_down:
+	/* Preserve the failing boot stage. Unprepare can retry a refused shutdown. */
+	qcom_pas_power_down(pas);
+	return ret;
+
 disable_cx_supply:
 	if (pas->cx_supply)
 		regulator_disable(pas->cx_supply);
@@ -507,11 +549,9 @@ disable_xo_clk:
 disable_proxy_pds:
 	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 disable_irqs:
+	pas->q6v5.running = false;
 	qcom_q6v5_unprepare(&pas->q6v5);
 	canoe_drop_rails(pas);
-
-	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
-	pas->firmware = NULL;
 
 	return ret;
 }
@@ -533,34 +573,23 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 static int qcom_pas_stop(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
-	int handover;
 	int ret;
 
-	ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
-	if (ret == -ETIMEDOUT)
-		dev_err(pas->dev, "timed out on wait\n");
-
-	ret = qcom_scm_pas_shutdown(pas->pas_id);
-	if (ret && pas->decrypt_shutdown)
-		ret = qcom_pas_shutdown_poll_decrypt(pas);
-
-	if (ret)
-		dev_err(pas->dev, "failed to shutdown: %d\n", ret);
-
-	if (pas->dtb_pas_id) {
-		ret = qcom_scm_pas_shutdown(pas->dtb_pas_id);
-		if (ret)
-			dev_err(pas->dev, "failed to shutdown dtb: %d\n", ret);
+	if (pas->main_active) {
+		ret = qcom_q6v5_request_stop(&pas->q6v5, pas->sysmon);
+		if (ret == -ETIMEDOUT)
+			dev_err(pas->dev, "timed out waiting for firmware stop\n");
 	}
 
-	handover = qcom_q6v5_unprepare(&pas->q6v5);
-	if (handover)
-		qcom_pas_handover(&pas->q6v5);
+	if (pas->main_active || pas->dtb_active) {
+		ret = qcom_pas_power_down(pas);
+		if (ret)
+			return ret;
+	}
 
 	if (pas->smem_host_id)
-		ret = qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
-
-	return ret;
+		return qcom_smem_bust_hwspin_lock_by_host(pas->smem_host_id);
+	return 0;
 }
 
 static void *qcom_pas_da_to_va(struct rproc *rproc, u64 da, size_t len, bool *is_iomem)
@@ -767,6 +796,9 @@ static int qcom_pas_assign_memory_region(struct qcom_pas *pas)
 	for (offset = 0; offset < pas->region_assign_count; ++offset) {
 		struct reserved_mem *rmem = NULL;
 
+		if (pas->assigned_mask & BIT(offset))
+			continue;
+
 		node = of_parse_phandle(pas->dev->of_node, "memory-region",
 					pas->region_assign_idx + offset);
 		if (node)
@@ -802,7 +834,7 @@ static int qcom_pas_assign_memory_region(struct qcom_pas *pas)
 			dev_err(pas->dev, "assign memory %d failed\n", offset);
 			return ret;
 		}
-		pas->assigned++;
+		pas->assigned_mask |= BIT(offset);
 	}
 
 	return 0;
@@ -817,8 +849,10 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	if (!pas->region_assign_idx || pas->region_assign_shared)
 		return;
 
-	while (pas->assigned) {
-		offset = --pas->assigned;
+	for (offset = pas->region_assign_count - 1; offset >= 0; offset--) {
+		if (!(pas->assigned_mask & BIT(offset)))
+			continue;
+
 		perm.vmid = QCOM_SCM_VMID_HLOS;
 		perm.perm = QCOM_SCM_PERM_RW;
 
@@ -827,7 +861,9 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 					  &pas->region_assign_owners[offset],
 					  &perm, 1);
 		if (ret < 0)
-			dev_err(pas->dev, "unassign memory %d failed\n", offset);
+			dev_err(pas->dev, "unassign memory %d failed: %d\n", offset, ret);
+		else
+			pas->assigned_mask &= ~BIT(offset);
 	}
 }
 
@@ -1630,7 +1666,7 @@ static const struct qcom_pas_data canoe_adsp = {
 	.load_state = "adsp", .ssr_name = "lpass", .sysmon_name = "adsp", .ssctl_id = 0x14,
 };
 
-#ifndef MYRON_PAS_ADSP_ONLY
+#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
 static const struct qcom_pas_data canoe_cdsp = {
 	.canoe_rails = 3, .boot_delay = 36,
 	.crash_reason_smem = 601, .smem_host_id = 5, .minidump_id = 7,
@@ -1651,7 +1687,7 @@ static const struct qcom_pas_data canoe_modem = {
 
 static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,canoe-adsp-pas", .data = &canoe_adsp },
-#ifndef MYRON_PAS_ADSP_ONLY
+#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
 	{ .compatible = "qcom,canoe-cdsp-pas", .data = &canoe_cdsp },
 	{ .compatible = "qcom,canoe-modem-pas", .data = &canoe_modem },
 #endif

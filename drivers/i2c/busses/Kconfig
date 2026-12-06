@@ -1050,6 +1050,19 @@ config I2C_QCOM_CCI
 	  This driver can also be built as a module.  If so, the module
 	  will be called i2c-qcom-cci.
 
+config I2C_MYRON_QUP1
+	tristate "Myron QUP1 GENI I2C and GPI DMA"
+	depends on TARGET_PRODUCT_MYRON && QCOM_GENI_SE && DMA_ENGINE
+	select DMA_VIRTUAL_CHANNELS
+	help
+	  Enable the OEM GPI and GENI I2C controllers used by the fuel gauge.
+
+config BATTERY_MYRON_BQ27Z561
+	tristate "Myron BQ27Z561 battery telemetry"
+	depends on I2C_MYRON_QUP1 && POWER_SUPPLY
+	help
+	  Register the fuel gauge with the Android MCA battery parent.
+
 config I2C_QCOM_GENI
 	tristate "Qualcomm Technologies Inc.'s GENI based I2C controller"
 	depends on ARCH_QCOM || COMPILE_TEST
