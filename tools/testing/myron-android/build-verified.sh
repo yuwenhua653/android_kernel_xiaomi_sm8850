@@ -32,12 +32,9 @@ external mm-drivers/msm_ext_display KBUILD_EXTRA_SYMBOLS= msm_ext_display.ko
 external mm-drivers/sync_fence KBUILD_EXTRA_SYMBOLS= sync_fence.ko
 external mm-drivers/hw_fence KBUILD_EXTRA_SYMBOLS= msm_hw_fence.ko
 external synx-kernel KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/hw_fence/Module.symvers" modules
-external camera-kernel KBUILD_EXTRA_SYMBOLS= \
-    drivers/cam_req_mgr/cam_req_mgr_core.o drivers/cam_req_mgr/cam_req_mgr_dev.o \
-    drivers/cam_req_mgr/cam_req_mgr_util.o drivers/cam_req_mgr/cam_mem_mgr.o \
-    drivers/cam_req_mgr/cam_req_mgr_timer.o drivers/cam_req_mgr/cam_req_mgr_debug.o \
-    drivers/cam_cpas/cpas_top/cam_cpastop_hw.o drivers/cam_cpas/camss_top/cam_camsstop_hw.o \
-    drivers/cam_cpas/cam_cpas_soc.o drivers/cam_cpas/cam_cpas_intf.o drivers/cam_cpas/cam_cpas_hw.o
+external mmrm-driver KBUILD_EXTRA_SYMBOLS= msm-mmrm.ko
+external securemsm-kernel KBUILD_EXTRA_SYMBOLS= smmu_proxy_dlkm.ko
+external camera-kernel KBUILD_EXTRA_SYMBOLS="$ext/mmrm-driver/Module.symvers $ext/securemsm-kernel/Module.symvers $ext/synx-kernel/Module.symvers" modules
 external display-drivers KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/hfi_core/Module.symvers" msm_drm.ko
 external graphics-kernel KBUILD_EXTRA_SYMBOLS= msm_kgsl.ko
 external dsp-kernel KBUILD_EXTRA_SYMBOLS= frpc-adsprpc.ko

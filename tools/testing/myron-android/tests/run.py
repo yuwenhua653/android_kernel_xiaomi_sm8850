@@ -88,6 +88,13 @@ if __name__ == "__main__":
           ["crm_channel_switch_complete", "crm_write_pwr_states"])
     check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
     check_camera_rsc(a.kernel)
+    check("camcc_crm", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_crm_level", "cam_sw_vote", "qcom_clk_crm_set_rate", "cam_prepare"])
+    check("camera_pll", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_pll_prepare"])
+    check("gunyah_camera", a.kernel / "drivers/virt/gunyah/rsc_mgr_rpc.c",
+          ["gunyah_rm_get_msgq_pair", "gunyah_rm_lend_range"])
+    check("scm_assign", a.kernel / "drivers/firmware/qcom/qcom_scm.c", ["qcom_scm_assign_mem"])
+    proxy = a.modules / "qcom/opensource/securemsm-kernel/smmu-proxy/qti-smmu-proxy-canoe.c"
+    check("camera_parcel", proxy, ["camera_check_reply", "camera_check_iova", "camera_reclaim", "camera_lend"])
     check("icc_late_voter", a.kernel / "drivers/interconnect/qcom/icc-rpmh.c",
           ["qcom_icc_pre_aggregate", "qcom_icc_set", "qcom_icc_rpmh_xlate"])
     check("bcm_no_amc", a.kernel / "drivers/interconnect/qcom/bcm-voter.c",

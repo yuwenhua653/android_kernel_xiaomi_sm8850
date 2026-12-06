@@ -13,6 +13,7 @@
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/interconnect.h>
 #include <linux/reset-controller.h>
 #include <linux/slab.h>
 #include "gdsc.h"
@@ -147,6 +148,15 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 			return ret;
 	}
 
+	if (status == GDSC_ON && sc->path) {
+		ret = icc_set_bw(sc->path, 0, 1);
+		if (ret) {
+			if (sc->rsupply)
+				regulator_disable(sc->rsupply);
+			return ret;
+		}
+	}
+
 	/*
 	 * On Canoe the display driver transfers control to CESTA.
 	 * SKIP_DIS drops the supply vote at runtime suspend, leaving
@@ -161,6 +171,8 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 
 		ret = regmap_read(sc->regmap, sc->gdscr, &val);
 		if (ret) {
+			if (sc->path)
+				icc_set_bw(sc->path, 0, 0);
 			if (sc->rsupply)
 				regulator_disable(sc->rsupply);
 			return ret;
@@ -173,6 +185,8 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 	}
 
 	ret = gdsc_update_collapse_bit(sc, status == GDSC_OFF);
+	if (ret)
+		goto release_vote;
 
 	/* If disabling votable gdscs, don't poll on status */
 	if ((sc->flags & VOTABLE) && status == GDSC_OFF && !wait) {
@@ -182,7 +196,9 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 		 * unknown state
 		 */
 		udelay(TIMEOUT_US);
-		return 0;
+		if (!sc->path)
+			return 0;
+		goto release_vote;
 	}
 
 	if (sc->gds_hw_ctrl) {
@@ -202,6 +218,15 @@ static int gdsc_toggle_logic(struct gdsc *sc, enum gdsc_status status,
 	ret = gdsc_poll_status(sc, status);
 	WARN(ret, "%s status stuck at 'o%s'", sc->pd.name, status ? "ff" : "n");
 
+release_vote:
+	if (sc->path && ((ret && status == GDSC_ON) || (!ret && status == GDSC_OFF))) {
+		int err = icc_set_bw(sc->path, 0, 0);
+
+		if (err)
+			return ret ?: err;
+		if (ret && sc->rsupply)
+			regulator_disable(sc->rsupply);
+	}
 	if (!ret && status == GDSC_OFF && sc->rsupply) {
 		ret = regulator_disable(sc->rsupply);
 		if (ret < 0)
@@ -476,6 +501,12 @@ static int gdsc_init(struct gdsc *sc)
 				return ret;
 		}
 
+		if (sc->path) {
+			ret = icc_set_bw(sc->path, 0, 1);
+			if (ret)
+				goto err_disable_supply;
+		}
+
 		/*
 		 * Votable GDSCs can be ON due to Vote from other masters.
 		 * If a Votable GDSC is ON, make sure we have a Vote.
@@ -530,6 +561,8 @@ static int gdsc_init(struct gdsc *sc)
 	return 0;
 
 err_disable_supply:
+	if (on && sc->path)
+		icc_set_bw(sc->path, 0, 0);
 	if (on && sc->rsupply)
 		regulator_disable(sc->rsupply);
 
@@ -615,6 +648,15 @@ int gdsc_register(struct gdsc_desc *desc,
 
 			scs[i]->rsupply = NULL;
 		}
+	}
+
+	for (i = 0; i < num; i++) {
+		if (!scs[i] || !scs[i]->path_name)
+			continue;
+		scs[i]->path = devm_of_icc_get(dev, scs[i]->path_name);
+		if (IS_ERR(scs[i]->path))
+			return dev_err_probe(dev, PTR_ERR(scs[i]->path), "%s interconnect\n",
+					     scs[i]->path_name);
 	}
 
 	data->num_domains = num;

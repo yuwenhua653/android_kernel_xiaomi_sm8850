@@ -14,7 +14,7 @@ REQUIRED = {
     "Bluetooth": ("msm_geni_serial", "btpower"),
     "Modem": ("qcom_q6v5_pas", "rmnet_core", "ipam", "smem_mailbox"),
     "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm"),
-    "Camera": ("camera", "frpc_adsprpc", "qcom_q6v5_pas", "synx_driver",
+    "Camera": ("camera", "camcc_canoe", "frpc_adsprpc", "qcom_q6v5_pas", "synx_driver",
                "msm_hw_fence", "msm_mmrm", "smmu_proxy_dlkm"),
 }
 ALIASES = {
@@ -25,7 +25,7 @@ ALIASES = {
     "Audio": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,canoe-asoc-snd", "i2c:tfa98xx"),
     "Camera": ("of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
                "of:N*T*Cqcom,canoe-camcc", "of:N*T*Cqcom,canoe-llcc",
-               "of:N*T*Cqcom,msm-hw-fence", "platform:ipclite-synx"),
+               "of:N*T*Cqcom,msm-hw-fence", "platform:ipclite-synx", "of:N*T*Csmmu-proxy-sender"),
 }
 
 
@@ -35,7 +35,9 @@ CAMERA_EXPORTS = {
     "qcom_qtee_camera_client_env", "rpmh_get_device", "rpmh_drv_start",
     "rpmh_drv_stop", "rpmh_write_sleep_and_wake_no_child", "qcom_clk_crm_set_rate",
     "qcom_clk_get_voltage", "smmu_proxy_get_csf_version", "smmu_proxy_switch_sid",
-    "synx_hwfence_init_ops", "mmrm_client_register",
+    "synx_hwfence_init_ops", "mmrm_client_register", "qcom_camcc_set_bw",
+    "qcom_camera_alloc_protected", "qcom_camera_can_proxy", "gunyah_rm_lend_range",
+    "gunyah_rm_reclaim_range", "gunyah_rm_get_msgq_pair", "qcom_iommu_get_fault_ids",
 }
 
 

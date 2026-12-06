@@ -193,6 +193,10 @@ def main():
             if "MYRON_SENSOR_MCLK_DRIVER_OK" not in output or "Cqcom,canoe-cambistmclkcc" not in value(mclk, "alias"):
                 raise RuntimeError("missing Canoe sensor clock platform driver or alias")
             print("PASS Canoe camera sensor clock platform driver registration and board alias")
+        if "camera" in ordered:
+            if "MYRON_CAMERA_DRIVERS_OK" not in output:
+                raise RuntimeError("CAMCC, MMRM, trusted camera sender or request manager missing")
+            print("PASS CAMCC, MMRM, trusted camera sender and request manager driver registration")
         if "btpower" in ordered:
             driver = a.signed_dir / "btpower.ko" if a.signed_dir else objects["btpower"]
             if "MYRON_BTPOWER_DRIVER_OK" not in output or "Cqcom,wcn786x" not in value(driver, "alias"):

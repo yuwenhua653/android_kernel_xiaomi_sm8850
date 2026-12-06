@@ -330,6 +330,21 @@ void _start(void)
 		closefd(fd);
 		say("MYRON_SENSOR_MCLK_DRIVER_OK\n");
 	}
+	fd = op("/sys/module/camera", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		const char *drivers[] = {"camcc-canoe", "msm-mmrm", "qti-smmu-proxy", "cam_req_mgr"};
+		for (int i = 0; i < 4; i++) {
+			char path[128] = "/sys/bus/platform/drivers/";
+			int n = sizeof("/sys/bus/platform/drivers/") - 1;
+			for (int j = 0; drivers[i][j]; j++)
+				path[n++] = drivers[i][j];
+			fd = op(path, 0);
+			require(fd, drivers[i]);
+			closefd(fd);
+		}
+		say("MYRON_CAMERA_DRIVERS_OK\n");
+	}
 	fd = op("/sys/module/btpower", 0);
 	if (fd >= 0) {
 		closefd(fd);

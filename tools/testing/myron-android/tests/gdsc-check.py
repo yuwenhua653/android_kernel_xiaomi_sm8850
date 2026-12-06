@@ -16,13 +16,14 @@ c=r"""
 #define WARN(r,...) ((void)r)
 #define pr_info_once(...) ((void)0)
 """ + co + r"""
-struct gdsc { unsigned int flags, gdscr, gds_hw_ctrl; void *rsupply, *regmap; struct { const char *name; } pd; };
-static int rd, wr, poll, votes, val, re, pe, se;
-static void clear(void){ rd=wr=poll=votes=val=re=pe=se=0; }
+struct gdsc { unsigned int flags, gdscr, gds_hw_ctrl; void *rsupply, *regmap, *path; struct { const char *name; } pd; };
+static int rd, wr, poll, votes, val, re, pe, se, bw, be, we;
+static int icc_set_bw(void *p, int ab, int ib){ assert(ab == 0 && p); if(be)return be; bw=ib; return 0; }
+static void clear(void){ rd=wr=poll=votes=val=re=pe=se=bw=be=we=0; }
 static int regulator_enable(void *s){ if(se)return se; votes++; return 0; }
 static int regulator_disable(void *s){ votes--; return 0; }
 static int regmap_read(void *s,unsigned int off,unsigned int *v){rd++;*v=val;return re;}
-static int gdsc_update_collapse_bit(struct gdsc *p,bool off){wr++;return 0;}
+static int gdsc_update_collapse_bit(struct gdsc *p,bool off){wr++;return we;}
 static int gdsc_poll_status(struct gdsc *p,enum gdsc_status st){poll++;return pe;}
 static void udelay(int d){}
 """ + fn + r"""
@@ -44,7 +45,14 @@ int main(void) {
  }
  clear();votes=1;
  assert(gdsc_toggle_logic(&d,GDSC_OFF,1)==0 && !rd && wr==1 && poll==1 && !votes);
- puts("gdsc_toggle_logic: 9 host cases passed with mock regulators, regmap and polling.");
+ d.path=&bw;d.flags=0;
+ clear();assert(!gdsc_toggle_logic(&d,GDSC_ON,0) && bw==1 && votes==1);
+ assert(!gdsc_toggle_logic(&d,GDSC_OFF,1) && !bw && !votes);
+ clear();be=-EIO;assert(gdsc_toggle_logic(&d,GDSC_ON,0)==-EIO && !wr && !votes);
+ clear();we=-EIO;assert(gdsc_toggle_logic(&d,GDSC_ON,0)==-EIO && !bw && !votes);
+ clear();pe=-ETIMEDOUT;assert(gdsc_toggle_logic(&d,GDSC_ON,0)==-ETIMEDOUT && !bw && !votes);
+ clear();bw=votes=1;we=-EIO;assert(gdsc_toggle_logic(&d,GDSC_OFF,1)==-EIO && bw && votes);
+ puts("PASS display GDSC handoff and camera GDSC power/interconnect votes, failure and rollback.");
 }
 """
 with tempfile.TemporaryDirectory() as tmp:

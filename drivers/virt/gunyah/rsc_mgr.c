@@ -628,12 +628,16 @@ static int gunyah_rm_send_request(struct gunyah_rm *rm, u32 message_id,
  * Context: Process context. Will sleep waiting for reply.
  * Return: 0 on success. <0 if error.
  */
-int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
-		   size_t req_buf_size, void **resp_buf, size_t *resp_buf_size)
+int gunyah_rm_call_checked(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
+			   size_t req_buf_size, void **resp_buf, size_t *resp_buf_size,
+			   bool *uncertain)
 {
 	struct gunyah_rm_message message = { 0 };
 	u32 seq_id;
 	int ret;
+
+	if (uncertain)
+		*uncertain = false;
 
 	/* message_id 0 is reserved. req_buf_size implies req_buf is not NULL */
 	if (!rm || !message_id || (!req_buf && req_buf_size))
@@ -676,6 +680,8 @@ int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
 
 	/* Check for internal (kernel) error waiting for the response */
 	if (message.reply.ret) {
+		if (uncertain)
+			*uncertain = true;
 		ret = message.reply.ret;
 		goto out;
 	}
@@ -705,6 +711,12 @@ int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
 out:
 	mutex_unlock(&rm->send_lock);
 	return ret;
+}
+int gunyah_rm_call(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
+		   size_t req_buf_size, void **resp_buf, size_t *resp_buf_size)
+{
+	return gunyah_rm_call_checked(rm, message_id, req_buf, req_buf_size,
+				      resp_buf, resp_buf_size, NULL);
 }
 EXPORT_SYMBOL_GPL(gunyah_rm_call);
 
@@ -991,6 +1003,14 @@ err:
 
 static struct gunyah_rm *__rm;
 
+/* RM exists from module initialization until module exit. Callers hold a
+ * symbol reference to this module for the entire operation.
+ */
+struct gunyah_rm *gunyah_rm_default(void)
+{
+	return smp_load_acquire(&__rm);
+}
+
 static int __init gunyah_rm_init(void)
 {
 	struct device_node *parent_irq_node;
@@ -1072,7 +1092,7 @@ static int __init gunyah_rm_init(void)
 	if (ret)
 		pr_err("Failed to setup RM log\n");
 
-	__rm = no_free_ptr(rm);
+	smp_store_release(&__rm, no_free_ptr(rm));
 	return 0;
 deregister_misc:
 	misc_deregister(&rm->miscdev);
