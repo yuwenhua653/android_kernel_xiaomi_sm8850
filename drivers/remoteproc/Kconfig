@@ -213,6 +213,11 @@ config QCOM_Q6V5_MSS
 	  subsystem based on Hexagon V5. The TrustZone based system is
 	  handled by QCOM_Q6V5_PAS driver.
 
+config QCOM_CANOE_SOCCP
+	tristate "Attach to bootloader-started Qualcomm Canoe SOCCP"
+	depends on QCOM_SMP2P && RPMSG_QCOM_GLINK_SMEM
+	select QCOM_RPROC_COMMON
+
 config QCOM_Q6V5_PAS
 	tristate "Qualcomm Peripheral Authentication Service support"
 	depends on OF && ARCH_QCOM

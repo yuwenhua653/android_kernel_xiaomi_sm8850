@@ -8,6 +8,8 @@
  */
 
 #include <linux/clk.h>
+#include <linux/interconnect.h>
+#include <linux/workqueue.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/interrupt.h>
@@ -36,6 +38,8 @@
 #define MAX_ASSIGN_COUNT 3
 
 struct qcom_pas_data {
+	unsigned int canoe_rails;
+	unsigned int boot_delay;
 	int crash_reason_smem;
 	const char *firmware_name;
 	const char *dtb_firmware_name;
@@ -62,6 +66,13 @@ struct qcom_pas_data {
 };
 
 struct qcom_pas {
+	unsigned int canoe_rails;
+	unsigned int rails_on;
+	unsigned int assigned;
+	struct regulator *rail[3];
+	u32 vote[3][2];
+	struct icc_path *crypto;
+	struct delayed_work deferred_boot;
 	struct device *dev;
 	struct rproc *rproc;
 
@@ -201,9 +212,115 @@ static int qcom_pas_shutdown_poll_decrypt(struct qcom_pas *pas)
 	return ret;
 }
 
+static int qcom_pas_assign_memory_region(struct qcom_pas *pas);
+static void qcom_pas_unassign_memory_region(struct qcom_pas *pas);
+
+/* The downstream Canoe DT encodes RPMh corner/load pairs, not literal
+ * volts. Vote exactly the named proxy rails and only during bring-up.
+ */
+static int canoe_init_rails(struct qcom_pas *pas)
+{
+	static const char * const names[] = { "cx", "mx", "nsp" };
+	static const char * const keys[] = { "cx-uV-uA", "mx-uV-uA", "nsp-uV-uA" };
+	struct device *dev = pas->dev;
+	unsigned int i;
+	int rc;
+
+	for (i = 0; i < pas->canoe_rails; i++) {
+		rc = of_property_read_u32_array(dev->of_node, keys[i], pas->vote[i], 2);
+		if (rc)
+			return dev_err_probe(dev, rc, "MYRON28 missing vote %s\n", names[i]);
+		pas->rail[i] = devm_regulator_get_optional(dev, names[i]);
+		if (IS_ERR(pas->rail[i]))
+			return dev_err_probe(dev, PTR_ERR(pas->rail[i]),
+					     "MYRON28 waiting for %s\n", names[i]);
+	}
+	pas->crypto = devm_of_icc_get(dev, "crypto_ddr");
+	return PTR_ERR_OR_ZERO(pas->crypto);
+}
+
+static void canoe_drop_rails(struct qcom_pas *pas)
+{
+	while (pas->rails_on) {
+		unsigned int i = --pas->rails_on;
+
+		regulator_disable(pas->rail[i]);
+		regulator_set_load(pas->rail[i], 0);
+		regulator_set_voltage(pas->rail[i], 0, INT_MAX);
+	}
+}
+
+static int canoe_enable_rails(struct qcom_pas *pas)
+{
+	unsigned int i;
+	int rc;
+
+	for (i = 0; i < pas->canoe_rails; i++) {
+		rc = regulator_set_voltage(pas->rail[i], pas->vote[i][0], INT_MAX);
+		if (rc)
+			goto unwind;
+		rc = regulator_set_load(pas->rail[i], pas->vote[i][1]);
+		if (rc >= 0)
+			rc = regulator_enable(pas->rail[i]);
+		if (rc < 0) {
+			regulator_set_load(pas->rail[i], 0);
+			regulator_set_voltage(pas->rail[i], 0, INT_MAX);
+			goto unwind;
+		}
+		pas->rails_on++;
+	}
+	return 0;
+
+unwind:
+	dev_err(pas->dev, "MYRON28 proxy rail %u failed: %d\n", i, rc);
+	canoe_drop_rails(pas);
+	return rc;
+}
+
+static void canoe_deferred_boot(struct work_struct *work)
+{
+	struct qcom_pas *pas = container_of(to_delayed_work(work),
+					    struct qcom_pas, deferred_boot);
+	int rc;
+
+	/* Allow Android to mount its firmware partitions and the GPU to
+	 * complete its first PAS authentication. No reset/retry loop.
+	 */
+	rc = rproc_boot(pas->rproc);
+	dev_info(pas->dev, "MYRON28 %s firmware boot rc=%d\n", pas->info_name, rc);
+}
+
+static int qcom_pas_prepare(struct rproc *rp)
+{
+	struct qcom_pas *pas = rp->priv;
+	int rc;
+
+	if (!pas->canoe_rails)
+		return 0;
+
+	/* The modem is demand-started. Never donate its DSM ranges just
+	 * because the platform driver was registered.
+	 */
+	rc = qcom_pas_assign_memory_region(pas);
+	if (rc)
+		goto undo;
+	rc = icc_set_bw(pas->crypto, 0, UINT_MAX);
+	if (rc)
+		goto undo;
+	return 0;
+undo:
+	qcom_pas_unassign_memory_region(pas);
+	return rc;
+}
+
 static int qcom_pas_unprepare(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
+
+	if (pas->canoe_rails) {
+		icc_set_bw(pas->crypto, 0, 0);
+		qcom_pas_unassign_memory_region(pas);
+	}
 
 	/*
 	 * qcom_pas_load() did pass pas_metadata to the SCM driver for storing
@@ -216,6 +333,26 @@ static int qcom_pas_unprepare(struct rproc *rproc)
 		qcom_scm_pas_metadata_release(&pas->dtb_pas_metadata);
 
 	return 0;
+}
+
+/* Match the bounded allocation retry needed by the #27 GPU loader.
+ * Never retry authentication or reset failures.
+ */
+static int canoe_mdt_init(struct qcom_pas *pas, const struct firmware *fw,
+			  const char *name, int id, phys_addr_t base,
+			  struct qcom_scm_pas_metadata *ctx)
+{
+	int rc, tries = 0;
+
+	do {
+		if (tries)
+			msleep(40 * tries);
+		rc = qcom_mdt_pas_init(pas->dev, fw, name, id, base, ctx);
+		if (pas->canoe_rails && (tries || rc))
+			dev_info(pas->dev, "MYRON28 %s metadata try=%u rc=%d\n",
+				 name, tries, rc);
+	} while (pas->canoe_rails && rc == -ENOMEM && !ctx->ptr && ++tries <= 2);
+	return rc;
 }
 
 static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
@@ -239,7 +376,7 @@ static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 			return ret;
 		}
 
-		ret = qcom_mdt_pas_init(pas->dev, pas->dtb_firmware, pas->dtb_firmware_name,
+		ret = canoe_mdt_init(pas, pas->dtb_firmware, pas->dtb_firmware_name,
 					pas->dtb_pas_id, pas->dtb_mem_phys,
 					&pas->dtb_pas_metadata);
 		if (ret)
@@ -250,6 +387,10 @@ static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 					    pas->dtb_mem_size, &pas->dtb_mem_reloc);
 		if (ret)
 			goto release_dtb_metadata;
+		if (pas->canoe_rails) {
+			release_firmware(pas->dtb_firmware);
+			pas->dtb_firmware = NULL;
+		}
 	}
 
 	return 0;
@@ -268,9 +409,14 @@ static int qcom_pas_start(struct rproc *rproc)
 	struct qcom_pas *pas = rproc->priv;
 	int ret;
 
-	ret = qcom_q6v5_prepare(&pas->q6v5);
+	ret = canoe_enable_rails(pas);
 	if (ret)
 		return ret;
+	ret = qcom_q6v5_prepare(&pas->q6v5);
+	if (ret) {
+		canoe_drop_rails(pas);
+		return ret;
+	}
 
 	ret = qcom_pas_pds_enable(pas, pas->proxy_pds, pas->proxy_pd_count);
 	if (ret < 0)
@@ -305,7 +451,7 @@ static int qcom_pas_start(struct rproc *rproc)
 		}
 	}
 
-	ret = qcom_mdt_pas_init(pas->dev, pas->firmware, rproc->firmware, pas->pas_id,
+	ret = canoe_mdt_init(pas, pas->firmware, rproc->firmware, pas->pas_id,
 				pas->mem_phys, &pas->pas_metadata);
 	if (ret)
 		goto disable_px_supply;
@@ -324,6 +470,9 @@ static int qcom_pas_start(struct rproc *rproc)
 			"failed to authenticate image and release reset\n");
 		goto release_pas_metadata;
 	}
+
+	if (pas->canoe_rails)
+		icc_set_bw(pas->crypto, 0, 0);
 
 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
 	if (ret == -ETIMEDOUT) {
@@ -359,6 +508,7 @@ disable_proxy_pds:
 	qcom_pas_pds_disable(pas, pas->proxy_pds, pas->proxy_pd_count);
 disable_irqs:
 	qcom_q6v5_unprepare(&pas->q6v5);
+	canoe_drop_rails(pas);
 
 	/* firmware is used to pass reference from qcom_pas_start(), drop it now */
 	pas->firmware = NULL;
@@ -370,6 +520,7 @@ static void qcom_pas_handover(struct qcom_q6v5 *q6v5)
 {
 	struct qcom_pas *pas = container_of(q6v5, struct qcom_pas, q6v5);
 
+	canoe_drop_rails(pas);
 	if (pas->px_supply)
 		regulator_disable(pas->px_supply);
 	if (pas->cx_supply)
@@ -435,6 +586,7 @@ static unsigned long qcom_pas_panic(struct rproc *rproc)
 }
 
 static const struct rproc_ops qcom_pas_ops = {
+	.prepare = qcom_pas_prepare,
 	.unprepare = qcom_pas_unprepare,
 	.start = qcom_pas_start,
 	.stop = qcom_pas_stop,
@@ -445,6 +597,7 @@ static const struct rproc_ops qcom_pas_ops = {
 };
 
 static const struct rproc_ops qcom_pas_minidump_ops = {
+	.prepare = qcom_pas_prepare,
 	.unprepare = qcom_pas_unprepare,
 	.start = qcom_pas_start,
 	.stop = qcom_pas_stop,
@@ -649,6 +802,7 @@ static int qcom_pas_assign_memory_region(struct qcom_pas *pas)
 			dev_err(pas->dev, "assign memory %d failed\n", offset);
 			return ret;
 		}
+		pas->assigned++;
 	}
 
 	return 0;
@@ -663,7 +817,8 @@ static void qcom_pas_unassign_memory_region(struct qcom_pas *pas)
 	if (!pas->region_assign_idx || pas->region_assign_shared)
 		return;
 
-	for (offset = 0; offset < pas->region_assign_count; ++offset) {
+	while (pas->assigned) {
+		offset = --pas->assigned;
 		perm.vmid = QCOM_SCM_VMID_HLOS;
 		perm.perm = QCOM_SCM_PERM_RW;
 
@@ -716,11 +871,13 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	rproc->auto_boot = desc->auto_boot;
-	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
+	rproc->auto_boot = desc->auto_boot && !desc->boot_delay;
+	rproc_coredump_set_elf_info(rproc, desc->canoe_rails ? ELFCLASS64 : ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
 	pas->dev = &pdev->dev;
+	pas->canoe_rails = desc->canoe_rails;
+	INIT_DELAYED_WORK(&pas->deferred_boot, canoe_deferred_boot);
 	pas->rproc = rproc;
 	pas->minidump_id = desc->minidump_id;
 	pas->pas_id = desc->pas_id;
@@ -747,15 +904,17 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto free_rproc;
 
-	ret = qcom_pas_assign_memory_region(pas);
-	if (ret)
-		goto free_rproc;
+	if (!pas->canoe_rails) {
+		ret = qcom_pas_assign_memory_region(pas);
+		if (ret)
+			goto unassign_mem;
+	}
 
 	ret = qcom_pas_init_clock(pas);
 	if (ret)
 		goto unassign_mem;
 
-	ret = qcom_pas_init_regulator(pas);
+	ret = pas->canoe_rails ? canoe_init_rails(pas) : qcom_pas_init_regulator(pas);
 	if (ret)
 		goto unassign_mem;
 
@@ -783,6 +942,13 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	if (ret)
 		goto remove_ssr_sysmon;
 
+	if (pas->canoe_rails) {
+		dev_info(pas->dev, "MYRON28 registered %s delay=%u auto=%d\n",
+			 pas->info_name, desc->boot_delay, desc->auto_boot);
+		if (desc->auto_boot && desc->boot_delay)
+			queue_delayed_work(system_freezable_wq, &pas->deferred_boot,
+					   desc->boot_delay * HZ);
+	}
 	return 0;
 
 remove_ssr_sysmon:
@@ -807,6 +973,7 @@ static void qcom_pas_remove(struct platform_device *pdev)
 {
 	struct qcom_pas *pas = platform_get_drvdata(pdev);
 
+	cancel_delayed_work_sync(&pas->deferred_boot);
 	rproc_del(pas->rproc);
 
 	qcom_q6v5_deinit(&pas->q6v5);
@@ -1454,7 +1621,36 @@ static const struct qcom_pas_data sm8750_mpss_resource = {
 	.region_assign_vmid = QCOM_SCM_VMID_MSS_MSA,
 };
 
+/* PAS and SSR IDs match the Xiaomi SM8850 Canoe platform. */
+static const struct qcom_pas_data canoe_adsp = {
+	.canoe_rails = 2, .boot_delay = 20,
+	.crash_reason_smem = 423, .smem_host_id = 2, .minidump_id = 5,
+	.firmware_name = "adsp.mdt", .dtb_firmware_name = "adsp_dtb.mdt",
+	.pas_id = 1, .dtb_pas_id = 0x24, .auto_boot = true,
+	.load_state = "adsp", .ssr_name = "lpass", .sysmon_name = "adsp", .ssctl_id = 0x14,
+};
+
+static const struct qcom_pas_data canoe_cdsp = {
+	.canoe_rails = 3, .boot_delay = 36,
+	.crash_reason_smem = 601, .smem_host_id = 5, .minidump_id = 7,
+	.firmware_name = "cdsp.mdt", .dtb_firmware_name = "cdsp_dtb.mdt",
+	.pas_id = 18, .dtb_pas_id = 0x25, .auto_boot = true,
+	.load_state = "cdsp", .ssr_name = "cdsp", .sysmon_name = "cdsp", .ssctl_id = 0x17,
+};
+
+static const struct qcom_pas_data canoe_modem = {
+	.canoe_rails = 2, .crash_reason_smem = 421, .minidump_id = 3,
+	.firmware_name = "modem.mdt", .dtb_firmware_name = "modem_dtb.mdt",
+	.pas_id = 4, .dtb_pas_id = 0x26, .decrypt_shutdown = true,
+	.load_state = "modem", .ssr_name = "mpss", .sysmon_name = "modem", .ssctl_id = 0x12,
+	.region_assign_idx = 3, .region_assign_count = 2,
+	.region_assign_vmid = QCOM_SCM_VMID_MSS_MSA,
+};
+
 static const struct of_device_id qcom_pas_of_match[] = {
+	{ .compatible = "qcom,canoe-adsp-pas", .data = &canoe_adsp },
+	{ .compatible = "qcom,canoe-cdsp-pas", .data = &canoe_cdsp },
+	{ .compatible = "qcom,canoe-modem-pas", .data = &canoe_modem },
 	{ .compatible = "qcom,milos-adsp-pas", .data = &sm8550_adsp_resource},
 	{ .compatible = "qcom,milos-cdsp-pas", .data = &milos_cdsp_resource},
 	{ .compatible = "qcom,milos-mpss-pas", .data = &sm8450_mpss_resource},

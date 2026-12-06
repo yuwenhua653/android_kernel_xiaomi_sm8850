@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Read the same two public register ranges as Xiaomi's BQ27Z561 driver.
+ * No MAC commands, authentication, flash updates, or charger control.
+ */
+#include <linux/i2c.h>
+#include <linux/devm-helpers.h>
+#include <linux/module.h>
+#include <linux/power_supply.h>
+#include <linux/unaligned.h>
+#include <linux/workqueue.h>
+
+struct bq_sample {
+	int temp, uv, ua, soc, rm, fcc;
+};
+
+struct myron_bq {
+	struct i2c_client *i2c;
+	struct power_supply *psy;
+	struct delayed_work poll;
+	struct mutex lock;
+	struct bq_sample sample;
+	unsigned int errors;
+	bool valid;
+};
+
+static int sample_read(struct i2c_client *c, struct bq_sample *s)
+{
+	u8 base[16], cap[6];
+	int rc;
+
+	rc = i2c_smbus_read_i2c_block_data(c, 0x06, sizeof(base), base);
+	if (rc != sizeof(base))
+		return rc < 0 ? rc : -EIO;
+	rc = i2c_smbus_read_i2c_block_data(c, 0x2a, sizeof(cap), cap);
+	if (rc != sizeof(cap))
+		return rc < 0 ? rc : -EIO;
+	s->temp = get_unaligned_le16(base) - 2730;
+	s->uv = get_unaligned_le16(base + 2) * 1000;
+	/* power_supply convention: positive into battery, negative out. */
+	s->ua = (s16)get_unaligned_le16(base + 6) * 1000;
+	s->rm = get_unaligned_le16(base + 10) * 1000;
+	s->fcc = get_unaligned_le16(base + 12) * 1000;
+	s->soc = get_unaligned_le16(cap + 2);
+	/* Reject impossible bus samples, including an all-zero capacity block
+	 * paired with a non-empty pack. Do not substitute guessed values.
+	 */
+	if (s->temp < -600 || s->temp > 1500 ||
+	    s->uv < 1500000 || s->uv > 6000000 ||
+	    abs(s->ua) > 30000000 || s->soc > 100 ||
+	    s->fcc <= 0 || s->fcc > 20000000 ||
+	    s->rm > s->fcc + s->fcc / 10 ||
+	    (!s->soc && s->rm > s->fcc / 10))
+		return -ERANGE;
+	return 0;
+}
+
+static const enum power_supply_property bq_props[] = {
+	POWER_SUPPLY_PROP_PRESENT, POWER_SUPPLY_PROP_STATUS,
+	POWER_SUPPLY_PROP_CAPACITY, POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW, POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_CHARGE_FULL,
+};
+
+static int bq_get(struct power_supply *psy, enum power_supply_property prop,
+		  union power_supply_propval *val)
+{
+	struct myron_bq *b = power_supply_get_drvdata(psy);
+	struct bq_sample s;
+	bool valid;
+
+	mutex_lock(&b->lock);
+	s = b->sample;
+	valid = b->valid;
+	mutex_unlock(&b->lock);
+	if (prop == POWER_SUPPLY_PROP_PRESENT) {
+		val->intval = valid;
+		return 0;
+	}
+	if (prop == POWER_SUPPLY_PROP_STATUS) {
+		val->intval = !valid ? POWER_SUPPLY_STATUS_UNKNOWN :
+			s.ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
+			s.ua < 0 ? POWER_SUPPLY_STATUS_DISCHARGING :
+			POWER_SUPPLY_STATUS_NOT_CHARGING;
+		return 0;
+	}
+	if (!valid)
+		return -ENODATA;
+	switch (prop) {
+	case POWER_SUPPLY_PROP_CAPACITY:       val->intval = s.soc; break;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:    val->intval = s.uv; break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:    val->intval = s.ua; break;
+	case POWER_SUPPLY_PROP_TEMP:           val->intval = s.temp; break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER: val->intval = s.rm; break;
+	case POWER_SUPPLY_PROP_CHARGE_FULL:    val->intval = s.fcc; break;
+	default: return -EINVAL;
+	}
+	return 0;
+}
+
+static const struct power_supply_desc bq_desc = {
+	.name = "battery",
+	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.properties = bq_props,
+	.num_properties = ARRAY_SIZE(bq_props),
+	.get_property = bq_get,
+};
+
+static void bq_poll(struct work_struct *work)
+{
+	struct myron_bq *b = container_of(to_delayed_work(work), struct myron_bq, poll);
+	struct bq_sample s = {};
+	int rc = sample_read(b->i2c, &s);
+	unsigned int secs = 10;
+	bool changed;
+
+	mutex_lock(&b->lock);
+	if (!rc) {
+		if (!b->valid)
+			dev_info(&b->i2c->dev, "MYRON28 gauge valid soc=%d mV=%d dC=%d mA=%d\n",
+				 s.soc, s.uv / 1000, s.temp, s.ua / 1000);
+		changed = !b->valid || memcmp(&s, &b->sample, sizeof(s));
+		b->errors = 0;
+		b->valid = true;
+		b->sample = s;
+	} else {
+		changed = b->valid;
+		b->valid = false;
+		if (b->errors < 5) {
+			dev_warn(&b->i2c->dev, "MYRON28 gauge unavailable rc=%d\n", rc);
+			b->errors++;
+		}
+		secs = 1U << b->errors;
+	}
+	mutex_unlock(&b->lock);
+	if (changed)
+		power_supply_changed(b->psy);
+	queue_delayed_work(system_freezable_wq, &b->poll, secs * HZ);
+}
+
+static int bq_probe(struct i2c_client *client)
+{
+	struct device *dev = &client->dev;
+	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
+	struct myron_bq *b;
+	int rc;
+
+	if (client->addr != 0x55 ||
+	    !i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_READ_I2C_BLOCK))
+		return -ENODEV;
+	b = devm_kzalloc(dev, sizeof(*b), GFP_KERNEL);
+	if (!b)
+		return -ENOMEM;
+	b->i2c = client;
+	mutex_init(&b->lock);
+	cfg.drv_data = b;
+	b->psy = devm_power_supply_register(dev, &bq_desc, &cfg);
+	if (IS_ERR(b->psy))
+		return dev_err_probe(dev, PTR_ERR(b->psy), "MYRON28 battery registration\n");
+	rc = devm_delayed_work_autocancel(dev, &b->poll, bq_poll);
+	if (rc)
+		return rc;
+	queue_delayed_work(system_freezable_wq, &b->poll, 0);
+	return 0;
+}
+
+static const struct of_device_id bq_dt[] = {
+	{ .compatible = "ti,bq27z561_master" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, bq_dt);
+
+static const struct i2c_device_id bq_id[] = {
+	{ "myron-bq27z561" },
+	{}
+};
+MODULE_DEVICE_TABLE(i2c, bq_id);
+
+static struct i2c_driver myron_bq_driver = {
+	.driver.name = "myron-bq27z561",
+	.driver.of_match_table = bq_dt,
+	.probe = bq_probe,
+	.id_table = bq_id,
+};
+module_i2c_driver(myron_bq_driver);
+MODULE_DESCRIPTION("Read-only Myron BQ27Z561 measurements");
+MODULE_VERSION("myron-v28");
+MODULE_LICENSE("GPL");
