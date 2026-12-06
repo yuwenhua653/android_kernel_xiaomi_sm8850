@@ -95,6 +95,8 @@ struct qcom_icc_qosbox {
  * @qosbox: QoS config data associated with node
  */
 struct qcom_icc_node {
+	const char *voter_name;
+	struct bcm_voter *voter;
 	const char *name;
 	u16 links[MAX_LINKS];
 	u16 id;
@@ -130,6 +132,8 @@ struct qcom_icc_node {
  * @nodes: list of qcom_icc_nodes that this BCM encapsulates
  */
 struct qcom_icc_bcm {
+	u8 crm_node;
+	bool crm_mask;
 	const char *name;
 	u32 type;
 	u32 addr;

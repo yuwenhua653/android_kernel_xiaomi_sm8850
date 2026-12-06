@@ -130,3 +130,8 @@ obj-$(CONFIG_VBOXSF_FS)		+= vboxsf/
 obj-$(CONFIG_ZONEFS_FS)		+= zonefs/
 obj-$(CONFIG_BPF_LSM)		+= bpf_fs_kfuncs.o
 obj-$(CONFIG_RESCTRL_FS)	+= resctrl/
+
+# Bring-up only. Normal kernel builds do not include any config bindings.
+ifeq ($(MYRON_DESKTOP_TEST)$(CONFIG_TARGET_PRODUCT_MYRON),yy)
+obj-$(CONFIG_QCOM_MYRON_BOOT_STATUS) += myron-desktop-test.o
+endif

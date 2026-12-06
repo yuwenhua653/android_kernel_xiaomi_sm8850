@@ -265,6 +265,25 @@ static int qcom_adreno_smmu_set_ttbr0_cfg(const void *cookie,
 	return 0;
 }
 
+/* The downstream target exposes separate user and LPAC child devices.
+ * Reserve CB0/CB1 for their split page tables. DMA domains created by
+ * the core before KGSL binds have no adreno_smmu_priv.
+ */
+static int kgsl_split_bank(struct arm_smmu_domain *d, struct device *dev)
+{
+	struct iommu_fwspec *spec = dev_iommu_fwspec_get(dev);
+
+	if (d->domain.type != IOMMU_DOMAIN_UNMANAGED ||
+	    !of_device_is_compatible(dev->of_node, "qcom,smmu-kgsl-cb") ||
+	    !spec || spec->num_ids != 1)
+		return -1;
+	if (spec->ids[0] == 0 && of_node_name_eq(dev->of_node, "gfx3d_user"))
+		return 0;
+	if (spec->ids[0] == 1 && of_node_name_eq(dev->of_node, "gfx3d_lpac"))
+		return 1;
+	return -1;
+}
+
 static int qcom_adreno_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_domain,
 					       struct arm_smmu_device *smmu,
 					       struct device *dev, int start)
@@ -275,6 +294,18 @@ static int qcom_adreno_smmu_alloc_context_bank(struct arm_smmu_domain *smmu_doma
 	 * Assign context bank 0 to the GPU device so the GPU hardware can
 	 * switch pagetables
 	 */
+	if (of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500")) {
+		int cb = kgsl_split_bank(smmu_domain, dev);
+
+		if (cb >= 0) {
+			if (cb < start || cb >= smmu->num_context_banks || !dev_get_drvdata(dev))
+				return -EINVAL;
+			return __arm_smmu_alloc_bitmap(smmu->context_map, cb, cb + 1);
+		}
+		return __arm_smmu_alloc_bitmap(smmu->context_map, max(start, 2),
+					       smmu->num_context_banks);
+	}
+
 	if (qcom_adreno_smmu_is_gpu_device(dev)) {
 		start = 0;
 		count = 1;
@@ -327,9 +358,16 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	if (client_match)
 		qcom_smmu_set_actlr_dev(dev, smmu, cbndx, client_match);
 
-	/* Only enable split pagetables for the GPU device (SID 0) */
-	if (!qcom_adreno_smmu_is_gpu_device(dev))
+	if (of_device_is_compatible(np, "qcom,qsmmu-v500")) {
+		if (smmu_domain->domain.type == IOMMU_DOMAIN_UNMANAGED &&
+		    of_device_is_compatible(dev->of_node, "qcom,smmu-kgsl-cb") &&
+		    of_node_name_eq(dev->of_node, "gfx3d_secure"))
+			return qcom_kgsl_init_secure(smmu_domain, pgtbl_cfg, dev);
+		if (kgsl_split_bank(smmu_domain, dev) < 0)
+			return 0;
+	} else if (!qcom_adreno_smmu_is_gpu_device(dev)) {
 		return 0;
+	}
 
 	/*
 	 * All targets that use the qcom,adreno-smmu compatible string *should*
@@ -346,6 +384,8 @@ static int qcom_adreno_smmu_init_context(struct arm_smmu_domain *smmu_domain,
 	 */
 
 	priv = dev_get_drvdata(dev);
+	if (!priv)
+		return -EINVAL;
 	priv->cookie = smmu_domain;
 	priv->get_ttbr1_cfg = qcom_adreno_smmu_get_ttbr1_cfg;
 	priv->set_ttbr0_cfg = qcom_adreno_smmu_set_ttbr0_cfg;
@@ -809,6 +849,10 @@ struct arm_smmu_device *qcom_smmu_impl_init(struct arm_smmu_device *smmu)
 			return qcom_smmu_create(smmu, &qcom_smmu_500_impl0_data);
 	}
 #endif
+
+	if (of_device_is_compatible(np, "qcom,qsmmu-v500") &&
+	    of_device_is_compatible(np, "qcom,adreno-smmu"))
+		return qcom_smmu_create(smmu, &qcom_smmu_500_impl0_data);
 
 	match = of_match_node(qcom_smmu_impl_of_match, np);
 	if (match)

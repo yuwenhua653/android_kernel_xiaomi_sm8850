@@ -12,6 +12,7 @@
 
 #include <soc/qcom/rpmh.h>
 #include <soc/qcom/tcs.h>
+#include <soc/qcom/crm.h>
 
 #include "bcm-voter.h"
 #include "icc-rpmh.h"
@@ -37,6 +38,10 @@ struct bcm_voter {
 	struct list_head ws_list;
 	struct list_head voter_node;
 	u32 tcs_wait;
+	const char *crm_name;
+	u32 crm_idx;
+	u32 crm_states;
+	enum crm_drv_type crm_type;
 };
 
 static int cmp_vcd(void *priv, const struct list_head *a, const struct list_head *b)
@@ -254,12 +259,48 @@ void qcom_icc_bcm_voter_add(struct bcm_voter *voter, struct qcom_icc_bcm *bcm)
 	if (list_empty(&bcm->list))
 		list_add_tail(&bcm->list, &voter->commit_list);
 
-	if (list_empty(&bcm->ws_list))
+	if (!voter->crm_name && list_empty(&bcm->ws_list))
 		list_add_tail(&bcm->ws_list, &voter->ws_list);
 
 	mutex_unlock(&voter->lock);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_add);
+
+/*
+ * Only the per-display client channels use pass-through votes. Resolve the
+ * CRM when the first path is used, so probe of a DDR or UFS fabric never
+ * depends on the display controller starting. CESTA commits the HW states.
+ */
+static int bcm_commit_display(struct bcm_voter *voter)
+{
+	const struct device *dev = crm_get_device(voter->crm_name);
+	struct qcom_icc_bcm *bcm;
+	int i, ret;
+
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+
+	list_for_each_entry(bcm, &voter->commit_list, list) {
+		for (i = 0; i < voter->crm_states; i++) {
+			struct crm_cmd cmd = {
+				.resource_idx = bcm->crm_node,
+				.wait = true,
+			};
+			u32 x = min_t(u64, bcm->vote_x[i], BCM_TCS_CMD_VOTE_MASK);
+			u32 y = min_t(u64, bcm->vote_y[i], BCM_TCS_CMD_VOTE_MASK);
+
+			if (voter->crm_type == CRM_SW_DRV)
+				cmd.pwr_state.sw = CRM_ACTIVE_STATE;
+			else
+				cmd.pwr_state.hw = i;
+			cmd.data = BCM_TCS_CMD(true, true, x, y);
+			ret = crm_write_bw_pt_vote(dev, voter->crm_type, voter->crm_idx, &cmd);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
 
 /**
  * qcom_icc_bcm_voter_commit - generates and commits tcs cmds based on bcms
@@ -286,10 +327,15 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 
 	mutex_lock(&voter->lock);
 	list_for_each_entry(bcm, &voter->commit_list, list) {
-		if (bcm->enable_mask)
+		if (bcm->enable_mask || bcm->crm_mask)
 			bcm_aggregate_mask(bcm);
 		else
 			bcm_aggregate(bcm);
+	}
+
+	if (voter->crm_name) {
+		ret = bcm_commit_display(voter);
+		goto out;
 	}
 
 	/*
@@ -378,6 +424,19 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 
 	voter->dev = &pdev->dev;
 	voter->np = np;
+
+	if (of_property_match_string(np, "qcom,crm-name", "disp_crm") == 0) {
+		bool sw = of_property_read_bool(np, "qcom,crm-sw-client");
+
+		if (of_property_read_u32(np, "qcom,crm-client-idx", &voter->crm_idx) ||
+		    of_property_read_u32(np, "qcom,crm-pwr-states", &voter->crm_states) ||
+		    voter->crm_states != (sw ? 1 : 2) ||
+		    (sw ? voter->crm_idx != 1 : voter->crm_idx > 8))
+			return -EINVAL;
+
+		voter->crm_name = "disp_crm";
+		voter->crm_type = sw ? CRM_SW_DRV : CRM_HW_DRV;
+	}
 
 	if (of_property_read_u32(np, "qcom,tcs-wait", &voter->tcs_wait))
 		voter->tcs_wait = QCOM_ICC_TAG_ACTIVE_ONLY;

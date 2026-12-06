@@ -8,6 +8,7 @@
 #include <linux/bitfield.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
@@ -2123,6 +2124,17 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 		return NULL;
 	}
 
+	/*
+	 * Canoe cells: direction, SE, protocol, TRE count, assignment.
+	 * Accept only assignment 2: ((2 & 0x1e) >> 1) - 1 == GPII 0.
+	 * The driver exposes just that static SE0 (global SE19) pair.
+	 */
+	if (of_device_is_compatible(gpi_dev->dev->of_node, "qcom,gpi-dma") &&
+	    (args->args_count != 5 || args->args[1] ||
+	     args->args[2] != QCOM_GPI_SPI || args->args[3] != 64 ||
+	     args->args[4] != 2))
+		return NULL;
+
 	chid = args->args[0];
 	if (chid >= MAX_CHANNELS_PER_GPII) {
 		dev_err(gpi_dev->dev, "gpii channel:%d not valid\n", chid);
@@ -2157,6 +2169,27 @@ static int gpi_probe(struct platform_device *pdev)
 	unsigned int i;
 	u32 ee_offset;
 	int ret;
+	struct device_node *np = pdev->dev.of_node;
+	bool myron = of_device_is_compatible(np, "qcom,gpi-dma");
+
+	if (myron) {
+		struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		struct iommu_domain *domain;
+		u32 fixed_mask;
+
+		if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
+		    !of_machine_is_compatible("qcom,canoe") ||
+		    !r || r->start != 0x1a00000 || resource_size(r) != 0x60000 ||
+		    of_property_read_u32(np, "qcom,gpi-ee-offset", &ee_offset) ||
+		    ee_offset != 0x10000 ||
+		    of_property_read_u32(np, "qcom,static-gpii-mask", &fixed_mask) ||
+		    fixed_mask != BIT(0))
+			return -ENODEV;
+		domain = iommu_get_domain_for_dev(&pdev->dev);
+		if (!domain || !iommu_is_dma_domain(domain))
+			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+					     "MYRON26 QUP4 needs a DMA domain\n");
+	}
 
 	gpi_dev = devm_kzalloc(&pdev->dev, sizeof(*gpi_dev), GFP_KERNEL);
 	if (!gpi_dev)
@@ -2168,20 +2201,28 @@ static int gpi_probe(struct platform_device *pdev)
 		return PTR_ERR(gpi_dev->regs);
 	gpi_dev->ee_base = gpi_dev->regs;
 
-	ret = of_property_read_u32(gpi_dev->dev->of_node, "dma-channels",
+	ret = of_property_read_u32(np, myron ? "qcom,max-num-gpii" : "dma-channels",
 				   &gpi_dev->max_gpii);
 	if (ret) {
 		dev_err(gpi_dev->dev, "missing 'max-no-gpii' DT node\n");
 		return ret;
 	}
 
-	ret = of_property_read_u32(gpi_dev->dev->of_node, "dma-channel-mask",
+	ret = of_property_read_u32(np, myron ? "qcom,gpii-mask" : "dma-channel-mask",
 				   &gpi_dev->gpii_mask);
 	if (ret) {
 		dev_err(gpi_dev->dev, "missing 'gpii-mask' DT node\n");
 		return ret;
 	}
 
+	if (myron) {
+		if (gpi_dev->max_gpii != 12 || gpi_dev->gpii_mask != GENMASK(4, 1))
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "MYRON26 unexpected GPII mask\n");
+		/* Do not allocate from the separate dynamic pool. */
+		gpi_dev->gpii_mask = BIT(0);
+		dev_info(&pdev->dev, "MYRON26 QUP4 static GPI mask=%#x\n", gpi_dev->gpii_mask);
+	}
 	ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
 	gpi_dev->ee_base = gpi_dev->ee_base - ee_offset;
 
@@ -2300,6 +2341,9 @@ static const struct of_device_id gpi_of_match[] = {
 	{ .compatible = "qcom,sm8250-gpi-dma", .data = (void *)0x0 },
 	{ .compatible = "qcom,sm8350-gpi-dma", .data = (void *)0x10000 },
 	{ .compatible = "qcom,sm8450-gpi-dma", .data = (void *)0x10000 },
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	{ .compatible = "qcom,gpi-dma", .data = (void *)0x10000 },
+#endif
 	{ },
 };
 MODULE_DEVICE_TABLE(of, gpi_of_match);
@@ -2320,3 +2364,4 @@ subsys_initcall(gpi_init)
 
 MODULE_DESCRIPTION("QCOM GPI DMA engine driver");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION("myron-v26");

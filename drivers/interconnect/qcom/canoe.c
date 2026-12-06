@@ -1679,13 +1679,125 @@ static const struct qcom_icc_desc canoe_cnoc_main = {
 	.num_bcms = ARRAY_SIZE(cnoc_main_bcms),
 };
 
+/* Per-client MDP --> MMSS --> GEM --> LLCC --> memory routes. */
+#define CANOE_DISP_CLIENTS(_fn) \
+	_fn(DISP_CRM_SW_0, disp_crm_sw_0) \
+	_fn(DISP_CRM_HW_0, disp_crm_hw_0) \
+	_fn(DISP_CRM_HW_1, disp_crm_hw_1) \
+	_fn(DISP_CRM_HW_2, disp_crm_hw_2) \
+	_fn(DISP_CRM_HW_3, disp_crm_hw_3) \
+	_fn(DISP_CRM_HW_4, disp_crm_hw_4) \
+	_fn(DISP_CRM_HW_5, disp_crm_hw_5) \
+	_fn(DISP_CRM_HW_6, disp_crm_hw_6) \
+	_fn(DISP_CRM_HW_7, disp_crm_hw_7) \
+	_fn(DISP_CRM_HW_8, disp_crm_hw_8)
+
+#define CANOE_DISP_DECLARE(_id, _v) \
+static struct qcom_icc_node qnm_mnoc_hf_##_v = { \
+	.name = "qnm_mnoc_hf_" #_v, \
+	.id = MASTER_MNOC_HF_MEM_NOC_##_id, \
+	.channels = 2, \
+	.buswidth = 32, \
+	.num_links = 1, \
+	.links = { SLAVE_LLCC_##_id }, \
+	.voter_name = #_v, \
+}; \
+static struct qcom_icc_node llcc_mc_##_v = { \
+	.name = "llcc_mc_" #_v, \
+	.id = MASTER_LLCC_##_id, \
+	.channels = 4, \
+	.buswidth = 4, \
+	.num_links = 1, \
+	.links = { SLAVE_EBI1_##_id }, \
+	.voter_name = #_v, \
+}; \
+static struct qcom_icc_node qnm_mdp_##_v = { \
+	.name = "qnm_mdp_" #_v, \
+	.id = MASTER_MDP_##_id, \
+	.channels = 2, \
+	.buswidth = 32, \
+	.num_links = 1, \
+	.links = { SLAVE_MNOC_HF_MEM_NOC_##_id }, \
+	.voter_name = #_v, \
+}; \
+static struct qcom_icc_node qns_llcc_##_v = { \
+	.name = "qns_llcc_" #_v, \
+	.id = SLAVE_LLCC_##_id, \
+	.channels = 4, \
+	.buswidth = 16, \
+	.num_links = 1, \
+	.links = { MASTER_LLCC_##_id }, \
+	.voter_name = #_v, \
+}; \
+static struct qcom_icc_node ebi_##_v = { \
+	.name = "ebi_" #_v, \
+	.id = SLAVE_EBI1_##_id, \
+	.channels = 4, \
+	.buswidth = 4, \
+	.num_links = 0, \
+	.voter_name = #_v, \
+}; \
+static struct qcom_icc_node qns_mem_noc_hf_##_v = { \
+	.name = "qns_mem_noc_hf_" #_v, \
+	.id = SLAVE_MNOC_HF_MEM_NOC_##_id, \
+	.channels = 2, \
+	.buswidth = 32, \
+	.num_links = 1, \
+	.links = { MASTER_MNOC_HF_MEM_NOC_##_id }, \
+	.voter_name = #_v, \
+}; \
+static struct qcom_icc_bcm bcm_acv_##_v = { \
+	.name = "ACV", \
+	.crm_mask = true, \
+	.crm_node = 4, \
+	.num_nodes = 1, \
+	.nodes = { &ebi_##_v }, \
+}; \
+static struct qcom_icc_bcm bcm_mc0_##_v = { \
+	.name = "MC0", \
+	.crm_node = 0, \
+	.num_nodes = 1, \
+	.nodes = { &ebi_##_v }, \
+}; \
+static struct qcom_icc_bcm bcm_mm0_##_v = { \
+	.name = "MM0", \
+	.crm_node = 3, \
+	.num_nodes = 1, \
+	.nodes = { &qns_mem_noc_hf_##_v }, \
+}; \
+static struct qcom_icc_bcm bcm_sh0_##_v = { \
+	.name = "SH0", \
+	.crm_node = 1, \
+	.num_nodes = 1, \
+	.nodes = { &qns_llcc_##_v }, \
+}; \
+static struct qcom_icc_bcm bcm_sh1_##_v = { \
+	.name = "SH1", \
+	.crm_node = 2, \
+	.enable_mask = 0x1, \
+	.num_nodes = 1, \
+	.nodes = { &qnm_mnoc_hf_##_v }, \
+};
+
+CANOE_DISP_CLIENTS(CANOE_DISP_DECLARE)
+
+#define CANOE_DISP_GEM_NOC_BCMS(_id, _v) \
+	&bcm_sh0_##_v, \
+	&bcm_sh1_##_v,
+
 static struct qcom_icc_bcm * const gem_noc_bcms[] = {
+	CANOE_DISP_CLIENTS(CANOE_DISP_GEM_NOC_BCMS)
 	&bcm_qpc0,
 	&bcm_sh0,
 	&bcm_sh1,
 };
 
+#define CANOE_DISP_GEM_NOC_NODES(_id, _v) \
+	[MASTER_MNOC_HF_MEM_NOC_##_id] = &qnm_mnoc_hf_##_v, \
+	[SLAVE_LLCC_##_id] = &qns_llcc_##_v,
+
 static struct qcom_icc_node * const gem_noc_nodes[] = {
+	CANOE_DISP_CLIENTS(CANOE_DISP_GEM_NOC_NODES)
 	[MASTER_GPU_TCU] = &alm_gpu_tcu,
 	[MASTER_SYS_TCU] = &alm_sys_tcu,
 	[MASTER_APPSS_PROC] = &chm_apps,
@@ -1788,12 +1900,22 @@ static const struct qcom_icc_desc canoe_lpass_lpicx_noc = {
 	.num_nodes = ARRAY_SIZE(lpass_lpicx_noc_nodes),
 };
 
+#define CANOE_DISP_MC_VIRT_BCMS(_id, _v) \
+	&bcm_acv_##_v, \
+	&bcm_mc0_##_v,
+
 static struct qcom_icc_bcm * const mc_virt_bcms[] = {
+	CANOE_DISP_CLIENTS(CANOE_DISP_MC_VIRT_BCMS)
 	&bcm_acv,
 	&bcm_mc0,
 };
 
+#define CANOE_DISP_MC_VIRT_NODES(_id, _v) \
+	[MASTER_LLCC_##_id] = &llcc_mc_##_v, \
+	[SLAVE_EBI1_##_id] = &ebi_##_v,
+
 static struct qcom_icc_node * const mc_virt_nodes[] = {
+	CANOE_DISP_CLIENTS(CANOE_DISP_MC_VIRT_NODES)
 	[MASTER_LLCC] = &llcc_mc,
 	[SLAVE_EBI1] = &ebi,
 };
@@ -1806,12 +1928,21 @@ static const struct qcom_icc_desc canoe_mc_virt = {
 	.num_bcms = ARRAY_SIZE(mc_virt_bcms),
 };
 
+#define CANOE_DISP_MMSS_NOC_BCMS(_id, _v) \
+	&bcm_mm0_##_v,
+
 static struct qcom_icc_bcm * const mmss_noc_bcms[] = {
+	CANOE_DISP_CLIENTS(CANOE_DISP_MMSS_NOC_BCMS)
 	&bcm_mm0,
 	&bcm_mm1,
 };
 
+#define CANOE_DISP_MMSS_NOC_NODES(_id, _v) \
+	[MASTER_MDP_##_id] = &qnm_mdp_##_v, \
+	[SLAVE_MNOC_HF_MEM_NOC_##_id] = &qns_mem_noc_hf_##_v,
+
 static struct qcom_icc_node * const mmss_noc_nodes[] = {
+	CANOE_DISP_CLIENTS(CANOE_DISP_MMSS_NOC_NODES)
 	[MASTER_CAMNOC_HF] = &qnm_camnoc_hf,
 	[MASTER_CAMNOC_NRT_ICP_SF] = &qnm_camnoc_nrt_icp_sf,
 	[MASTER_CAMNOC_RT_CDM_SF] = &qnm_camnoc_rt_cdm_sf,

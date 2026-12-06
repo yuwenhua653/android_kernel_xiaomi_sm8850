@@ -322,6 +322,10 @@ static int gdsc_disable(struct generic_pm_domain *domain)
 	if (sc->pwrsts == PWRSTS_ON)
 		return gdsc_assert_reset(sc);
 
+	/* CESTA controls the display GDSCs after handoff. */
+	if (sc->flags & SKIP_DIS)
+		return sc->rsupply ? regulator_disable(sc->rsupply) : 0;
+
 	/* Turn off HW trigger mode if supported */
 	if (sc->flags & HW_CTRL) {
 		ret = gdsc_hwctrl(sc, false);

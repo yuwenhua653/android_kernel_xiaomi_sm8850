@@ -6,6 +6,9 @@
 #ifndef _ARM_SMMU_QCOM_H
 #define _ARM_SMMU_QCOM_H
 
+int qcom_kgsl_init_secure(struct arm_smmu_domain *d, struct io_pgtable_cfg *cfg,
+			  struct device *dev);
+
 struct qcom_smmu {
 	struct arm_smmu_device smmu;
 	const struct qcom_smmu_match_data *data;

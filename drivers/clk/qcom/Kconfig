@@ -1430,6 +1430,21 @@ config SM_TCSRCC_8650
 	  Support for the TCSR clock controller on SM8650 devices.
 	  Say Y if you want to use peripheral devices such as SD/UFS.
 
+config SM_DISPCC_CANOE
+	bool "Canoe Display Clock Controller"
+	depends on ARM64 && REGULATOR && QCOM_CRM_V2=y
+	select QCOM_GDSC
+	help
+	  Display clocks, GDSCs and CESTA resource votes for the
+	  SM8850 downstream binding.
+
+config SM_GPUCC_CANOE
+	bool "Canoe GPU Clock Controller"
+	depends on ARM64 && REGULATOR
+	select QCOM_GDSC
+	help
+	  Graphics clocks and CX, SMMU, GMU and GX power domains.
+
 config SM_GCC_CANOE
 	tristate "Canoe Global Clock Controller"
 	depends on ARM64 && REGULATOR

@@ -916,22 +916,54 @@ bool qcom_scm_set_gpu_smmu_aperture_is_available(void)
 }
 EXPORT_SYMBOL_GPL(qcom_scm_set_gpu_smmu_aperture_is_available);
 
-int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank)
+static int qcom_scm_gpu_aperture(unsigned int context_bank, bool lpac)
 {
 	struct qcom_scm_desc desc = {
 		.svc = QCOM_SCM_SVC_MP,
 		.cmd = QCOM_SCM_MP_CP_SMMU_APERTURE_ID,
 		.arginfo = QCOM_SCM_ARGS(4),
-		.args[0] = 0xffff0000 | FIELD_PREP(QCOM_SCM_CP_APERTURE_CONTEXT_MASK, context_bank),
+		.args[0] = 0xffff0000 | (lpac ? BIT(8) : 0) |
+			   FIELD_PREP(QCOM_SCM_CP_APERTURE_CONTEXT_MASK, context_bank),
 		.args[1] = 0xffffffff,
 		.args[2] = 0xffffffff,
 		.args[3] = 0xffffffff,
 		.owner = ARM_SMCCC_OWNER_SIP
 	};
 
+	if (!FIELD_FIT(QCOM_SCM_CP_APERTURE_CONTEXT_MASK, context_bank))
+		return -EINVAL;
+	if (!qcom_scm_is_available())
+		return -ENODEV;
 	return qcom_scm_call(__scm->dev, &desc, NULL);
 }
+
+int qcom_scm_set_gpu_smmu_aperture(unsigned int context_bank)
+{
+	return qcom_scm_gpu_aperture(context_bank, false);
+}
 EXPORT_SYMBOL_GPL(qcom_scm_set_gpu_smmu_aperture);
+
+int qcom_scm_kgsl_set_smmu_lpac_aperture(unsigned int context_bank)
+{
+	return qcom_scm_gpu_aperture(context_bank, true);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_kgsl_set_smmu_lpac_aperture);
+
+int qcom_scm_kgsl_dcvs_tuning(u32 mingap, u32 penalty, u32 numbusy)
+{
+	const struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_DCVS,
+		.cmd = QCOM_SCM_DCVS_TUNING,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.arginfo = QCOM_SCM_ARGS(3),
+		.args = { mingap, penalty, numbusy },
+	};
+
+	if (!qcom_scm_is_available())
+		return -ENODEV;
+	return qcom_scm_call(__scm->dev, &desc, NULL);
+}
+EXPORT_SYMBOL_GPL(qcom_scm_kgsl_dcvs_tuning);
 
 int qcom_scm_iommu_secure_ptbl_size(u32 spare, size_t *size)
 {
@@ -1016,6 +1048,28 @@ int qcom_scm_mem_protect_video_var(u32 cp_start, u32 cp_size,
 	return ret ? : res.result[0];
 }
 EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_video_var);
+
+/* Pass the SDE domain transition and its buffer descriptor to TrustZone. */
+int qcom_scm_mem_protect_sd_ctrl(u32 devid, phys_addr_t mem_addr, u64 mem_size,
+				 u32 vmid)
+{
+	const struct qcom_scm_desc desc = {
+		.svc = QCOM_SCM_SVC_MP,
+		.cmd = QCOM_SCM_MP_CMD_SD_CTRL,
+		.owner = ARM_SMCCC_OWNER_SIP,
+		.args = { devid, mem_addr, mem_size, vmid },
+		.arginfo = QCOM_SCM_ARGS(4, QCOM_SCM_VAL, QCOM_SCM_RW,
+					 QCOM_SCM_VAL, QCOM_SCM_VAL),
+	};
+	struct qcom_scm_res res;
+	int ret;
+
+	if (!qcom_scm_is_available())
+		return -ENODEV;
+	ret = qcom_scm_call(__scm->dev, &desc, &res);
+	return ret ? ret : res.result[0];
+}
+EXPORT_SYMBOL_GPL(qcom_scm_mem_protect_sd_ctrl);
 
 static int __qcom_scm_assign_mem(struct device *dev, phys_addr_t mem_region,
 				 size_t mem_sz, phys_addr_t src, size_t src_sz,

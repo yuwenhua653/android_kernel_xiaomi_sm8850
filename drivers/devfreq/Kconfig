@@ -31,6 +31,13 @@ if PM_DEVFREQ
 
 comment "DEVFREQ Governors"
 
+config DEVFREQ_GOV_QCOM_ADRENO_RO
+	tristate "Read-only governor for GMU-managed Adreno GPUs"
+	depends on ARCH_QCOM
+	help
+	  Expose devfreq statistics for KGSL when the GMU controls the
+	  frequency and bus votes.
+
 config DEVFREQ_GOV_SIMPLE_ONDEMAND
 	tristate "Simple Ondemand"
 	help

@@ -16,6 +16,13 @@ config QCOM_AOSS_QMP
 	  subsystems as well as controlling the debug clocks exposed by the Always On
 	  Subsystem (AOSS) using Qualcomm Messaging Protocol (QMP).
 
+config QCOM_CRM_V2
+	bool "Qualcomm hardened clock and resource manager v2/v3"
+	depends on QCOM_RPMH && (ARCH_QCOM || COMPILE_TEST)
+	help
+	  Coordinate subsystem clock, bandwidth and performance votes through
+	  the Qualcomm hardened resource manager used by the Canoe display.
+
 config QCOM_COMMAND_DB
 	tristate "Qualcomm Command DB"
 	depends on ARCH_QCOM || COMPILE_TEST
@@ -59,8 +66,11 @@ config QCOM_KRYO_L2_ACCESSORS
 	depends on (ARCH_QCOM || COMPILE_TEST) && ARM64
 
 config QCOM_MDT_LOADER
-	tristate
+	tristate "Qualcomm MDT firmware loader" if ARCH_QCOM
 	select QCOM_SCM
+	help
+	  Load and authenticate Qualcomm MDT firmware for remote processors
+	  and vendor drivers built outside the kernel tree.
 
 config QCOM_OCMEM
 	tristate "Qualcomm On Chip Memory (OCMEM) driver"
@@ -105,6 +115,14 @@ config QCOM_PMIC_PDCHARGER_ULOG
 
 	  Say yes here to support PDCharger ULOG event tracing on modern
 	  Qualcomm platforms.
+
+config QCOM_PANEL_EVENT_NOTIFIER
+	tristate "Qualcomm display panel event notifications"
+	depends on DRM
+	select SRCU
+	help
+	  Notify panel clients of blanking and refresh-rate changes reported
+	  by the Qualcomm display driver.
 
 config QCOM_PMIC_GLINK
 	tristate "Qualcomm PMIC GLINK driver"

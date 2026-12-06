@@ -14,6 +14,7 @@
 #include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-heap.h>
+#include <linux/dma-heap-system.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
 #include <linux/iommu.h>
@@ -360,6 +361,13 @@ static const struct dma_buf_ops system_heap_buf_ops = {
 	.vunmap = system_heap_vunmap,
 	.release = system_heap_dma_buf_release,
 };
+
+/* Both system heaps allocate ordinary HLOS pages and cannot lend them. */
+bool dma_heap_is_system_buffer(const struct dma_buf *buf)
+{
+	return buf && buf->ops == &system_heap_buf_ops;
+}
+EXPORT_SYMBOL_GPL(dma_heap_is_system_buffer);
 
 static struct page *alloc_largest_available(unsigned long size,
 					    unsigned int max_order)

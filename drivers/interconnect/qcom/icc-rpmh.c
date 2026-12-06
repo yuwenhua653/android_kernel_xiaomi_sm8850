@@ -70,7 +70,7 @@ void qcom_icc_pre_aggregate(struct icc_node *node)
 	}
 
 	for (i = 0; i < qn->num_bcms; i++)
-		qcom_icc_bcm_voter_add(qp->voter, qn->bcms[i]);
+		qcom_icc_bcm_voter_add(qn->voter ?: qp->voter, qn->bcms[i]);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_pre_aggregate);
 
@@ -132,7 +132,7 @@ int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 
 	qp = to_qcom_provider(node->provider);
 
-	return qcom_icc_bcm_voter_commit(qp->voter);
+	return qcom_icc_bcm_voter_commit(((struct qcom_icc_node *)node->data)->voter ?: qp->voter);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_set);
 
@@ -169,7 +169,7 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 			bcm->name, PTR_ERR(data));
 		return PTR_ERR(data);
 	}
-	if (data_count < sizeof(*data) || (!bcm->enable_mask && (!data->unit || !data->width))) {
+	if (data_count < sizeof(*data) || (!bcm->enable_mask && !bcm->crm_mask && (!data->unit || !data->width))) {
 		dev_err(dev, "%s command db missing or partial aux data\n",
 			bcm->name);
 		return -EINVAL;
@@ -265,6 +265,15 @@ static int qcom_icc_get_qos_resources(struct platform_device *pdev,
 	return 0;
 }
 
+/* Preserve firmware votes until a client actually uses its CRM channel. */
+static int qcom_icc_crm_init_bw(struct icc_node *node, u32 *avg, u32 *peak)
+{
+	struct qcom_icc_node *qn = node->data;
+
+	*avg = *peak = qn->voter_name ? 0 : INT_MAX;
+	return 0;
+}
+
 int qcom_icc_rpmh_probe(struct platform_device *pdev)
 {
 	const struct qcom_icc_desc *desc;
@@ -323,6 +332,21 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 		if (ret && desc->strict_resources)
 			return dev_err_probe(dev, ret, "failed to initialize %s\n",
 					     qp->bcms[i]->name);
+	}
+
+	/* Look up client-specific voters before publishing any nodes. */
+	for (i = 0; i < num_nodes; i++) {
+		struct bcm_voter *voter;
+
+		qn = qnodes[i];
+		if (!qn || !qn->voter_name)
+			continue;
+		voter = of_bcm_voter_get(qp->dev, qn->voter_name);
+		if (IS_ERR(voter))
+			return dev_err_probe(dev, PTR_ERR(voter), "missing %s\n",
+					     qn->voter_name);
+		qn->voter = voter;
+		provider->get_bw = qcom_icc_crm_init_bw;
 	}
 
 	/* A missing clock supplier must defer before any nodes become visible. */

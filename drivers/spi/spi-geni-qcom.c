@@ -7,7 +7,9 @@
 #include <linux/dma/qcom-gpi-dma.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/log2.h>
+#include <linux/of.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_opp.h>
@@ -97,6 +99,7 @@ struct spi_geni_master {
 	spinlock_t lock;
 	int irq;
 	bool cs_flag;
+	bool myron;
 	bool abort_failed;
 	struct dma_chan *tx;
 	struct dma_chan *rx;
@@ -470,6 +473,9 @@ static int setup_gsi_xfer(struct spi_transfer *xfer, struct spi_geni_master *mas
 
 	if (xfer->tx_buf && xfer->rx_buf) {
 		peripheral.cmd = SPI_DUPLEX;
+		/* Canoe GO TRE needs the RX word count for duplex too. */
+		if (mas->myron)
+			peripheral.rx_len = xfer->len; /* 8-bit words only */
 	} else if (xfer->tx_buf) {
 		peripheral.cmd = SPI_TX;
 		peripheral.rx_len = 0;
@@ -562,6 +568,10 @@ static bool geni_can_dma(struct spi_controller *ctlr,
 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		return true;
 
+	/* Keep SE19 transfers on FIFO unless firmware requires GPI. */
+	if (mas->myron)
+		return false;
+
 	/* Set SE DMA mode for SPI target. */
 	if (ctlr->target)
 		return true;
@@ -592,7 +602,8 @@ static int spi_geni_prepare_message(struct spi_controller *spi,
 		return ret;
 
 	case GENI_GPI_DMA:
-		/* nothing to do for GPI DMA */
+		if (mas->myron)
+			geni_se_select_mode(&mas->se, GENI_GPI_DMA);
 		return 0;
 	}
 
@@ -657,9 +668,44 @@ static int spi_geni_init(struct spi_geni_master *mas)
 	u32 spi_tx_cfg, fifo_disable;
 	int ret = -ENXIO;
 
-	pm_runtime_get_sync(mas->dev);
+	ret = pm_runtime_resume_and_get(mas->dev);
+	if (ret < 0)
+		return dev_err_probe(mas->dev, ret, "cannot power SPI controller\n");
 
+	ret = -ENXIO;
 	proto = geni_se_read_proto(se);
+	if (mas->myron) {
+		/*
+		 * Use the bootloader's SPI engine as configured. Never load
+		 * substitute firmware or fall back to FIFO on a GPI-only SE.
+		 */
+		fifo_disable = readl(se->base + GENI_IF_DISABLE_RO) & FIFO_IF_DISABLE;
+		dev_info(mas->dev, "MYRON26 SE19 proto=%u fifo_disabled=%u\n",
+			 proto, fifo_disable);
+		if (proto != GENI_SE_SPI)
+			goto out_pm;
+		if (fifo_disable) {
+			struct iommu_domain *domain;
+
+			/*
+			 * Like spi-msm-geni on myron, keep payload mappings
+			 * on the wrapper (SID 0x523). Only the descriptor
+			 * rings are mapped on GPI (SID 0x536).
+			 */
+			domain = iommu_get_domain_for_dev(spi->dma_map_dev);
+			if (!domain || !iommu_is_dma_domain(domain)) {
+				ret = dev_err_probe(mas->dev, -EPROBE_DEFER,
+						    "MYRON26 SE19 needs wrapper DMA domain\n");
+				goto out_pm;
+			}
+			ret = spi_geni_grab_gpi_chan(mas);
+			if (ret)
+				goto out_pm;
+			mas->oversampling = 1;
+			mas->cur_xfer_mode = GENI_GPI_DMA;
+			goto out_pm;
+		}
+	}
 
 	if (spi->target) {
 		if (proto != GENI_SE_SPI_SLAVE) {
@@ -681,6 +727,11 @@ static int spi_geni_init(struct spi_geni_master *mas)
 
 	/* Width of Tx and Rx FIFO is same */
 	mas->fifo_width_bits = geni_se_get_tx_fifo_width(se);
+	if (mas->myron && (mas->tx_fifo_depth < 4 || mas->fifo_width_bits != 32)) {
+		dev_err(mas->dev, "MYRON26 invalid FIFO geometry %u x %u\n",
+			mas->tx_fifo_depth, mas->fifo_width_bits);
+		goto out_pm;
+	}
 
 	/*
 	 * Hardware programming guide suggests to configure
@@ -1064,6 +1115,29 @@ static int spi_geni_probe(struct platform_device *pdev)
 	void __iomem *base;
 	struct clk *clk;
 	struct device *dev = &pdev->dev;
+	bool myron = of_device_is_compatible(dev->of_node, "qcom,spi-geni");
+	const char *se_clk = myron ? "se-clk" : "se";
+
+	if (myron) {
+		struct resource *r = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+		struct device_node *ts;
+
+		if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
+		    !of_machine_is_compatible("qcom,canoe") ||
+		    !r || r->start != 0x1a80000 || resource_size(r) != 0x4000 ||
+		    !of_property_read_bool(dev->of_node, "qcom,la-vm") ||
+		    of_property_read_bool(dev->of_node, "qcom,le-vm") ||
+		    of_property_read_bool(dev->of_node, "qcom,shared_ee") ||
+		    of_property_read_bool(dev->of_node, "qcom,shared_se"))
+			return -ENODEV;
+		ts = of_get_compatible_child(dev->of_node, "focal,touch-spi");
+		if (!ts)
+			return -ENODEV;
+		of_node_put(ts);
+		if (!dev_get_drvdata(dev->parent))
+			return -EPROBE_DEFER;
+		dev_info(dev, "MYRON26 probing touch SPI with %s\n", se_clk);
+	}
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0)
@@ -1077,7 +1151,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	clk = devm_clk_get(dev, "se");
+	clk = devm_clk_get(dev, se_clk);
 	if (IS_ERR(clk))
 		return PTR_ERR(clk);
 
@@ -1088,13 +1162,14 @@ static int spi_geni_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, spi);
 	mas = spi_controller_get_devdata(spi);
 	mas->irq = irq;
+	mas->myron = myron;
 	mas->dev = dev;
 	mas->se.dev = dev;
 	mas->se.wrapper = dev_get_drvdata(dev->parent);
 	mas->se.base = base;
 	mas->se.clk = clk;
 
-	ret = devm_pm_opp_set_clkname(&pdev->dev, "se");
+	ret = devm_pm_opp_set_clkname(&pdev->dev, se_clk);
 	if (ret)
 		return ret;
 	/* OPP table is optional */
@@ -1107,7 +1182,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	spi->bus_num = -1;
 	spi->dev.of_node = dev->of_node;
 	spi->mode_bits = SPI_CPOL | SPI_CPHA | SPI_LOOP | SPI_CS_HIGH;
-	spi->bits_per_word_mask = SPI_BPW_RANGE_MASK(4, 32);
+	spi->bits_per_word_mask = myron ? SPI_BPW_MASK(8) : SPI_BPW_RANGE_MASK(4, 32);
 	spi->num_chipselect = 4;
 	spi->max_speed_hz = 50000000;
 	spi->max_dma_len = 0xffff0; /* 24 bits for tx/rx dma length */
@@ -1126,7 +1201,7 @@ static int spi_geni_probe(struct platform_device *pdev)
 	init_completion(&mas->rx_reset_done);
 	spin_lock_init(&mas->lock);
 
-	ret = geni_icc_get(&mas->se, NULL);
+	ret = geni_icc_get(&mas->se, myron ? "qup-memory" : NULL);
 	if (ret)
 		return ret;
 
@@ -1142,6 +1217,10 @@ static int spi_geni_probe(struct platform_device *pdev)
 	/* Set the bus quota to a reasonable value for register access */
 	mas->se.icc_paths[GENI_TO_CORE].avg_bw = Bps_to_icc(CORE_2X_50_MHZ);
 	mas->se.icc_paths[CPU_TO_GENI].avg_bw = GENI_DEFAULT_BW;
+	if (myron) {
+		mas->se.icc_paths[CPU_TO_GENI].avg_bw = Bps_to_icc(15000000);
+		mas->se.icc_paths[GENI_TO_DDR].avg_bw = Bps_to_icc(15000000);
+	}
 
 	ret = geni_icc_set_bw(&mas->se);
 	if (ret)
@@ -1165,9 +1244,15 @@ static int spi_geni_probe(struct platform_device *pdev)
 	if (mas->cur_xfer_mode == GENI_GPI_DMA)
 		spi->flags = SPI_CONTROLLER_MUST_TX;
 
-	ret = devm_request_irq(dev, mas->irq, geni_spi_isr, 0, dev_name(dev), spi);
-	if (ret)
-		return ret;
+	if (myron)
+		dev_info(dev, "MYRON26 touch transport=%s\n",
+			 mas->cur_xfer_mode == GENI_GPI_DMA ? "GPI" : "FIFO");
+	if (!myron || mas->cur_xfer_mode != GENI_GPI_DMA) {
+		ret = devm_request_irq(dev, mas->irq, geni_spi_isr, 0,
+				       dev_name(dev), spi);
+		if (ret)
+			return ret;
+	}
 
 	return devm_spi_register_controller(dev, spi);
 }
@@ -1245,6 +1330,9 @@ static const struct dev_pm_ops spi_geni_pm_ops = {
 
 static const struct of_device_id spi_geni_dt_match[] = {
 	{ .compatible = "qcom,geni-spi" },
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	{ .compatible = "qcom,spi-geni" },
+#endif
 	{}
 };
 MODULE_DEVICE_TABLE(of, spi_geni_dt_match);
@@ -1261,3 +1349,4 @@ module_platform_driver(spi_geni_driver);
 
 MODULE_DESCRIPTION("SPI driver for GENI based QUP cores");
 MODULE_LICENSE("GPL v2");
+MODULE_VERSION("myron-v26");

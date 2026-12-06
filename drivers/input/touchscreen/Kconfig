@@ -1424,4 +1424,13 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
+config TOUCHSCREEN_FOCALTECH_MYRON
+	tristate "Redmi K90 Pro Max FT3683 touchscreen"
+	depends on SPI && OF && GPIOLIB && REGULATOR
+	help
+	  Read FT3683 controller-computed contacts on the myron display
+	  through SPI. The driver requires the myron layout and a known
+	  controller application ID. It does not update the firmware.
+	  The module will be called focaltech_myron.
+
 endif

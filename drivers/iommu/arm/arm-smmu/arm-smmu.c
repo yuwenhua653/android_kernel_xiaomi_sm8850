@@ -33,6 +33,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/ratelimit.h>
+#include <linux/qcom-smmu-context.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
 
@@ -513,8 +514,21 @@ static irqreturn_t arm_smmu_context_fault(int irq, void *dev)
 	if (!(cfi.fsr & ARM_SMMU_CB_FSR_FAULT))
 		return IRQ_NONE;
 
-	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova,
-		cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ);
+	int flags = cfi.fsynr & ARM_SMMU_CB_FSYNR0_WNR ? IOMMU_FAULT_WRITE : IOMMU_FAULT_READ;
+
+	if (idx < 2 && of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500") &&
+	    of_device_is_compatible(smmu->dev->of_node, "qcom,adreno-smmu")) {
+		if (cfi.fsr & ARM_SMMU_CB_FSR_TF)
+			flags |= IOMMU_FAULT_TRANSLATION;
+		if (cfi.fsr & ARM_SMMU_CB_FSR_PF)
+			flags |= IOMMU_FAULT_PERMISSION;
+		if (cfi.fsr & ARM_SMMU_CB_FSR_EF)
+			flags |= IOMMU_FAULT_EXTERNAL;
+		if (cfi.fsr & ARM_SMMU_CB_FSR_SS)
+			flags |= IOMMU_FAULT_TRANSACTION_STALLED;
+	}
+
+	ret = report_iommu_fault(&smmu_domain->domain, NULL, cfi.iova, flags);
 
 	if (ret == -ENOSYS && __ratelimit(&rs))
 		arm_smmu_print_context_fault_info(smmu, idx, &cfi);
@@ -794,6 +808,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		cfg->cbar = CBAR_TYPE_S1_TRANS_S2_BYPASS;
 		start = smmu->num_s2_context_banks;
 		ias = smmu->va_size;
+		if (of_device_is_compatible(smmu->dev->of_node, "qcom,adreno-smmu") &&
+		    of_property_read_bool(smmu->dev->of_node, "qcom,use-3-lvl-tables"))
+			ias = min(ias, 39UL);
 		oas = smmu->ipa_size;
 		if (cfg->fmt == ARM_SMMU_CTX_FMT_AARCH64) {
 			fmt = ARM_64_LPAE_S1;
@@ -1704,6 +1721,39 @@ static int arm_smmu_def_domain_type(struct device *dev)
 	return 0;
 }
 
+static int arm_smmu_context_id(struct iommu_domain *domain, bool asid)
+{
+	struct arm_smmu_domain *d;
+	int id;
+
+	if (!domain || domain->ops != arm_smmu_ops.default_domain_ops)
+		return -EINVAL;
+
+	d = to_smmu_domain(domain);
+	mutex_lock(&d->init_mutex);
+	if (!d->smmu)
+		id = -ENODEV;
+	else if (asid && d->stage != ARM_SMMU_DOMAIN_S1)
+		id = -EOPNOTSUPP;
+	else
+		id = asid ? d->cfg.asid : d->cfg.cbndx;
+	mutex_unlock(&d->init_mutex);
+
+	return id;
+}
+
+int qcom_iommu_get_context_bank_nr(struct iommu_domain *domain)
+{
+	return arm_smmu_context_id(domain, false);
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_context_bank_nr);
+
+int qcom_iommu_get_asid_nr(struct iommu_domain *domain)
+{
+	return arm_smmu_context_id(domain, true);
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_asid_nr);
+
 static const struct iommu_ops arm_smmu_ops = {
 	.identity_domain	= &arm_smmu_identity_domain,
 	.blocked_domain		= &arm_smmu_blocked_domain,
@@ -2031,6 +2081,7 @@ static const struct of_device_id arm_smmu_of_match[] = {
 	{ .compatible = "arm,mmu-400", .data = &smmu_generic_v1 },
 	{ .compatible = "arm,mmu-401", .data = &arm_mmu401 },
 	{ .compatible = "arm,mmu-500", .data = &arm_mmu500 },
+	{ .compatible = "qcom,qsmmu-v500", .data = &arm_mmu500 },
 	{ .compatible = "cavium,smmu-v2", .data = &cavium_smmuv2 },
 	{ .compatible = "nvidia,smmu-500", .data = &arm_mmu500 },
 	{ .compatible = "qcom,smmu-v2", .data = &qcom_smmuv2 },
