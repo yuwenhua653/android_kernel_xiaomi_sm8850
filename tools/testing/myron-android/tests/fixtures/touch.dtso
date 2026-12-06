@@ -55,3 +55,44 @@
 		qcom,wlan;
 	};
 };
+
+&{/} {
+	compatible = "linux,dummy-virt", "qcom,canoe";
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		test_display_mem: dma-pool@58000000 {
+			compatible = "shared-dma-pool";
+			reg = <0 0x58000000 0 0x800000>;
+			reusable;
+		};
+	};
+	test-heaps {
+		compatible = "qcom,dma-heaps";
+		display {
+			qcom,dma-heap-type = <2>;
+			qcom,dma-heap-name = "qcom,display";
+			qcom,max-align = <9>;
+			memory-region = <&test_display_mem>;
+		};
+	};
+	test-trusted-vm {
+		compatible = "qcom,gh-secure-vm-loader";
+		qcom,firmware-name = "trustedvm";
+		qcom,vmid = <45>;
+	};
+	test-oem-vm {
+		compatible = "qcom,gh-secure-vm-loader";
+		qcom,firmware-name = "oemvm";
+		qcom,vmid = <49>;
+	};
+	test-membuf {
+		compatible = "qcom,mem-buf";
+		qcom,vmid = <3>;
+		qcom,mem-buf-capabilities = "supplier";
+	};
+	test-camera-sender {
+		compatible = "smmu-proxy-sender";
+	};
+};

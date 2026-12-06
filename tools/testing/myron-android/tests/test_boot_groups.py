@@ -46,6 +46,7 @@ def main():
         "wlan": ["qrtr_mhi", "qca_cld3_peach_v2"],
         "bluetooth": ["msm_geni_serial", "btpower"],
         "camera": ["camera", "camcc_canoe", "msm_mmrm", "smmu_proxy_dlkm", "msm_hw_fence", "synx_driver", "llcc_qcom", "cambistmclkcc_canoe", "qcom_q6v5_pas", "frpc_adsprpc"],
+        "sensors": ["qcom_q6v5_pas", "frpc_adsprpc", "pdr_interface", "qcom_pdr_msg"],
         "modem": ["qcom_q6v5_pas", "rmnet_core", "smem_mailbox"],
         "audio": ["qcom_q6v5_pas", "tfa98xx_dlkm", *(name for name in order if name in audio_modules)],
     }
@@ -69,6 +70,7 @@ def main():
             subprocess.run([
                 sys.executable, tests / "test_vm.py", "--out", args.out, "--ext", args.ext,
                 "--image", args.image, "--fixtures", args.fixtures, "--boot-dtb", args.boot_dtb,
+                "--fixture-soc", "canoep" if group == "camera" else "canoe",
                 "--signed-dir", root, "--modules", load_file, "--log", args.log_dir / f"{group}.log",
             ], check=True)
 

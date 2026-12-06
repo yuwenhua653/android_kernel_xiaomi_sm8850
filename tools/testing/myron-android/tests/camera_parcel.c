@@ -47,11 +47,14 @@ struct camera_buffer {
 	unsigned int count;
 	u64 owners;
 	u32 handle;
-	bool parcel, unknown_handle, remote_map;
+	bool parcel, unknown_handle, remote_map, granted, peripheral;
+	void *backing;
 };
 static int grant_err, host_err, lend_err, rm_err, peer_err, grants, rm_calls;
 static bool uncertain;
 #define page_to_phys(x) (x)
+static int host_sync;
+#define qcom_camera_backing_returned(x) (++host_sync)
 static int qcom_scm_assign_mem(uintptr_t pages, size_t len, u64 *owners,
 			       struct qcom_scm_vmperm *perms, unsigned int n)
 {
@@ -138,5 +141,21 @@ int main(void)
 	assert(camera_lend(&b) == -EBADMSG && b.unknown_handle &&
 	       b.owners == remote);
 	assert(camera_reclaim(&b) == -EIO && b.owners == remote);
+	struct camera_buffer legacy = { .len = 4096, .acl = {{ 13, 6, 0 }, { 42, 6, 0 }},
+		.count = 2, .owners = BIT_ULL(3), .peripheral = true };
+	uncertain = false;
+	int before = rm_calls, sync = host_sync;
+	assert(!camera_lend(&legacy) && legacy.granted && !legacy.parcel &&
+	       legacy.owners == (BIT_ULL(13) | BIT_ULL(42)));
+	assert(!camera_lend(&legacy) && !camera_reclaim(&legacy) && !legacy.granted);
+	assert(rm_calls == before && host_sync == sync + 1);
+	legacy.acl[0].vmid = 11;
+	legacy.count = 1;
+	assert(!camera_lend(&legacy) && legacy.owners == BIT_ULL(11));
+	host_err = -EIO;
+	assert(camera_reclaim(&legacy) == -EIO && legacy.granted && host_sync == sync + 1);
+	host_err = 0;
+	assert(!camera_reclaim(&legacy) && host_sync == sync + 2);
+	puts("PASS legacy camera, CDSP and EVA ownership, cache handback and failed reclaim");
 	puts("PASS CSF 2.5 packet bounds, IOVA extent, ACL rollback, busy reclaim, lost LEND reply");
 }

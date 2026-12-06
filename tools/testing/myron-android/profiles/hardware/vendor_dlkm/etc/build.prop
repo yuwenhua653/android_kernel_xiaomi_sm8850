@@ -22,4 +22,5 @@ ro.vendor_dlkm.build.version.sdk_full=37.0
 vendor.audio.hal.stubmode=0
 debug.hwui.renderer=skiagl
 debug.hwui.use_partial_updates=false
+# K90PM physical sensor HALs
 # end of file

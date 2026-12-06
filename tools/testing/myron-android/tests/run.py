@@ -17,7 +17,7 @@ def definitions(source, names):
     text = source.read_text()
     bodies = []
     for name in names:
-        m = re.search(r"^(?:static )?[a-zA-Z_][^\n;{}]*?\b" + re.escape(name) + r"\([^;{]*?\)\n\{.*?^\}", text, re.M | re.S)
+        m = re.search(r"^(?:static )?[a-zA-Z_][^\n;{}]*?\b" + re.escape(name) + r"\([^;{]*?\)\s*\{.*?^\}", text, re.M | re.S)
         if m is None:
             raise RuntimeError(f"{name} is missing from {source}")
         line = text.count("\n", 0, m.start()) + 1
@@ -94,6 +94,13 @@ if __name__ == "__main__":
           ["gunyah_rm_get_msgq_pair", "gunyah_rm_lend_range"])
     check("scm_assign", a.kernel / "drivers/firmware/qcom/qcom_scm.c", ["qcom_scm_assign_mem"])
     proxy = a.modules / "qcom/opensource/securemsm-kernel/smmu-proxy/qti-smmu-proxy-canoe.c"
+    check("camera_acl", proxy.with_name("canoe-membuf.c"), ["camera_region_for_acl"])
+    check("camera_permissions", proxy, ["camera_set_acl", "camera_preview_buffer"])
+    check("sensor_locators", a.modules / "qcom/opensource/dsp-kernel/dsp/fastrpc_rpmsg.c",
+          ["fastrpc_configure_service_locator", "fastrpc_release_service_locators"])
+    check("sensor_pd", a.modules / "qcom/opensource/dsp-kernel/dsp/fastrpc.c",
+          ["fastrpc_get_static_pd_session", "fastrpc_check_static_pd_status",
+           "fastrpc_init_sensor_static_pd_status", "fastrpc_getpd_msgidx"])
     check("camera_parcel", proxy, ["camera_check_reply", "camera_check_iova", "camera_reclaim", "camera_lend"])
     check("icc_late_voter", a.kernel / "drivers/interconnect/qcom/icc-rpmh.c",
           ["qcom_icc_pre_aggregate", "qcom_icc_set", "qcom_icc_rpmh_xlate"])

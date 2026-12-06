@@ -107,6 +107,88 @@ static void check_shared_memory(void)
 	}
 }
 
+/* Send a QMI-shaped request and response over two real local QRTR ports. */
+static void check_qrtr(void)
+{
+	struct qrtr_addr { unsigned short family, pad; unsigned node, port; };
+	struct qrtr_addr address[2] = { {42, 0, 1, 0}, {42, 0, 1, 0} };
+	unsigned char messages[2][7] = { {0, 23, 0, 32, 0, 0, 0}, {2, 23, 0, 32, 0, 0, 0} };
+	long fd[2];
+
+	for (int i = 0; i < 2; i++) {
+		unsigned size = sizeof(address[i]);
+		fd[i] = call(198, 42, 2 | 04000, 0, 0, 0);
+		require(fd[i], "QRTR socket");
+		require(call(200, fd[i], (word)&address[i], size, 0, 0), "bind QRTR socket");
+		require(call(204, fd[i], (word)&address[i], (word)&size, 0, 0), "get QRTR port");
+		if (!address[i].port || size != sizeof(address[i])) require(-22, "QRTR port size");
+	}
+	for (int i = 0; i < 2; i++)
+		require(call(203, fd[i], (word)&address[1-i], sizeof(address[i]), 0, 0), "connect QRTR port");
+	for (int i = 0; i < 2; i++) {
+		unsigned char data[7];
+		long n = call(64, fd[i], (word)messages[i], sizeof(data), 0, 0);
+		require(n == sizeof(data) ? 0 : -5, "QRTR send");
+		n = call(63, fd[1-i], (word)data, sizeof(data), 0, 0);
+		require(n == sizeof(data) ? 0 : -5, "QRTR receive");
+		for (unsigned j = 0; j < sizeof(data); j++)
+			if (data[j] != messages[i][j]) require(-22, "QRTR message mismatch");
+	}
+	closefd(fd[0]); closefd(fd[1]);
+	say("PASS built-in QRTR socket and local transaction round trip\n");
+}
+
+#ifdef MYRON_QEMU_FIXTURES
+static void check_camera_heap(const char *path)
+{
+	struct { word len; unsigned fd, fd_flags; word heap_flags; } alloc = {4096, 0, 2, 0};
+	struct { unsigned fd, exclusive; } owner;
+	struct { unsigned vm_fd, perms; } acl;
+	struct { unsigned fd, count; word list, handle, reserved[3]; } lend = {};
+	long heap = op(path, 2);
+	long membuf = op("/testdev/membuf", 2);
+	long vm = op("/testdev/mem_buf_vm/qcom,cp_camera", 0);
+	long preview = op("/testdev/mem_buf_vm/qcom,cp_camera_preview", 0);
+	long null = op("/testdev/null", 0);
+	long addr, ret;
+
+	require(heap, "gralloc heap"); require(membuf, "camera membuf");
+	require(vm, "camera VM device"); require(preview, "preview VM device"); require(null, "control fd");
+	require(call(29, heap, 0xc0184800, (word)&alloc, 0, 0), "gralloc allocate");
+	owner.fd = alloc.fd; owner.exclusive = 0;
+	require(call(29, membuf, 0xc0084d02, (word)&owner, 0, 0), "exclusive owner");
+	if (owner.exclusive != 1) require(-22, "initial camera ownership");
+	lend.fd = alloc.fd; lend.count = 1; lend.list = (word)&acl;
+	acl.vm_fd = null; acl.perms = 3;
+	if (call(29, membuf, 0xc0304d03, (word)&lend, 0, 0) != -22)
+		require(-22, "foreign VM file accepted");
+	acl.vm_fd = preview;
+	if (call(29, membuf, 0xc0304d03, (word)&lend, 0, 0) != -13)
+		require(-22, "writable camera preview accepted");
+	acl.perms = 1;
+	if (call(29, membuf, 0xc0304d03, (word)&lend, 0, 0) != -517)
+		require(-22, "read-only preview did not reach the missing SCM provider");
+	acl.vm_fd = vm; acl.perms = 7;
+	if (call(29, membuf, 0xc0304d03, (word)&lend, 0, 0) != -13)
+		require(-22, "unsupported VM permissions");
+	acl.perms = 3;
+	/* The fixture supplies real CMA, while virt has no Qualcomm SCM service. */
+	ret = call(29, membuf, 0xc0304d03, (word)&lend, 0, 0);
+	if (ret != -517) require(-22, "missing SCM provider did not defer camera loan");
+	addr = call(222, 0, alloc.len, 3, 1, alloc.fd);
+	require(addr, "ordinary gralloc mmap after rejected loan");
+	*(volatile unsigned *)addr = 0x6a55bead;
+	if (call(29, membuf, 0xc0304d03, (word)&lend, 0, 0) != -16 ||
+	    *(volatile unsigned *)addr != 0x6a55bead)
+		require(-22, "host-visible buffer ownership");
+	require(call(215, addr, alloc.len, 0, 0, 0), "unmap gralloc");
+	if (call(29, membuf, 0xc0304d03, (word)&lend, 0, 0) != -16)
+		require(-22, "previously host-visible buffer lent");
+	closefd(alloc.fd); closefd(preview); closefd(null); closefd(vm); closefd(membuf); closefd(heap);
+	say("MYRON_CAM_HEAP_UAPI_OK "); say(path); say("\n");
+}
+#endif
+
 #ifdef MYRON_QEMU_FIXTURES
 struct input_event {
 	long sec, usec;
@@ -242,8 +324,7 @@ void _start(void)
 	if (ret != -129 && ret != -126) require(-22, "unsigned module not rejected");
 	say("PASS unsigned module rejected\n");
 	check_shared_memory();
-	fd = call(198,42,2,0,0,0); require(fd, "QRTR socket"); closefd(fd);
-	say("PASS built-in QRTR socket\n");
+	check_qrtr();
 	kmsg = op("/testdev/kmsg", 1); require(kmsg, "open kernel log");
 	manifest = op("/modules.order",0); require(manifest,"module manifest");
 	while ((ret = call(63,manifest,(word)&c,1,0,0)) == 1) {
@@ -343,6 +424,10 @@ void _start(void)
 			require(fd, drivers[i]);
 			closefd(fd);
 		}
+#ifdef MYRON_QEMU_FIXTURES
+		check_camera_heap("/testdev/dma_heap/qcom,system");
+		check_camera_heap("/testdev/dma_heap/qcom,display");
+#endif
 		say("MYRON_CAMERA_DRIVERS_OK\n");
 	}
 	fd = op("/sys/module/btpower", 0);

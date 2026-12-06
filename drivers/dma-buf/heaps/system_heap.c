@@ -17,6 +17,8 @@
 #include <linux/dma-heap-system.h>
 #include <linux/err.h>
 #include <linux/highmem.h>
+#include <linux/of.h>
+#include <linux/firmware/qcom/camera-dmabuf.h>
 #include <linux/iommu.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -365,6 +367,10 @@ static const struct dma_buf_ops system_heap_buf_ops = {
 /* Both system heaps allocate ordinary HLOS pages and cannot lend them. */
 bool dma_heap_is_system_buffer(const struct dma_buf *buf)
 {
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	if (qcom_camera_heap_host_buffer(buf))
+		return true;
+#endif
 	return buf && buf->ops == &system_heap_buf_ops;
 }
 EXPORT_SYMBOL_GPL(dma_heap_is_system_buffer);
@@ -523,6 +529,17 @@ static struct dma_heap_ops system_uncached_heap_ops = {
 	.allocate = system_uncached_heap_not_initialized,
 };
 
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+static struct dma_buf *canoe_system_allocate(struct dma_heap *heap, unsigned long len,
+					    u32 flags, u64 heap_flags)
+{
+	struct dma_buf *base = system_heap_allocate(heap, len, flags, heap_flags);
+
+	return qcom_camera_wrap_heap(base, dma_heap_get_name(heap), flags);
+}
+static const struct dma_heap_ops canoe_system_ops = { .allocate = canoe_system_allocate };
+#endif
+
 static int __init system_heap_create(void)
 {
 	struct dma_heap_export_info exp_info;
@@ -548,6 +565,16 @@ static int __init system_heap_create(void)
 	dma_coerce_mask_and_coherent(dma_heap_get_dev(sys_uncached_heap), DMA_BIT_MASK(64));
 	mb(); /* make sure we only set allocate after dma_mask is set */
 	system_uncached_heap_ops.allocate = system_uncached_heap_allocate;
+
+#if IS_ENABLED(CONFIG_QCOM_CANOE_SMCINVOKE)
+	if (of_machine_is_compatible("qcom,canoe") || of_machine_is_compatible("qcom,canoep")) {
+		exp_info.name = "qcom,system";
+		exp_info.ops = &canoe_system_ops;
+		sys_heap = dma_heap_add(&exp_info);
+		if (IS_ERR(sys_heap))
+			return PTR_ERR(sys_heap);
+	}
+#endif
 
 	return 0;
 }

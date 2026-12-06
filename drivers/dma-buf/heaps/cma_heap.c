@@ -49,6 +49,7 @@ struct cma_heap_buffer {
 	struct page **pages;
 	pgoff_t pagecount;
 #ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	bool camera_private;
 	unsigned int bridge_users;
 	bool registered;
 	u64 bridge;
@@ -274,6 +275,10 @@ static void cma_heap_dma_buf_release(struct dma_buf *dmabuf)
 	/* free page list */
 	kfree(buffer->pages);
 #ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	if (buffer->camera_private) {
+		memzero_explicit(page_address(buffer->cma_pages), buffer->len);
+		arch_dma_prep_coherent(buffer->cma_pages, buffer->len);
+	}
 	/* Do not recycle pages that secure firmware still has registered. */
 	if (buffer->registered && qcom_scm_shm_bridge_delete(buffer->bridge)) {
 		pr_err_ratelimited("keeping QTEE pages reserved after bridge removal failed\n");
@@ -300,33 +305,7 @@ static const struct dma_buf_ops cma_heap_buf_ops = {
 };
 
 #ifdef CONFIG_QCOM_CANOE_SMCINVOKE
-/* CSF 2.5 lends entire 2 MiB-aligned ranges to the trusted camera VM. */
-struct page *qcom_camera_alloc_pages(size_t len)
-{
-	struct cma *area = dev_get_cma_area(NULL);
-	struct page *page;
-
-	if (!area || !len || !IS_ALIGNED(len, SZ_2M))
-		return NULL;
-	page = cma_alloc(area, len >> PAGE_SHIFT, get_order(SZ_2M), true);
-	if (page) {
-		memzero_explicit(page_address(page), len);
-		arch_dma_prep_coherent(page, len);
-	}
-	return page;
-}
-EXPORT_SYMBOL_GPL(qcom_camera_alloc_pages);
-
-/* Called only after both RM and the secure monitor return host ownership. */
-void qcom_camera_free_pages(struct page *page, size_t len)
-{
-	arch_sync_dma_for_cpu(page_to_phys(page), len, DMA_FROM_DEVICE);
-	mb();
-	memzero_explicit(page_address(page), len);
-	arch_dma_prep_coherent(page, len);
-	cma_release(dev_get_cma_area(NULL), page, len >> PAGE_SHIFT);
-}
-EXPORT_SYMBOL_GPL(qcom_camera_free_pages);
+static struct dma_heap *camera_display_heap, *camera_default_heap;
 
 int qcom_qtee_heap_share(struct dma_buf *dmabuf, phys_addr_t *phys)
 {
@@ -376,10 +355,10 @@ out:
 }
 #endif
 
-static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
+static struct dma_buf *cma_heap_allocate_raw(struct dma_heap *heap,
 					 unsigned long len,
 					 u32 fd_flags,
-					 u64 heap_flags)
+					 unsigned int max_align)
 {
 	struct cma_heap *cma_heap = dma_heap_get_drvdata(heap);
 	struct cma_heap_buffer *buffer;
@@ -400,7 +379,7 @@ static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 	mutex_init(&buffer->lock);
 	buffer->len = size;
 
-	align = min_t(unsigned long, align, cma_heap->max_align);
+	align = min_t(unsigned long, align, max_align);
 
 	cma_pages = cma_alloc(cma_heap->cma, pagecount, align, false);
 	if (!cma_pages)
@@ -465,6 +444,69 @@ free_buffer:
 	return ERR_PTR(ret);
 }
 
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+/* Only a private backing reference created by the native heap is accepted.
+ * The frontend holds its lock and has never exposed this backing to HLOS.
+ */
+struct dma_buf *qcom_camera_cma_backing(struct dma_buf *current_buf, size_t len, bool display,
+					struct page **first)
+{
+	struct dma_heap *heap = display ? camera_display_heap : camera_default_heap;
+	struct cma_heap_buffer *b;
+	struct dma_buf *buf;
+	unsigned int order = get_order(SZ_2M);
+
+	if (!heap || !len || !PAGE_ALIGNED(len) || len > UINT_MAX ||
+	    (!display && !IS_ALIGNED(len, SZ_2M)))
+		return ERR_PTR(heap ? -EINVAL : -ENODEV);
+	if (current_buf && current_buf->ops == &cma_heap_buf_ops) {
+		/* Reuse the exact mapping after a successful reclaim. */
+		b = current_buf->priv;
+		if (b->len != len || b->heap->qtee ||
+		    (display && b->heap->heap != camera_display_heap) ||
+		    (b->heap->heap != camera_display_heap && b->heap->heap != camera_default_heap) ||
+		    (!display && !IS_ALIGNED(page_to_phys(b->cma_pages), SZ_2M)))
+			return ERR_PTR(-EINVAL);
+		buf = current_buf;
+		get_dma_buf(buf);
+	} else {
+		buf = cma_heap_allocate_raw(heap, len, O_RDWR, order);
+		if (IS_ERR(buf))
+			return buf;
+		b = buf->priv;
+	}
+	b->camera_private = true;
+	*first = b->cma_pages;
+	arch_dma_prep_coherent(*first, len);
+	return buf;
+}
+EXPORT_SYMBOL_GPL(qcom_camera_cma_backing);
+
+void qcom_camera_backing_returned(struct dma_buf *backing)
+{
+	struct cma_heap_buffer *b = backing->priv;
+
+	if (WARN_ON(backing->ops != &cma_heap_buf_ops || !b->camera_private))
+		return;
+	arch_sync_dma_for_cpu(page_to_phys(b->cma_pages), b->len, DMA_FROM_DEVICE);
+	mb();
+}
+EXPORT_SYMBOL_GPL(qcom_camera_backing_returned);
+#endif
+
+static struct dma_buf *cma_heap_allocate(struct dma_heap *heap, unsigned long len,
+					 u32 flags, u64 heap_flags)
+{
+	struct cma_heap *data = dma_heap_get_drvdata(heap);
+	struct dma_buf *buf = cma_heap_allocate_raw(heap, len, flags, data->max_align);
+
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	if (heap == camera_display_heap)
+		return qcom_camera_wrap_heap(buf, dma_heap_get_name(heap), flags);
+#endif
+	return buf;
+}
+
 static const struct dma_heap_ops cma_heap_ops = {
 	.allocate = cma_heap_allocate,
 };
@@ -494,6 +536,12 @@ static int __init __add_cma_heap(struct cma *cma, const char *name, bool qtee,
 		return ret;
 	}
 
+#ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+	if (!strcmp(name, "qcom,display"))
+		camera_display_heap = cma_heap->heap;
+	else if (!strcmp(name, DEFAULT_CMA_NAME))
+		camera_default_heap = cma_heap->heap;
+#endif
 	return 0;
 }
 
@@ -507,7 +555,7 @@ static void __init add_canoe_cma_heaps(void)
 {
 	struct device_node *parent;
 
-	if (!of_machine_is_compatible("qcom,canoe"))
+	if (!of_machine_is_compatible("qcom,canoe") && !of_machine_is_compatible("qcom,canoep"))
 		return;
 	parent = of_find_compatible_node(NULL, NULL, "qcom,dma-heaps");
 	if (!parent)

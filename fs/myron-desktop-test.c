@@ -29,6 +29,7 @@
 	"8e18b30be5eed8a2c542f75c1bf1fae525f1b6f0744728887475b31cb573815e"
 #define SHA_GL_PROP \
 	"df2c9d14502ab1fe1e001e6a63cf866c268b7fb9b11e43c64bf9dab6e4aa2978"
+#define SHA_NATIVE_PROP "bd4b8e4e9202534e90820f4c14cd00897fbed7b342832a3e7d24d3f8295e8fa2"
 #define SHA_HARDWARE_PROP "6caf23155a01fb1c7a6eeafd1e548a9123bf9eccd06dd8950f8ba5882ba12ed0"
 #define SHA_AUDIO_XML \
 	"6f48e7d7648c130b6049e8593f6329893e832a7bcb782d054bb5cc3145fbf6e5"
@@ -138,7 +139,15 @@ static void bind_test_configs(struct callback_head *unused)
 	bool hardware;
 
 	unregister_trace_sched_process_exec(myron_exec, NULL);
-	ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_HARDWARE_PROP, &prop, true);
+	/* A matching physical-sensor build uses both original vendor configs. */
+	ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_NATIVE_PROP, &prop, true);
+	if (!ret) {
+		path_put(&prop);
+		pr_notice("using vendor audio and sensor HAL configurations\n");
+		return;
+	}
+	if (ret == -EBADMSG)
+		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_HARDWARE_PROP, &prop, true);
 	hardware = !ret;
 	if (ret == -EBADMSG)
 		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_ORIGINAL_PROP, &prop, true);
@@ -170,7 +179,7 @@ static void myron_exec(void *unused, struct task_struct *task,
 
 static int __init myron_desktop_init(void)
 {
-	if (!of_machine_is_compatible("qcom,canoe"))
+	if (!of_machine_is_compatible("qcom,canoe") && !of_machine_is_compatible("qcom,canoep"))
 		return 0;
 	return register_trace_sched_process_exec(myron_exec, NULL);
 }

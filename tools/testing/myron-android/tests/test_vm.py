@@ -55,6 +55,7 @@ def main():
     p.add_argument("--signed-dir", type=Path, help="Extracted lib/modules from the candidate EROFS image")
     p.add_argument("--image", type=Path, help="Kernel extracted from the candidate Android boot image")
     p.add_argument("--boot-dtb", type=Path, help="Merged Myron DTB supplying the Android PCIe module option")
+    p.add_argument("--fixture-soc", choices=("canoe", "canoep"), default="canoe")
     a = p.parse_args()
     normalize = lambda name: name.replace("-", "_")
     objects = {normalize(k.stem): k for directory in (a.out, a.ext) for k in directory.rglob("*.ko")}
@@ -137,7 +138,8 @@ def main():
         cpio = t / "initramfs.gz"
         archive = subprocess.check_output([a.out / "usr/gen_init_cpio", spec])
         cpio.write_bytes(gzip.compress(archive, compresslevel=1))
-        command = ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "max", "-m", "1408", "-smp", "2",
+        guest_ram = "768"  # Includes the display CMA fixture at 0x58000000.
+        command = ["qemu-system-aarch64", "-M", "virt,gic-version=3", "-cpu", "max", "-m", guest_ram, "-smp", "2",
                    "-nodefaults", "-display", "none", "-monitor", "none", "-serial", "stdio", "-no-reboot",
                    "-kernel", a.image or a.out / "arch/arm64/boot/Image", "-initrd", cpio,
                    "-append", "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init module.sig_enforce=1 printk.devkmsg=on panic=-1 nokaslr"]
@@ -145,8 +147,10 @@ def main():
         command += pci_device
         if a.fixtures:
             run(["qemu-system-aarch64","-M",f"virt,gic-version=3,dumpdtb={t / 'base.dtb'}","-cpu","max",
-                 "-m","1408","-smp","2","-nodefaults","-display","none", *pci_device])
-            run(["dtc","-q","-@","-I","dts","-O","dtb","-o",t / "test.dtbo",Path(__file__).with_name("fixtures") / "touch.dtso"])
+                 "-m",guest_ram,"-smp","2","-nodefaults","-display","none", *pci_device])
+            overlay = (Path(__file__).with_name("fixtures") / "touch.dtso").read_text()
+            (t / "test.dtso").write_text(overlay.replace('"qcom,canoe"', f'"qcom,{a.fixture_soc}"'))
+            run(["dtc","-q","-@","-I","dts","-O","dtb","-o",t / "test.dtbo",t / "test.dtso"])
             run(["fdtoverlay","-i",t / "base.dtb","-o",t / "test.dtb",t / "test.dtbo"])
             command += ["-dtb", t / "test.dtb"]
         with a.log.open("wb") as log:
@@ -197,6 +201,11 @@ def main():
             if "MYRON_CAMERA_DRIVERS_OK" not in output:
                 raise RuntimeError("CAMCC, MMRM, trusted camera sender or request manager missing")
             print("PASS CAMCC, MMRM, trusted camera sender and request manager driver registration")
+            if a.fixtures:
+                if any("MYRON_CAM_HEAP_UAPI_OK /testdev/dma_heap/qcom," + heap not in output
+                       for heap in ("system", "display")):
+                    raise RuntimeError("missing secure heap userspace regression")
+                print("PASS gralloc allocation/mmap, VM fd validation, ownership and failed loan isolation")
         if "btpower" in ordered:
             driver = a.signed_dir / "btpower.ko" if a.signed_dir else objects["btpower"]
             if "MYRON_BTPOWER_DRIVER_OK" not in output or "Cqcom,wcn786x" not in value(driver, "alias"):

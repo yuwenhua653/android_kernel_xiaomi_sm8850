@@ -11,6 +11,7 @@ import sys
 # without generating an ELF dependency on the eventual consumer.
 REQUIRED = {
     "Wi-Fi": ("cnss2", "mhi", "qrtr_mhi", "qca_cld3_peach_v2"),
+    "Sensors": ("qcom_q6v5_pas", "frpc_adsprpc", "pdr_interface", "qcom_pdr_msg"),
     "Bluetooth": ("msm_geni_serial", "btpower"),
     "Modem": ("qcom_q6v5_pas", "rmnet_core", "ipam", "smem_mailbox"),
     "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm"),
@@ -19,6 +20,7 @@ REQUIRED = {
 }
 ALIASES = {
     "Wi-Fi": ("platform:cnss-peach-hdd", "mhi:IPCR", "of:N*T*Cqcom,cnss-peach"),
+    "Sensors": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,fastrpc"),
     "Bluetooth": ("of:N*T*Cqcom,wcn786x", "of:N*T*Cqcom,pmh0104-gpio",
                   "of:N*T*Cqcom,msm-geni-serial-hs"),
     "Modem": ("of:N*T*Cqcom,canoe-modem-pas", "of:N*T*Cqcom,rmnet-ipa3"),
@@ -36,6 +38,7 @@ CAMERA_EXPORTS = {
     "rpmh_drv_stop", "rpmh_write_sleep_and_wake_no_child", "qcom_clk_crm_set_rate",
     "qcom_clk_get_voltage", "smmu_proxy_get_csf_version", "smmu_proxy_switch_sid",
     "synx_hwfence_init_ops", "mmrm_client_register", "qcom_camcc_set_bw",
+    "qcom_camera_display_usage", "qcom_camera_alloc_legacy", "qcom_camera_prepare_import", "qcom_camera_heap_transaction",
     "qcom_camera_alloc_protected", "qcom_camera_can_proxy", "gunyah_rm_lend_range",
     "gunyah_rm_reclaim_range", "gunyah_rm_get_msgq_pair", "qcom_iommu_get_fault_ids",
 }
@@ -120,6 +123,11 @@ def main():
     missing_exports = camera_exports(out, paths, loaded)
     for group, required in REQUIRED.items():
         gaps = sorted(set(required) - loaded) + sorted(set(ALIASES[group]) - aliases)
+        if group == "Sensors":
+            # Only this paired digest selects the stock sensor HAL list in init.
+            profile = baseline.parents[4] / "hardware/vendor_dlkm/etc/build.prop"
+            if digest(args.properties) != digest(profile) or digest(profile).hex().encode() not in args.image.read_bytes():
+                gaps.append("Image and EROFS do not select the physical sensor profile")
         if group == "Audio":
             if props.get("vendor.audio.hal.stubmode") != "0":
                 gaps.append("physical audio HAL disabled")

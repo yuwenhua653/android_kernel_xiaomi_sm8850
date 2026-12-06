@@ -21,6 +21,21 @@ def board(blob):
     def one(name):
         (item,) = with_compat(name)
         return item
+    _, heaps = one("qcom,dma-heaps")
+    display_heap, = [props for props in tree.values()
+                     if strings(props.get("qcom,dma-heap-name", b"")) == ["qcom,display"]]
+    assert cells(display_heap["qcom,dma-heap-type"]) == (2,)
+    assert cells(display_heap["qcom,max-align"]) == (9,)
+    _, pool = refs[cells(display_heap["memory-region"])[0]]
+    assert "shared-dma-pool" in strings(pool["compatible"]) and "reusable" in pool
+    _, membuf = one("qcom,mem-buf")
+    assert cells(membuf["qcom,vmid"]) == (3,)
+    assert "supplier" in strings(membuf["qcom,mem-buf-capabilities"])
+    _, mdp = one("qcom,sde-kms")
+    assert cells(mdp["qti,smmu-proxy-cb-id"]) == (1,)
+    eva, = [p for _, p in with_compat("qcom,msm-cvp,context-bank")
+            if strings(p.get("label", b"")) == ["cvp_sec_nonpixel"]]
+    assert cells(eva["qcom,iommu-vmid"]) == (11,) and cells(eva["iommus"])[1] == 0x1924
     _, pci = one("qcom,pci-msm")
     assert cells(pci["cell-index"]) == (0,) and cells(pci["qcom,boot-option"]) == (1,)
     assert strings(pci["interconnect-names"]) == ["icc_path"]
@@ -146,6 +161,17 @@ def board(blob):
     assert ranges[1:6] == (0,0,0,0,0x88000000) and ranges[7:] == (0,0,0xb0000000,0,0x50000000)
     n,modem = one("qcom,canoe-modem-pas")
     adsp_name,adsp = one("qcom,canoe-adsp-pas")
+    # The stock sscrpcd starts "sensorspd adsp" and needs the dedicated sensor CB.
+    edge = adsp_name + "/glink-edge"
+    assert strings(tree[edge]["qcom,glink-label"]) == ["lpass"]
+    fast = tree[edge + "/qcom,fastrpc"]
+    assert strings(fast["qcom,glink-channels"]) == ["fastrpcglink-apps-dsp"]
+    assert cells(fast["dsp-type"]) == (2,) and cells(fast["instance-id"]) == (0,)
+    banks = {cells(props["pd-type"])[0]: props for path, props in tree.items()
+             if path.startswith(edge + "/qcom,fastrpc/") and "pd-type" in props}
+    assert cells(banks[1]["reg"]) == (3,) and cells(banks[3]["reg"]) == (5,)
+    assert cells(banks[3]["iommus"])[1::3] == (0x1005, 0x1045)
+    assert strings(banks[3]["compatible"]) == ["qcom,fastrpc-compute-cb"]
     regions = [refs[x] for x in cells(modem["memory-region"])]
     assert [x.split("/")[-1].split("@")[0] for x,_ in regions] == [
         "mpss_region","q6_mpss_dtb_region","linux,cma","dsm_partition_1_region","dsm_partition_2_region"]
@@ -251,6 +277,7 @@ def main():
         resources.append(board(blob))
     assert len(resources) == 8
     print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
+    print("PASS sensor ADSP/GLINK, root and sensor SMMU CBs, protected display CMA, EVA bank and camera-display proxy on eight P11U trees")
     if a.bluetooth:
         bluetooth_firmware(a.bluetooth)
     if a.firmware:

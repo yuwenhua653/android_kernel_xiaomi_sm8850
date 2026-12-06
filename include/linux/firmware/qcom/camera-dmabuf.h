@@ -10,9 +10,21 @@ struct page;
 #define QCOM_CAMERA_DMABUF_NATIVE 1
 #define DMA_ATTR_QTI_SMMU_PROXY_MAP (1UL << 18)
 
+enum qcom_camera_region { QCOM_CAM_TRUSTED, QCOM_CAM_LEGACY, QCOM_CAM_CDSP, QCOM_CAM_EVA, QCOM_CAM_PREVIEW };
+enum qcom_camera_heap_op { QCOM_HEAP_QUERY, QCOM_HEAP_LEND, QCOM_HEAP_RECLAIM };
+typedef int (*qcom_camera_heap_fn)(struct dma_buf **backing, struct dma_buf **secure, void *data);
 struct dma_buf *qcom_camera_alloc_protected(size_t len);
+struct dma_buf *qcom_camera_alloc_legacy(size_t len, enum qcom_camera_region region);
+enum qcom_camera_display_usage { QCOM_CAM_DISPLAY_TRUSTED, QCOM_CAM_DISPLAY_PREVIEW };
+int qcom_camera_display_usage(struct dma_buf *buf);
 bool qcom_camera_can_proxy(struct dma_buf *buf);
-struct page *qcom_camera_alloc_pages(size_t len);
-void qcom_camera_free_pages(struct page *pages, size_t len);
-
+int qcom_camera_prepare_import(struct dma_buf *buf, bool proxy);
+bool qcom_camera_is_protected(struct dma_buf *buf);
+void qcom_camera_backing_returned(struct dma_buf *backing);
+struct dma_buf *qcom_camera_cma_backing(struct dma_buf *current_buf, size_t len, bool display,
+					struct page **first);
+struct dma_buf *qcom_camera_wrap_heap(struct dma_buf *backing, const char *name, u32 flags);
+bool qcom_camera_heap_host_buffer(const struct dma_buf *buf);
+int qcom_camera_heap_transaction(struct dma_buf *buf, enum qcom_camera_heap_op op,
+				 qcom_camera_heap_fn fn, void *data);
 #endif
