@@ -69,6 +69,21 @@ def board(blob):
     assert "qcom,canoe-gcc" in strings(refs[gcc][1]["compatible"])
     assert cells(one("qcom,canoe-pcie-pdc")[1]["reg"]) == (0,0xb370000,0,0x10000)
     assert strings(one("qcom,pcie-crm-v3")[1]["label"]) == ["pcie_crm"]
+    _, cpas = one("qcom,cam-cpas")
+    assert cells(cpas["enable-cam-drv"]) == (3,)
+    (rsc_path, rsc), = [(n, p) for n, p in with_compat("qcom,rpmh-rsc")
+                         if strings(p.get("label", b"")) == ["cam_rsc"]]
+    assert "qcom,hw-channel" in rsc and cells(rsc["qcom,drv-count"]) == (3,)
+    for index in range(3):
+        path = f"{rsc_path}/drv@{index}"
+        assert cells(tree[path]["qcom,drv-id"]) == (index,)
+        for channel in range(2):
+            assert cells(tree[f"{path}/channel@{channel}"]["qcom,tcs-config"]) == (2, 0, 1, 1, 0, 1, 3, 0, 4, 0)
+    _, fence = one("qcom,msm-hw-fence")
+    assert "soccp" in refs[cells(fence["soccp_controller"])[0]][0]
+    assert all(f"qcom,hw-fence-client-type-{client}" in fence for client in ("ife0", "ipe"))
+    assert "qcom,canoe-mmrm" in strings(one("qcom,msm-mmrm")[1]["compatible"])
+    one("smmu-proxy-sender")
     _, cache = one("qcom,canoe-llcc")
     assert strings(cache["reg-names"]) == [
         "llcc0_base", "llcc1_base", "llcc2_base", "llcc3_base",
@@ -182,7 +197,7 @@ def main():
         assert hashlib.sha256(blob).hexdigest() == expected["merged_sha256"]
         resources.append(board(blob))
     assert len(resources) == 8
-    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, main camera rails and 4 sensor MCLK routes")
+    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
     if a.firmware:
         for name in resources[0]:
             for region in sorted({board_regions[name] for board_regions in resources}):

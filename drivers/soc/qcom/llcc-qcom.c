@@ -4242,6 +4242,8 @@ static const struct qcom_sct_config x1e80100_cfgs = {
 };
 
 static struct llcc_drv_data *drv_data = (void *) -EPROBE_DEFER;
+/* Clients can acquire a descriptor after all the slices have been programmed. */
+static struct llcc_drv_data *slice_provider = (void *) -EPROBE_DEFER;
 
 /**
  * llcc_slice_getd - get llcc slice descriptor
@@ -4252,15 +4254,16 @@ static struct llcc_drv_data *drv_data = (void *) -EPROBE_DEFER;
  */
 struct llcc_slice_desc *llcc_slice_getd(u32 uid)
 {
+	struct llcc_drv_data *provider = smp_load_acquire(&slice_provider);
 	const struct llcc_slice_config *cfg;
 	struct llcc_slice_desc *desc;
 	u32 sz, count;
 
-	if (IS_ERR(drv_data))
-		return ERR_CAST(drv_data);
+	if (IS_ERR(provider))
+		return ERR_CAST(provider);
 
-	cfg = drv_data->cfg;
-	sz = drv_data->cfg_size;
+	cfg = provider->cfg;
+	sz = provider->cfg_size;
 
 	for (count = 0; cfg && count < sz; count++, cfg++)
 		if (cfg->usecase_id == uid)
@@ -4687,7 +4690,7 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
 	u32 attr0_cfg, attr1_cfg, attr2_cfg, attr3_cfg;
 	u32 attr0_val, attr1_val, attr2_val, attr3_val;
 	u32 slice_offset, reg_offset;
-	struct llcc_slice_desc *desc;
+	struct llcc_slice_desc desc;
 	u32 wren, wr_cache_en;
 	int ret;
 
@@ -4802,11 +4805,8 @@ static int _qcom_llcc_cfg_program_v6(const struct llcc_slice_config *config,
 		return ret;
 
 	if (config->activate_on_init) {
-		desc = llcc_slice_getd(config->usecase_id);
-		if (PTR_ERR_OR_ZERO(desc))
-			return -EINVAL;
-
-		ret = llcc_slice_activate(desc);
+		desc.slice_id = config->slice_id;
+		ret = llcc_slice_activate(&desc);
 	}
 
 	return ret;
@@ -4862,6 +4862,7 @@ static void qcom_llcc_remove(struct platform_device *pdev)
 {
 	/* Set the global pointer to a error code to avoid referencing it */
 	drv_data = ERR_PTR(-ENODEV);
+	smp_store_release(&slice_provider, drv_data);
 }
 
 static struct regmap *qcom_llcc_init_mmio(struct platform_device *pdev, u8 index,
@@ -5064,9 +5065,11 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 			dev_err(dev, "Failed to register llcc edac driver\n");
 	}
 
+	smp_store_release(&slice_provider, drv_data);
 	return 0;
 err:
 	drv_data = ERR_PTR(ret == -EPROBE_DEFER ? -EPROBE_DEFER : -ENODEV);
+	smp_store_release(&slice_provider, drv_data);
 	return ret;
 }
 

@@ -14,7 +14,8 @@ REQUIRED = {
     "Bluetooth": ("msm_geni_serial", "btpower"),
     "Modem": ("qcom_q6v5_pas", "rmnet_core", "ipam", "smem_mailbox"),
     "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm"),
-    "Camera": ("camera", "frpc_adsprpc", "qcom_q6v5_pas"),
+    "Camera": ("camera", "frpc_adsprpc", "qcom_q6v5_pas", "synx_driver",
+               "msm_hw_fence", "msm_mmrm", "smmu_proxy_dlkm"),
 }
 ALIASES = {
     "Wi-Fi": ("platform:cnss-peach-hdd", "mhi:IPCR", "of:N*T*Cqcom,cnss-peach"),
@@ -25,6 +26,41 @@ ALIASES = {
     "Camera": ("of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
                "of:N*T*Cqcom,canoe-camcc", "of:N*T*Cqcom,canoe-llcc"),
 }
+
+
+# The stock CPAS and MMRM objects call these provider APIs directly. A copy of
+# the function name in diagnostics or an undefined ELF symbol is insufficient.
+CAMERA_EXPORTS = {
+    "qcom_qtee_camera_client_env", "rpmh_get_device", "rpmh_drv_start",
+    "rpmh_drv_stop", "rpmh_write_sleep_and_wake_no_child", "qcom_clk_crm_set_rate",
+    "qcom_clk_get_voltage", "smmu_proxy_get_csf_version", "smmu_proxy_switch_sid",
+    "synx_hwfence_init_ops", "mmrm_client_register",
+}
+
+
+def camera_exports(out, modules, loaded):
+    exports = set()
+    def collect(lines):
+        for line in lines:
+            fields = line.split()
+            if fields and fields[-1].startswith("__ksymtab_"):
+                exports.add(fields[-1].removeprefix("__ksymtab_"))
+    with (out / "System.map").open() as symbols:
+        collect(symbols)
+    # A board provider may be built in, or exported by any module in the
+    # selected boot order. Scan ELF symbol tables from those exact modules.
+    missing = CAMERA_EXPORTS - exports
+    for name in loaded:
+        if not missing:
+            break
+        elf = modules[name]
+        binary = elf.read_bytes()
+        if not any(("__ksymtab_" + symbol + "\0").encode() in binary for symbol in missing):
+            continue
+        result = subprocess.check_output(["nm", "--defined-only", str(elf)], text=True)
+        collect(result.splitlines())
+        missing = CAMERA_EXPORTS - exports
+    return missing
 
 
 def digest(path):
@@ -78,6 +114,7 @@ def main():
     opts = modules / "modules.options"
     links = [line.split("#", 1)[0].split() for line in opts.read_text().splitlines()] if opts.exists() else []
 
+    missing_exports = camera_exports(out, paths, loaded)
     for group, required in REQUIRED.items():
         gaps = sorted(set(required) - loaded) + sorted(set(ALIASES[group]) - aliases)
         if group == "Audio":
@@ -85,6 +122,8 @@ def main():
                 gaps.append("physical audio HAL disabled")
             if not any(o[:2] == ["options", "machine_dlkm"] and "myron_tfa_links=1" in o[2:] for o in links):
                 gaps.append("missing TFA links option")
+        if group == "Camera":
+            gaps.extend("export " + symbol for symbol in sorted(missing_exports))
         if group == "Camera" and "camera" in loaded:
             if b"qcom,cam-req-mgr\0" not in paths["camera"].read_bytes():
                 gaps.append("no request-manager driver in camera.ko")

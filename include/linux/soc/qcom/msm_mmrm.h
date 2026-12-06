@@ -197,6 +197,8 @@ struct mmrm_client_data {
 };
 
 #if IS_ENABLED(CONFIG_MSM_MMRM)
+int mmrm_client_get_clk_count(void);
+
 /**
  * mmrm_client_check_scaling_supported - check if mmrm client type (clk, bw)
  * scaling is supported for a client domain (camera, cvp, video, display)
