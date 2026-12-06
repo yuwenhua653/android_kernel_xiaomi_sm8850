@@ -1552,12 +1552,135 @@ static const struct qcom_icc_desc canoe_aggre_noc = {
 	.qos_requires_clocks = true,
 };
 
+/* Dedicated PCIe CRM paths share physical fabrics with the HLOS paths. */
+static struct qcom_icc_node ipa_core_master_pcie_crm_hw_0 = {
+	.name = "ipa_core_master_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = MASTER_IPA_CORE_PCIE_CRM_HW_0,
+	.channels = 1,
+	.buswidth = 8,
+	.num_links = 1,
+	.links = { SLAVE_IPA_CORE_PCIE_CRM_HW_0 },
+};
+
+static struct qcom_icc_node qnm_pcie_pcie_crm_hw_0 = {
+	.name = "qnm_pcie_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = MASTER_ANOC_PCIE_GEM_NOC_PCIE_CRM_HW_0,
+	.channels = 1,
+	.buswidth = 16,
+	.num_links = 1,
+	.links = { SLAVE_LLCC_PCIE_CRM_HW_0 },
+};
+
+static struct qcom_icc_node llcc_mc_pcie_crm_hw_0 = {
+	.name = "llcc_mc_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = MASTER_LLCC_PCIE_CRM_HW_0,
+	.channels = 4,
+	.buswidth = 4,
+	.num_links = 1,
+	.links = { SLAVE_EBI1_PCIE_CRM_HW_0 },
+};
+
+static struct qcom_icc_node xm_pcie_pcie_crm_hw_0 = {
+	.name = "xm_pcie_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = MASTER_PCIE_0_PCIE_CRM_HW_0,
+	.channels = 1,
+	.buswidth = 16,
+	.num_links = 1,
+	.links = { SLAVE_ANOC_PCIE_GEM_NOC_PCIE_CRM_HW_0 },
+};
+
+static struct qcom_icc_node ipa_core_slave_pcie_crm_hw_0 = {
+	.name = "ipa_core_slave_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = SLAVE_IPA_CORE_PCIE_CRM_HW_0,
+	.channels = 1,
+	.buswidth = 8,
+};
+
+static struct qcom_icc_node qns_llcc_pcie_crm_hw_0 = {
+	.name = "qns_llcc_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = SLAVE_LLCC_PCIE_CRM_HW_0,
+	.channels = 4,
+	.buswidth = 16,
+	.num_links = 1,
+	.links = { MASTER_LLCC_PCIE_CRM_HW_0 },
+};
+
+static struct qcom_icc_node ebi_pcie_crm_hw_0 = {
+	.name = "ebi_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = SLAVE_EBI1_PCIE_CRM_HW_0,
+	.channels = 4,
+	.buswidth = 4,
+};
+
+static struct qcom_icc_node qns_pcie_gemnoc_pcie_crm_hw_0 = {
+	.name = "qns_pcie_gemnoc_pcie_crm_hw_0",
+	.voter_name = "pcie_crm_hw_0",
+	.id = SLAVE_ANOC_PCIE_GEM_NOC_PCIE_CRM_HW_0,
+	.channels = 1,
+	.buswidth = 16,
+	.num_links = 1,
+	.links = { MASTER_ANOC_PCIE_GEM_NOC_PCIE_CRM_HW_0 },
+};
+
+static struct qcom_icc_bcm bcm_acv_pcie_crm_hw_0 = {
+	.name = "ACV",
+	.crm_mask = true,
+	.crm_node = 5,
+	.num_nodes = 1,
+	.nodes = { &ebi_pcie_crm_hw_0 },
+};
+
+static struct qcom_icc_bcm bcm_ip0_pcie_crm_hw_0 = {
+	.name = "IP0",
+	.crm_node = 4,
+	.vote_scale = 1,
+	.num_nodes = 1,
+	.nodes = { &ipa_core_slave_pcie_crm_hw_0 },
+};
+
+static struct qcom_icc_bcm bcm_mc0_pcie_crm_hw_0 = {
+	.name = "MC0",
+	.crm_node = 0,
+	.num_nodes = 1,
+	.nodes = { &ebi_pcie_crm_hw_0 },
+};
+
+static struct qcom_icc_bcm bcm_sh0_pcie_crm_hw_0 = {
+	.name = "SH0",
+	.crm_node = 1,
+	.num_nodes = 1,
+	.nodes = { &qns_llcc_pcie_crm_hw_0 },
+};
+
+static struct qcom_icc_bcm bcm_sh1_pcie_crm_hw_0 = {
+	.name = "SH1",
+	.crm_node = 2,
+	.enable_mask = 0x1,
+	.num_nodes = 1,
+	.nodes = { &qnm_pcie_pcie_crm_hw_0 },
+};
+
+static struct qcom_icc_bcm bcm_sn4_pcie_crm_hw_0 = {
+	.name = "SN4",
+	.crm_node = 3,
+	.num_nodes = 1,
+	.nodes = { &qns_pcie_gemnoc_pcie_crm_hw_0 },
+};
+
 static struct qcom_icc_bcm * const clk_virt_bcms[] = {
 	&bcm_qup0,
 	&bcm_qup1,
 	&bcm_qup2,
 	&bcm_qup3,
 	&bcm_qup4,
+	&bcm_ip0_pcie_crm_hw_0,
 };
 
 static struct qcom_icc_node * const clk_virt_nodes[] = {
@@ -1571,6 +1694,8 @@ static struct qcom_icc_node * const clk_virt_nodes[] = {
 	[SLAVE_QUP_CORE_2] = &qup2_core_slave,
 	[SLAVE_QUP_CORE_3] = &qup3_core_slave,
 	[SLAVE_QUP_CORE_4] = &qup4_core_slave,
+	[MASTER_IPA_CORE_PCIE_CRM_HW_0] = &ipa_core_master_pcie_crm_hw_0,
+	[SLAVE_IPA_CORE_PCIE_CRM_HW_0] = &ipa_core_slave_pcie_crm_hw_0,
 };
 
 static const struct qcom_icc_desc canoe_clk_virt = {
@@ -1790,6 +1915,8 @@ static struct qcom_icc_bcm * const gem_noc_bcms[] = {
 	&bcm_qpc0,
 	&bcm_sh0,
 	&bcm_sh1,
+	&bcm_sh0_pcie_crm_hw_0,
+	&bcm_sh1_pcie_crm_hw_0,
 };
 
 #define CANOE_DISP_GEM_NOC_NODES(_id, _v) \
@@ -1815,6 +1942,8 @@ static struct qcom_icc_node * const gem_noc_nodes[] = {
 	[SLAVE_GEM_NOC_CNOC] = &qns_gem_noc_cnoc,
 	[SLAVE_LLCC] = &qns_llcc,
 	[SLAVE_MEM_NOC_PCIE_SNOC] = &qns_pcie,
+	[MASTER_ANOC_PCIE_GEM_NOC_PCIE_CRM_HW_0] = &qnm_pcie_pcie_crm_hw_0,
+	[SLAVE_LLCC_PCIE_CRM_HW_0] = &qns_llcc_pcie_crm_hw_0,
 };
 
 static const struct regmap_config canoe_gem_noc_regmap_config = {
@@ -1908,6 +2037,8 @@ static struct qcom_icc_bcm * const mc_virt_bcms[] = {
 	CANOE_DISP_CLIENTS(CANOE_DISP_MC_VIRT_BCMS)
 	&bcm_acv,
 	&bcm_mc0,
+	&bcm_acv_pcie_crm_hw_0,
+	&bcm_mc0_pcie_crm_hw_0,
 };
 
 #define CANOE_DISP_MC_VIRT_NODES(_id, _v) \
@@ -1918,6 +2049,8 @@ static struct qcom_icc_node * const mc_virt_nodes[] = {
 	CANOE_DISP_CLIENTS(CANOE_DISP_MC_VIRT_NODES)
 	[MASTER_LLCC] = &llcc_mc,
 	[SLAVE_EBI1] = &ebi,
+	[MASTER_LLCC_PCIE_CRM_HW_0] = &llcc_mc_pcie_crm_hw_0,
+	[SLAVE_EBI1_PCIE_CRM_HW_0] = &ebi_pcie_crm_hw_0,
 };
 
 static const struct qcom_icc_desc canoe_mc_virt = {
@@ -2005,6 +2138,7 @@ static const struct qcom_icc_desc canoe_nsp_noc = {
 
 static struct qcom_icc_bcm * const pcie_anoc_bcms[] = {
 	&bcm_sn4,
+	&bcm_sn4_pcie_crm_hw_0,
 };
 
 static struct qcom_icc_node * const pcie_anoc_nodes[] = {
@@ -2012,6 +2146,8 @@ static struct qcom_icc_node * const pcie_anoc_nodes[] = {
 	[MASTER_PCIE_0] = &xm_pcie,
 	[SLAVE_ANOC_PCIE_GEM_NOC] = &qns_pcie_gemnoc,
 	[SLAVE_SERVICE_PCIE_ANOC] = &srvc_pcie_aggre_noc,
+	[MASTER_PCIE_0_PCIE_CRM_HW_0] = &xm_pcie_pcie_crm_hw_0,
+	[SLAVE_ANOC_PCIE_GEM_NOC_PCIE_CRM_HW_0] = &qns_pcie_gemnoc_pcie_crm_hw_0,
 };
 
 static const struct regmap_config canoe_pcie_anoc_regmap_config = {

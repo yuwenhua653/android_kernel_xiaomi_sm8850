@@ -267,11 +267,10 @@ void qcom_icc_bcm_voter_add(struct bcm_voter *voter, struct qcom_icc_bcm *bcm)
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_add);
 
 /*
- * Only the per-display client channels use pass-through votes. Resolve the
- * CRM when the first path is used, so probe of a DDR or UFS fabric never
- * depends on the display controller starting. CESTA commits the HW states.
+ * Resolve the CRM on the first client vote. The PCIe and display controllers
+ * commit their hardware power states after all bandwidth votes are cached.
  */
-static int bcm_commit_display(struct bcm_voter *voter)
+static int bcm_commit_crm(struct bcm_voter *voter)
 {
 	const struct device *dev = crm_get_device(voter->crm_name);
 	struct qcom_icc_bcm *bcm;
@@ -334,7 +333,7 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 	}
 
 	if (voter->crm_name) {
-		ret = bcm_commit_display(voter);
+		ret = bcm_commit_crm(voter);
 		goto out;
 	}
 
@@ -413,10 +412,40 @@ out:
 }
 EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_commit);
 
+static int bcm_voter_configure_crm(struct bcm_voter *voter, struct device_node *np)
+{
+	const char *name;
+	bool sw;
+
+	if (of_property_read_string(np, "qcom,crm-name", &name))
+		return 0;
+	if (strcmp(name, "pcie_crm") && strcmp(name, "disp_crm"))
+		return 0;
+
+	sw = of_property_read_bool(np, "qcom,crm-sw-client");
+	if (of_property_read_u32(np, "qcom,crm-client-idx", &voter->crm_idx) ||
+	    of_property_read_u32(np, "qcom,crm-pwr-states", &voter->crm_states) ||
+	    voter->crm_states > QCOM_ICC_NUM_BUCKETS)
+		return -EINVAL;
+
+	if (!strcmp(name, "pcie_crm")) {
+		if (sw || voter->crm_idx != 0 || voter->crm_states != 5)
+			return -EINVAL;
+	} else if (voter->crm_states != (sw ? 1 : 2) ||
+		   (sw ? voter->crm_idx != 1 : voter->crm_idx > 8)) {
+		return -EINVAL;
+	}
+
+	voter->crm_name = name;
+	voter->crm_type = sw ? CRM_SW_DRV : CRM_HW_DRV;
+	return 0;
+}
+
 static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
 	struct bcm_voter *voter;
+	int ret;
 
 	voter = devm_kzalloc(&pdev->dev, sizeof(*voter), GFP_KERNEL);
 	if (!voter)
@@ -425,18 +454,9 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	voter->dev = &pdev->dev;
 	voter->np = np;
 
-	if (of_property_match_string(np, "qcom,crm-name", "disp_crm") == 0) {
-		bool sw = of_property_read_bool(np, "qcom,crm-sw-client");
-
-		if (of_property_read_u32(np, "qcom,crm-client-idx", &voter->crm_idx) ||
-		    of_property_read_u32(np, "qcom,crm-pwr-states", &voter->crm_states) ||
-		    voter->crm_states != (sw ? 1 : 2) ||
-		    (sw ? voter->crm_idx != 1 : voter->crm_idx > 8))
-			return -EINVAL;
-
-		voter->crm_name = "disp_crm";
-		voter->crm_type = sw ? CRM_SW_DRV : CRM_HW_DRV;
-	}
+	ret = bcm_voter_configure_crm(voter, np);
+	if (ret)
+		return ret;
 
 	if (of_property_read_u32(np, "qcom,tcs-wait", &voter->tcs_wait))
 		voter->tcs_wait = QCOM_ICC_TAG_ACTIVE_ONLY;

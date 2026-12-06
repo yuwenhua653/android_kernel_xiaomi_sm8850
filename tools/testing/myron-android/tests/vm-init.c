@@ -302,6 +302,10 @@ void _start(void)
 	if (fd >= 0) {
 		require(call(273, fd, (word)"", 0, 0, 0), "PCIe consumer and Root Port checks");
 		closefd(fd);
+		fd = op("/icc-test.ko", 0);
+		require(fd, "Canoe interconnect fixture");
+		require(call(273, fd, (word)"", 0, 0, 0), "Canoe interconnect paths");
+		closefd(fd);
 	} else {
 		require(fd == -2 ? 0 : fd, "PCIe fixture lookup");
 	}

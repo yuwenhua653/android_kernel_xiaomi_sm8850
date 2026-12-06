@@ -568,7 +568,7 @@ static int crm_channel_switch_complete(const struct crm_drv *drv, u32 ch)
 		udelay(100);
 	} while ((sts != BIT(ch)) && retry);
 
-	if (!retry)
+	if (sts != BIT(ch))
 		ret = -EBUSY;
 
 	trace_crm_switch_channel(drv->name, ch, ret);
@@ -916,18 +916,13 @@ int crm_write_pwr_states(const struct device *dev, u32 drv_id)
 	}
 
 	ret = crm_switch_channel(drv, ch);
-	if (ret)
-		goto exit;
 
 exit:
 	spin_unlock(&drv->cache_lock);
 
-	/* Dump CRM registers for debug */
-	if (ret) {
-		_crm_dump_drv_regs(drv, crm);
-		_crm_dump_regs(crm);
-		BUG_ON(1);
-	}
+	if (ret)
+		dev_err_ratelimited(dev, "could not commit HW client %u power states: %d\n",
+				    drv_id, ret);
 
 	return ret;
 }

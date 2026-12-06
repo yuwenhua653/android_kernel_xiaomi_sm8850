@@ -23,6 +23,26 @@ def board(blob):
         return item
     _, pci = one("qcom,pci-msm")
     assert cells(pci["cell-index"]) == (0,) and cells(pci["qcom,boot-option"]) == (1,)
+    assert strings(pci["interconnect-names"]) == ["icc_path"]
+    src, src_id, dst, dst_id = cells(pci["interconnects"])
+    assert (src_id, dst_id) == (4003, 4512)
+    assert "qcom,canoe-pcie_anoc" in strings(refs[src][1]["compatible"])
+    assert "qcom,canoe-mc_virt" in strings(refs[dst][1]["compatible"])
+    voters = set()
+    for fabric in ("pcie_anoc", "gem_noc", "mc_virt", "clk_virt"):
+        _, provider = one("qcom,canoe-" + fabric)
+        assert cells(provider["#interconnect-cells"]) == (1,)
+        names = strings(provider["qcom,bcm-voter-names"])
+        targets = cells(provider["qcom,bcm-voters"])
+        assert len(names) == len(targets) and names.count("pcie_crm_hw_0") == 1
+        voters.add(targets[names.index("pcie_crm_hw_0")])
+    voter_id, = voters
+    voter = refs[voter_id][1]
+    assert strings(voter["compatible"]) == ["qcom,bcm-voter"]
+    assert strings(voter["qcom,crm-name"]) == ["pcie_crm"]
+    assert "qcom,crm-sw-client" not in voter
+    assert cells(voter["qcom,crm-client-idx"]) == (0,)
+    assert cells(voter["qcom,crm-pwr-states"]) == (5,)
     names = strings(pci["reg-names"])
     index = names.index("pcie_sm") * 4
     hi, base, size_hi, size = cells(pci["reg"])[index:index + 4]
@@ -124,7 +144,7 @@ def main():
         assert hashlib.sha256(blob).hexdigest() == expected["merged_sha256"]
         resources.append(board(blob))
     assert len(resources) == 8
-    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC/CRM, modem CMA/DSM/UIO and ADSP/TDM/3 I2C amplifiers")
+    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO and ADSP/TDM/3 I2C amplifiers")
     if a.firmware:
         for name in resources[0]:
             for region in sorted({board_regions[name] for board_regions in resources}):

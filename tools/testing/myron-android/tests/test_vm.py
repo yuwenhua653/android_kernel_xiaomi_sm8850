@@ -77,7 +77,8 @@ def main():
         if a.fixtures:
             fixtures = [("fixture.ko", "fixture.ko"), ("myron_bq_mock.ko", "gauge-test.ko")]
             if check_pcie:
-                fixtures.append(("myron_pcie_mock.ko", "pcie-test.ko"))
+                fixtures.extend([("myron_pcie_mock.ko", "pcie-test.ko"),
+                                 ("myron_icc_mock.ko", "icc-test.ko")])
             for src, dst in fixtures:
                 f = t / dst
                 shutil.copyfile(a.fixtures / src, f)
@@ -117,8 +118,11 @@ def main():
             run(command, stdout=log, stderr=subprocess.STDOUT, timeout=150)
         output = a.log.read_text(errors="replace")
         loaded = re.findall(r"PASS module ([\w-]+)\.ko", output)
-        if loaded != ordered or "MYRON_618_OFFLINE_PASS" not in output or "MYRON_TEST_FAILED" in output:
-            raise RuntimeError(f"only {len(loaded)} of {len(ordered)} completed; inspect {a.log}")
+        failure = re.search(r"MYRON_TEST_FAILED[^\r\n]*", output)
+        if failure:
+            raise RuntimeError(f"{failure[0]}; inspect {a.log}")
+        if loaded != ordered or "MYRON_618_OFFLINE_PASS" not in output:
+            raise RuntimeError(f"incomplete guest boot ({len(loaded)}/{len(ordered)} modules); inspect {a.log}")
         if re.search(r"BUG:|Oops:|Kernel panic|WARNING: CPU:", output):
             raise RuntimeError("guest kernel reported a fault or warning")
         if board_option and "MYRON_VM_PCIE_BOOT_OPTION " + option not in output:
@@ -126,7 +130,9 @@ def main():
         if check_pcie:
             if "MYRON_VM_PCIE_CLIENT_OK" not in output:
                 raise RuntimeError("missing PCIe supplier and generic Root Port checks")
-            print("PASS PCIe client deferral and unrelated Root Port")
+            if "MYRON_VM_ICC_OK" not in output:
+                raise RuntimeError("missing compiled Canoe ICC path checks")
+            print("PASS Canoe ICC routing, PCIe client deferral and unrelated Root Port")
         if "qca_cld3_peach_v2" in ordered and "MYRON_PEACH_NO_ENDPOINT_OK" not in output:
             raise RuntimeError("missing no-endpoint control")
         if a.fixtures:

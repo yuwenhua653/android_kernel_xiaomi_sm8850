@@ -47,6 +47,9 @@ def main():
     sets = {group: closure(baseline + roots) for group, roots in groups.items()}
     if set().union(*sets.values()) != set(order):
         raise ValueError("hardware groups do not cover the signed image")
+    wlan_order = (tests.parent / "profiles/wlan/vendor_dlkm/lib/modules/modules.load").read_text().split()
+    if wlan_order != [name for name in order if name in sets["wlan"]]:
+        raise ValueError("WLAN boot profile differs from the desktop and Peach dependency closure")
     args.log_dir.mkdir(parents=True, exist_ok=True)
     for group, names in sets.items():
         with tempfile.TemporaryDirectory() as tmp:

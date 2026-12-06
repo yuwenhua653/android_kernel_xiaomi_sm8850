@@ -5000,14 +5000,12 @@ static int msm_pcie_icc_vote(struct msm_pcie_dev_t *dev, u8 speed,
 				rc = icc_set_bw(dev->icc_path, ICC_AVG_BW, ICC_PEAK_BW);
 		}
 
-		if (rc)
-			PCIE_ERR(dev,
-				"PCIe: RC%d: failed to put the ICC vote %d.\n",
-				dev->rc_idx, rc);
-		else
-			PCIE_DBG(dev,
-				"PCIe: RC%d: ICC vote successful\n",
-				dev->rc_idx);
+		if (rc) {
+			PCIE_ERR(dev, "PCIe: RC%d: failed to put the ICC vote %d.\n",
+				 dev->rc_idx, rc);
+			return rc;
+		}
+		PCIE_DBG(dev, "PCIe: RC%d: ICC vote successful\n", dev->rc_idx);
 
 		/*
 		 * When PCIe-CESTA is enabled, need to explicitly call

@@ -16,7 +16,7 @@ def definitions(source, names):
     text = source.read_text()
     bodies = []
     for name in names:
-        m = re.search(r"^static [^\n]+\b" + re.escape(name) + r"\([^;{]*?\)\n\{.*?^\}", text, re.M | re.S)
+        m = re.search(r"^(?:static )?[a-zA-Z_][^\n;{}]*?\b" + re.escape(name) + r"\([^;{]*?\)\n\{.*?^\}", text, re.M | re.S)
         if m is None:
             raise RuntimeError(f"{name} is missing from {source}")
         line = text.count("\n", 0, m.start()) + 1
@@ -65,6 +65,11 @@ if __name__ == "__main__":
     check("rmtfs", a.kernel / "drivers/uio/uio_qcom_rmtfs.c", ["rmtfs_phys_range", "rmtfs_share", "rmtfs_reclaim"])
     check("pcie_wake", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_cesta_enable_drv", "msm_pcie_cesta_disable_drv"])
+    check("crm_channel", a.kernel / "drivers/soc/qcom/crm-v2.c",
+          ["crm_channel_switch_complete", "crm_write_pwr_states"])
+    check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
+    check("bcm_crm", a.kernel / "drivers/interconnect/qcom/bcm-voter.c",
+          ["bcm_voter_configure_crm", "bcm_commit_crm"])
     check("pcie_sm", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_sm_extent", "msm_pcie_write_sm_override", "msm_pcie_bind_sm_overrides",
            "msm_pcie_sm_override_init", "msm_pcie_syscore_resume", "msm_pcie_cesta_load_sm_seq",

@@ -2,3 +2,6 @@ obj-m += fixture.o myron_bq_mock.o
 ifneq ($(CONFIG_PCI_MSM),)
 obj-m += myron_pcie_mock.o
 endif
+ifneq ($(CONFIG_INTERCONNECT_QCOM_CANOE),)
+obj-m += myron_icc_mock.o
+endif
