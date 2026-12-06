@@ -1,1 +1,4 @@
 obj-m += fixture.o myron_bq_mock.o
+ifneq ($(CONFIG_PCI_MSM),)
+obj-m += myron_pcie_mock.o
+endif

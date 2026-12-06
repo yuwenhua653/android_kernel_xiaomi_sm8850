@@ -7,6 +7,9 @@ import re
 import subprocess
 import tempfile
 
+from check_boards import nodes, strings
+from check_hardware import cells
+
 here = Path(__file__).resolve().parent
 
 def definitions(source, names):
@@ -20,7 +23,7 @@ def definitions(source, names):
         bodies.append(f'#line {line} "{source}"\n' + m[0] + "\n")
     return "".join(bodies)
 
-def check(label, source, names):
+def check(label, source, names, cflags=()):
     wrapper = (here / f"{label}.c").read_text()
     assert wrapper.count("/* DRIVER FUNCTIONS */") == 1
     content = wrapper.replace("/* DRIVER FUNCTIONS */", definitions(source, names))
@@ -30,13 +33,25 @@ def check(label, source, names):
         c.write_text(content)
         subprocess.run([os.environ.get("TEST_CC", "cc"), "-std=gnu11", "-Wall",
                         "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Werror",
-                        "-fsanitize=undefined", "-fno-sanitize-recover=all", c, "-o", exe], check=True)
+                        "-fsanitize=undefined", "-fno-sanitize-recover=all", *cflags, c, "-o", exe], check=True)
         subprocess.run([exe], check=True)
+
+def sm_program_flags(dtb):
+    controllers = [props for props in nodes(dtb.read_bytes()).values()
+                   if "qcom,pci-msm" in strings(props.get("compatible", b""))]
+    controller, = controllers
+    flags = []
+    for macro, prop in (("SM_PROGRAM", "seq"), ("SM_BRANCHES", "branch-seq"),
+                        ("SM_BRANCH_OFFSET", "branch-offset"), ("SM_START_OFFSET", "start-offset")):
+        words = cells(controller[f"qcom,pcie-sm-{prop}"])
+        flags.append(f"-D{macro}=" + ",".join(hex(word) for word in words))
+    return flags
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("kernel", type=Path)
     p.add_argument("modules", type=Path)
+    p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
     check("display", a.modules / "qcom/opensource/display-drivers/msm/sde/sde_encoder.c", ["_sde_encoder_delay_kickoff_processing"])
     check("pas", a.kernel / "drivers/remoteproc/qcom_q6v5_pas.c",
@@ -50,5 +65,9 @@ if __name__ == "__main__":
     check("rmtfs", a.kernel / "drivers/uio/uio_qcom_rmtfs.c", ["rmtfs_phys_range", "rmtfs_share", "rmtfs_reclaim"])
     check("pcie_wake", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_cesta_enable_drv", "msm_pcie_cesta_disable_drv"])
+    check("pcie_sm", a.kernel / "drivers/pci/controller/pci-msm.c",
+          ["msm_pcie_sm_extent", "msm_pcie_write_sm_override", "msm_pcie_bind_sm_overrides",
+           "msm_pcie_sm_override_init", "msm_pcie_syscore_resume", "msm_pcie_cesta_load_sm_seq",
+           "msm_pcie_cesta_init"], sm_program_flags(a.boot_dtb) if a.boot_dtb else ())
     check("wlan_probe", a.modules / "qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c",
           ["hdd_peach_probe", "hdd_peach_remove"])

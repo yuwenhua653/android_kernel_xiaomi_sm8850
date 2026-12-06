@@ -44,6 +44,7 @@
 #include <linux/rpmsg.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/srcu.h>
 #include <linux/syscore_ops.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
@@ -1006,18 +1007,14 @@ enum msm_pcie_sm_regs {
  */
 static int pcie_sm_regs[MAX_PCIE_SM_REGS];
 static int count;
-module_param_array(pcie_sm_regs, int, &count, 0644);
-MODULE_PARM_DESC(pcie_sm_regs, "This is needed to override the PWR_CTRL/MASK regs");
+/* The offsets must remain stable for the lifetime of the mapped aperture. */
+module_param_array(pcie_sm_regs, int, &count, 0444);
+MODULE_PARM_DESC(pcie_sm_regs, "PCIe state manager power override registers");
 
-/*
- * Ioremap covering the full PCIE_SM PWR_CTRL/MASK override register range,
- * sized and validated from pcie_sm_regs[]. Owned entirely by pcie_init() and
- * pcie_exit() -- independent of any single PCIe instance's probe/remove
- * lifecycle, so msm_pcie_syscore_resume() stays valid regardless of which
- * (or how many) CESTA instances are currently probed.
- */
 static void __iomem *pcie_sm_base;
 static bool pcie_sm_syscore_registered;
+static bool pcie_sm_bind_first;
+static unsigned long pcie_sm_active;
 
 /* PCIe State Manager instructions info */
 struct msm_pcie_sm_info {
@@ -1385,6 +1382,24 @@ static struct pcie_drv_sta {
 
 /* msm pcie device data */
 static struct msm_pcie_dev_t *msm_pcie_dev[MAX_RC_NUM];
+DEFINE_STATIC_SRCU(msm_pcie_rc_srcu);
+
+/* A managed host bridge is released when probe defers or the host unbinds. */
+static struct msm_pcie_dev_t *msm_pcie_get_ready_rc(u32 index, int *cookie)
+{
+	struct msm_pcie_dev_t *dev;
+
+	if (index >= MAX_RC_NUM)
+		return ERR_PTR(-EINVAL);
+
+	*cookie = srcu_read_lock(&msm_pcie_rc_srcu);
+	dev = srcu_dereference(msm_pcie_dev[index], &msm_pcie_rc_srcu);
+	if (!dev) {
+		srcu_read_unlock(&msm_pcie_rc_srcu, *cookie);
+		return ERR_PTR(-EPROBE_DEFER);
+	}
+	return dev;
+}
 
 /* Per-RC i2c driver state — persists across probe retries */
 static struct i2c_driver *msm_pcie_i2c_drv[MAX_RC_NUM];
@@ -1823,11 +1838,16 @@ static void msm_pcie_switch_dump_regs(struct msm_pcie_dev_t *dev)
 	dev->i2c_ctrl.client_i2c_dump_regs(&dev->i2c_ctrl);
 }
 
+static const struct pci_ecam_ops msm_pcie_ops;
+
 static struct msm_pcie_dev_t *msm_pcie_bus_priv_data(struct pci_bus *bus)
 {
-	struct pci_config_window *cfg = bus->sysdata;
+	struct pci_config_window *cfg;
 
-	return (struct msm_pcie_dev_t *)cfg->priv;
+	if (!bus || bus->ops != &msm_pcie_ops.pci_ops || !bus->sysdata)
+		return NULL;
+	cfg = bus->sysdata;
+	return cfg->priv;
 }
 
 static u32 msm_pcie_reg_copy(struct msm_pcie_dev_t *dev,
@@ -4195,7 +4215,7 @@ static int msm_pcie_wr_conf(struct pci_bus *bus, u32 devfn,
 }
 
 /* ECAM ops */
-const struct pci_ecam_ops msm_pcie_ops = {
+static const struct pci_ecam_ops msm_pcie_ops = {
 	.pci_ops        = {
 		.map_bus        = pci_ecam_map_bus,
 		.read           = msm_pcie_rd_conf,
@@ -4209,17 +4229,13 @@ static void msm_pcie_cesta_load_sm_seq(struct msm_pcie_dev_t *dev)
 	int i = 0;
 	struct msm_pcie_sm_info *sm_info = dev->sm_info;
 
-	/* Remove the PWR_CTRL Overrides set for this pcie instance */
-	msm_pcie_write_reg(dev->pcie_sm,
-			pcie_sm_regs[PCIE_SM_PWR_CTRL_OFFSET] +
-		(dev->rc_idx * pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET]),
-									0x0);
+	/* Only release overrides that this host actually programmed. */
+	if (test_bit(dev->rc_idx, &pcie_sm_active)) {
+		u32 stride = (u32)dev->rc_idx * pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET];
 
-	/* Remove the PWR_CTRL_MASK Overrides set for this pcie instance */
-	msm_pcie_write_reg(dev->pcie_sm,
-			pcie_sm_regs[PCIE_SM_PWR_MASK_OFFSET] +
-		(dev->rc_idx * pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET]),
-									0x0);
+		msm_pcie_write_reg(dev->pcie_sm, pcie_sm_regs[PCIE_SM_PWR_CTRL_OFFSET] + stride, 0);
+		msm_pcie_write_reg(dev->pcie_sm, pcie_sm_regs[PCIE_SM_PWR_MASK_OFFSET] + stride, 0);
+	}
 
 	/* Loading the pcie state manager sequence */
 	for (i = 0; i < sm_info->sm_seq_len; i++) {
@@ -6373,7 +6389,7 @@ static int msm_pcie_get_resources(struct msm_pcie_dev_t *dev,
 	if (ret)
 		return ret;
 
-	dev->icc_path = of_icc_get(&pdev->dev, "icc_path");
+	dev->icc_path = devm_of_icc_get(&pdev->dev, "icc_path");
 	if (IS_ERR(dev->icc_path)) {
 		ret = dev->icc_path ? PTR_ERR(dev->icc_path) : -EINVAL;
 
@@ -7442,7 +7458,8 @@ int msm_pcie_enumerate(u32 rc_idx)
 {
 	int ret = 0;
 	int domain_nr;
-	struct msm_pcie_dev_t *dev = msm_pcie_dev[rc_idx];
+	struct msm_pcie_dev_t *dev;
+	int cookie;
 	struct pci_dev *pcidev = NULL;
 	struct pci_host_bridge *bridge;
 	u32 ids, vendor_id, device_id;
@@ -7451,12 +7468,9 @@ int msm_pcie_enumerate(u32 rc_idx)
 	struct resource_entry *bus;
 	LIST_HEAD(res);
 
-	if (!dev) {
-		PCIE_DBG(dev,
-			"PCIe: RC%d: has not been successfully probed yet\n",
-			rc_idx);
-		return -EPROBE_DEFER;
-	}
+	dev = msm_pcie_get_ready_rc(rc_idx, &cookie);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
 
 	mutex_lock(&dev->enumerate_lock);
 
@@ -7464,14 +7478,6 @@ int msm_pcie_enumerate(u32 rc_idx)
 
 	dev->fmd_enable = false;
 	bridge = dev->bridge;
-	if (!dev->driver_probed) {
-		PCIE_DBG(dev,
-			"PCIe: RC%d: has not been successfully probed yet\n",
-			rc_idx);
-		ret = -EPROBE_DEFER;
-		goto out;
-	}
-
 	if (dev->enumerated) {
 		PCIE_ERR(dev, "PCIe: RC%d: has already been enumerated.\n",
 			dev->rc_idx);
@@ -7577,10 +7583,10 @@ int msm_pcie_enumerate(u32 rc_idx)
 		dev_pm_syscore_device(&dev->pdev->dev, true);
 	}
 out:
-	mutex_unlock(&dev->enumerate_lock);
-
 	if (ret)
 		dev->cfg_access = false;
+	mutex_unlock(&dev->enumerate_lock);
+	srcu_read_unlock(&msm_pcie_rc_srcu, cookie);
 
 	return ret;
 }
@@ -7588,8 +7594,14 @@ EXPORT_SYMBOL(msm_pcie_enumerate);
 
 int msm_pcie_deenumerate(u32 rc_idx)
 {
-	struct msm_pcie_dev_t *dev = msm_pcie_dev[rc_idx];
-	struct pci_host_bridge *bridge = dev->bridge;
+	struct msm_pcie_dev_t *dev;
+	struct pci_host_bridge *bridge;
+	int cookie;
+
+	dev = msm_pcie_get_ready_rc(rc_idx, &cookie);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	bridge = dev->bridge;
 
 	mutex_lock(&dev->enumerate_lock);
 
@@ -7597,8 +7609,7 @@ int msm_pcie_deenumerate(u32 rc_idx)
 
 	if (!dev->enumerated) {
 		PCIE_DBG(dev, "RC%d:device is not enumerated\n", dev->rc_idx);
-		mutex_unlock(&dev->enumerate_lock);
-		return 0;
+		goto out;
 	}
 
 	if (dev->config_recovery) {
@@ -7620,11 +7631,14 @@ int msm_pcie_deenumerate(u32 rc_idx)
 
 	dev->enumerated = false;
 
-	mutex_unlock(&dev->enumerate_lock);
 	pci_ecam_free(bridge->sysdata);
+	bridge->sysdata = NULL;
 
 	PCIE_DBG(dev, "RC%d: exit\n", dev->rc_idx);
 
+out:
+	mutex_unlock(&dev->enumerate_lock);
+	srcu_read_unlock(&msm_pcie_rc_srcu, cookie);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(msm_pcie_deenumerate);
@@ -9218,39 +9232,39 @@ static int msm_pcie_init_reset_names(struct msm_pcie_dev_t *pcie_dev)
 
 
 #if IS_ENABLED(CONFIG_IPC_LOGGING)
-static void msm_pcie_create_ipc_logs(u32 rc_idx)
+static void msm_pcie_create_ipc_logs(struct msm_pcie_dev_t *dev)
 {
 	char rc_name[MAX_RC_NAME_LEN];
 
-	scnprintf(rc_name, MAX_RC_NAME_LEN, "pcie%d-short", rc_idx);
-	msm_pcie_dev[rc_idx]->ipc_log =
+	scnprintf(rc_name, MAX_RC_NAME_LEN, "pcie%d-short", dev->rc_idx);
+	dev->ipc_log =
 		ipc_log_context_create(PCIE_LOG_PAGES, rc_name, 0);
-	scnprintf(rc_name, MAX_RC_NAME_LEN, "pcie%d-long", rc_idx);
-	msm_pcie_dev[rc_idx]->ipc_log_long =
+	scnprintf(rc_name, MAX_RC_NAME_LEN, "pcie%d-long", dev->rc_idx);
+	dev->ipc_log_long =
 		ipc_log_context_create(PCIE_LOG_PAGES, rc_name, 0);
-	scnprintf(rc_name, MAX_RC_NAME_LEN, "pcie%d-dump", rc_idx);
-	msm_pcie_dev[rc_idx]->ipc_log_dump =
+	scnprintf(rc_name, MAX_RC_NAME_LEN, "pcie%d-dump", dev->rc_idx);
+	dev->ipc_log_dump =
 		ipc_log_context_create(PCIE_LOG_PAGES, rc_name, 0);
-	if (msm_pcie_dev[rc_idx]->ipc_log == NULL ||
-			msm_pcie_dev[rc_idx]->ipc_log_long == NULL ||
-				msm_pcie_dev[rc_idx]->ipc_log_dump == NULL)
+	if (dev->ipc_log == NULL ||
+			dev->ipc_log_long == NULL ||
+				dev->ipc_log_dump == NULL)
 		pr_err("%s: unable to create IPC log context for %s\n",
 			__func__, rc_name);
 
 }
 
-static void msm_pcie_destroy_ipc_logs(u32 rc_idx)
+static void msm_pcie_destroy_ipc_logs(struct msm_pcie_dev_t *dev)
 {
-	ipc_log_context_destroy(msm_pcie_dev[rc_idx]->ipc_log);
-	ipc_log_context_destroy(msm_pcie_dev[rc_idx]->ipc_log_long);
-	ipc_log_context_destroy(msm_pcie_dev[rc_idx]->ipc_log_dump);
+	ipc_log_context_destroy(dev->ipc_log);
+	ipc_log_context_destroy(dev->ipc_log_long);
+	ipc_log_context_destroy(dev->ipc_log_dump);
 }
 
 #else
-static void msm_pcie_create_ipc_logs(u32 rc_idx)
+static void msm_pcie_create_ipc_logs(struct msm_pcie_dev_t *dev)
 { }
 
-static void msm_pcie_destroy_ipc_logs(u32 rc_idx)
+static void msm_pcie_destroy_ipc_logs(struct msm_pcie_dev_t *dev)
 { }
 
 #endif
@@ -9400,7 +9414,7 @@ static void msm_pcie_read_dt(struct msm_pcie_dev_t *pcie_dev, int rc_idx,
 
 	pcie_dev->target_link_speed = pcie_dev->dt_target_link_speed;
 
-	msm_pcie_dev[rc_idx]->target_link_width = 0;
+	pcie_dev->target_link_width = 0;
 	of_property_read_u32(of_node, "qcom,target-link-width",
 			     &pcie_dev->target_link_width);
 	PCIE_DBG(pcie_dev, "PCIe: RC%d: target-link-width: %d.\n",
@@ -9603,6 +9617,8 @@ static void msm_pcie_read_dt(struct msm_pcie_dev_t *pcie_dev, int rc_idx,
 
 }
 
+static int msm_pcie_bind_sm_overrides(struct msm_pcie_dev_t *dev);
+
 static int msm_pcie_cesta_init(struct msm_pcie_dev_t *pcie_dev,
 					struct device_node *of_node)
 {
@@ -9631,6 +9647,10 @@ static int msm_pcie_cesta_init(struct msm_pcie_dev_t *pcie_dev,
 	ret = msm_pcie_cesta_get_sm_seq(pcie_dev);
 	if (ret)
 		return ret;
+
+	ret = msm_pcie_bind_sm_overrides(pcie_dev);
+	if (ret)
+		return dev_err_probe(&pcie_dev->pdev->dev, ret, "PCIe SM override layout\n");
 
 	msm_pcie_cesta_load_sm_seq(pcie_dev);
 
@@ -9976,8 +9996,14 @@ static int msm_pcie_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	if (rc_idx >= MAX_RC_NUM)
+	if (rc_idx < 0 || rc_idx >= MAX_RC_NUM) {
+		ret = -EINVAL;
 		goto out;
+	}
+	if (msm_pcie_dev[rc_idx]) {
+		ret = -EBUSY;
+		goto out;
+	}
 
 	bridge = devm_pci_alloc_host_bridge(&pdev->dev, sizeof(struct msm_pcie_dev_t));
 	if (!bridge) {
@@ -9986,12 +10012,9 @@ static int msm_pcie_probe(struct platform_device *pdev)
 		goto out;
 	}
 
-	msm_pcie_dev[rc_idx] = pci_host_bridge_priv(bridge);
-	msm_pcie_create_ipc_logs(rc_idx);
-
-	pcie_drv.rc_num++;
-	pcie_dev = msm_pcie_dev[rc_idx];
+	pcie_dev = pci_host_bridge_priv(bridge);
 	pcie_dev->rc_idx = rc_idx;
+	msm_pcie_create_ipc_logs(pcie_dev);
 	pcie_dev->pdev = pdev;
 	pcie_dev->link_status = MSM_PCIE_LINK_DEINIT;
 	pcie_dev->bridge = bridge;
@@ -10017,7 +10040,7 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	ret = msm_pcie_init_reset_names(pcie_dev);
 	if (ret) {
 		PCIE_ERR(pcie_dev, "PCIe: RC%d: Failed to init reset names\n", pcie_dev->rc_idx);
-		goto decrease_rc_num;
+		goto err_probe;
 	}
 
 	init_completion(&pcie_dev->speed_change_completion);
@@ -10031,7 +10054,7 @@ static int msm_pcie_probe(struct platform_device *pdev)
 							   GFP_KERNEL);
 			if (!msm_pcie_i2c_drv[rc_idx]) {
 				ret = -ENOMEM;
-				goto decrease_rc_num;
+				goto err_probe;
 			}
 		}
 		pcie_dev->i2c_drv = msm_pcie_i2c_drv[rc_idx];
@@ -10047,7 +10070,7 @@ static int msm_pcie_probe(struct platform_device *pdev)
 				PCIE_ERR(pcie_dev,
 					 "PCIe: RC%d: Failed to add i2c ctrl driver: %d\n",
 					 rc_idx, ret);
-				goto decrease_rc_num;
+				goto err_probe;
 			}
 			msm_pcie_i2c_drv_registered[rc_idx] = true;
 		}
@@ -10056,12 +10079,12 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	i2c_ret = msm_pcie_i2c_ctrl_init(pcie_dev);
 	if (i2c_ret) {
 		ret = i2c_ret;
-		goto decrease_rc_num;
+		goto err_probe;
 	}
 
 	ret = msm_pcie_get_resources(pcie_dev, pcie_dev->pdev);
 	if (ret)
-		goto decrease_rc_num;
+		goto err_probe;
 
 	if (pcie_dev->rumi)
 		pcie_dev->rumi_init = msm_pcie_rumi_init;
@@ -10071,7 +10094,7 @@ static int msm_pcie_probe(struct platform_device *pdev)
 
 		ret = msm_pcie_cesta_init(pcie_dev, of_node);
 		if (ret)
-			goto decrease_rc_num;
+			goto err_probe;
 	}
 
 	/* SW DRV case */
@@ -10088,10 +10111,8 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	msm_pcie_get_pinctrl(pcie_dev, pdev);
 
 	ret = msm_pcie_irq_init(pcie_dev);
-	if (ret) {
-		msm_pcie_release_resources(pcie_dev);
-		goto decrease_rc_num;
-	}
+	if (ret)
+		goto err_probe;
 
 	if (pcie_dev->is_bifurcation_capable) {
 		if (!pcie_dev->tcsr || !pcie_dev->phy_portb) {
@@ -10108,6 +10129,8 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	msm_pcie_sysfs_init(pcie_dev);
 
 	pcie_dev->driver_probed = true;
+	pcie_drv.rc_num++;
+	rcu_assign_pointer(msm_pcie_dev[rc_idx], pcie_dev);
 
 	if (pcie_dev->boot_option & MSM_PCIE_NO_PROBE_ENUMERATION) {
 		PCIE_DBG(pcie_dev,
@@ -10136,8 +10159,9 @@ static int msm_pcie_probe(struct platform_device *pdev)
 	mutex_unlock(&pcie_drv.drv_lock);
 	return 0;
 
-decrease_rc_num:
-	pcie_drv.rc_num--;
+err_probe:
+	if (pcie_sm_bind_first)
+		clear_bit(rc_idx, &pcie_sm_active);
 	PCIE_ERR(pcie_dev, "PCIe: RC%d: Driver probe failed. ret: %d\n",
 		pcie_dev->rc_idx, ret);
 
@@ -10158,7 +10182,12 @@ decrease_rc_num:
 		pcie_dev->i2c_drv = NULL;
 	}
 
-	msm_pcie_gdsc_genpd_detach(msm_pcie_dev[rc_idx]);
+	if (pcie_dev->i2c_ctrl.client)
+		put_device(&pcie_dev->i2c_ctrl.client->dev);
+	msm_pcie_gdsc_genpd_detach(pcie_dev);
+	msm_pcie_release_resources(pcie_dev);
+	msm_pcie_destroy_ipc_logs(pcie_dev);
+	platform_set_drvdata(pdev, NULL);
 
 	if (cpu_latency_qos_request_active(&pcie_dev->pcie_pm_qos))
 		cpu_latency_qos_remove_request(&pcie_dev->pcie_pm_qos);
@@ -10175,72 +10204,70 @@ out:
 
 static void msm_pcie_remove(struct platform_device *pdev)
 {
-	int ret = 0;
-	int rc_idx;
+	struct msm_pcie_dev_t *pcie_dev = platform_get_drvdata(pdev);
+	int rc_idx = pcie_dev->rc_idx;
 	struct msm_pcie_device_info *dev_info, *temp;
 
 	mutex_lock(&pcie_drv.drv_lock);
+	rcu_assign_pointer(msm_pcie_dev[rc_idx], NULL);
+	synchronize_srcu(&msm_pcie_rc_srcu);
+	pcie_dev->driver_probed = false;
+	pcie_drv.rc_num--;
+	msm_pcie_sysfs_exit(pcie_dev);
+	if (pcie_sm_bind_first)
+		clear_bit(rc_idx, &pcie_sm_active);
+	dev_info(&pdev->dev, "PCIe: RC%d: being removed\n", rc_idx);
 
-	ret = of_property_read_u32((&pdev->dev)->of_node,
-				"cell-index", &rc_idx);
-	if (ret) {
-		pr_err("%s: Did not find RC index.\n", __func__);
-		goto out;
-	} else {
-		pcie_drv.rc_num--;
-		dev_info(&pdev->dev, "PCIe: RC%d: being removed\n", rc_idx);
-	}
+	if (pcie_dev->saved_state)
+		pci_load_and_free_saved_state(pcie_dev->dev,
+				      &pcie_dev->saved_state);
 
-	if (msm_pcie_dev[rc_idx]->saved_state)
-		pci_load_and_free_saved_state(msm_pcie_dev[rc_idx]->dev,
-				      &msm_pcie_dev[rc_idx]->saved_state);
-
-	if (msm_pcie_dev[rc_idx]->default_state)
-		pci_load_and_free_saved_state(msm_pcie_dev[rc_idx]->dev,
-				      &msm_pcie_dev[rc_idx]->default_state);
+	if (pcie_dev->default_state)
+		pci_load_and_free_saved_state(pcie_dev->dev,
+				      &pcie_dev->default_state);
 
 	/* Use CESTA to turn off the resources */
-	if (msm_pcie_dev[rc_idx]->pcie_sm)
-		msm_pcie_cesta_map_apply(msm_pcie_dev[rc_idx], D3COLD_STATE);
+	if (pcie_dev->pcie_sm)
+		msm_pcie_cesta_map_apply(pcie_dev, D3COLD_STATE);
 
 	if (msm_pcie_i2c_drv_registered[rc_idx]) {
 		i2c_del_driver(msm_pcie_i2c_drv[rc_idx]);
 		kfree(msm_pcie_i2c_drv[rc_idx]);
 		msm_pcie_i2c_drv[rc_idx] = NULL;
-		msm_pcie_dev[rc_idx]->i2c_drv = NULL;
+		pcie_dev->i2c_drv = NULL;
 		msm_pcie_i2c_drv_registered[rc_idx] = false;
 	}
 
-	if (msm_pcie_dev[rc_idx]->i2c_ctrl.client) {
-		put_device(&msm_pcie_dev[rc_idx]->i2c_ctrl.client->dev);
-		msm_pcie_dev[rc_idx]->i2c_ctrl.client = NULL;
+	if (pcie_dev->i2c_ctrl.client) {
+		put_device(&pcie_dev->i2c_ctrl.client->dev);
+		pcie_dev->i2c_ctrl.client = NULL;
 	}
 
-	msm_pcie_irq_deinit(msm_pcie_dev[rc_idx]);
-	msm_pcie_vreg_deinit(msm_pcie_dev[rc_idx]);
-	msm_pcie_clk_deinit(msm_pcie_dev[rc_idx]);
-	msm_pcie_gdsc_deinit(msm_pcie_dev[rc_idx]);
-	msm_pcie_gpio_deinit(msm_pcie_dev[rc_idx]);
-	msm_pcie_release_resources(msm_pcie_dev[rc_idx]);
+	msm_pcie_irq_deinit(pcie_dev);
+	msm_pcie_vreg_deinit(pcie_dev);
+	msm_pcie_clk_deinit(pcie_dev);
+	msm_pcie_gdsc_deinit(pcie_dev);
+	msm_pcie_gpio_deinit(pcie_dev);
+	msm_pcie_release_resources(pcie_dev);
 
-	msm_pcie_gdsc_genpd_detach(msm_pcie_dev[rc_idx]);
+	msm_pcie_gdsc_genpd_detach(pcie_dev);
 
 	list_for_each_entry_safe(dev_info, temp,
-				 &msm_pcie_dev[rc_idx]->enum_ep_list,
+				 &pcie_dev->enum_ep_list,
 				 pcidev_node) {
 		list_del(&dev_info->pcidev_node);
 		kfree(dev_info);
 	}
 
 	list_for_each_entry_safe(dev_info, temp,
-				 &msm_pcie_dev[rc_idx]->susp_ep_list,
+				 &pcie_dev->susp_ep_list,
 				 pcidev_node) {
 		list_del(&dev_info->pcidev_node);
 		kfree(dev_info);
 	}
 
-	msm_pcie_destroy_ipc_logs(rc_idx);
-out:
+	msm_pcie_destroy_ipc_logs(pcie_dev);
+	platform_set_drvdata(pdev, NULL);
 	mutex_unlock(&pcie_drv.drv_lock);
 }
 
@@ -10556,20 +10583,11 @@ int msm_pcie_set_target_link_speed(u32 rc_idx, u32 target_link_speed,
 				   bool force)
 {
 	struct msm_pcie_dev_t *pcie_dev;
+	int cookie, ret = 0;
 
-	if (rc_idx >=  MAX_RC_NUM) {
-		pr_err("PCIe: invalid rc index %u\n", rc_idx);
-		return -EINVAL;
-	}
-
-	pcie_dev = msm_pcie_dev[rc_idx];
-
-	if (!pcie_dev || !pcie_dev->driver_probed) {
-		PCIE_DBG(pcie_dev,
-			"PCIe: RC%d: has not been successfully probed yet\n",
-			pcie_dev->rc_idx);
-		return -EPROBE_DEFER;
-	}
+	pcie_dev = msm_pcie_get_ready_rc(rc_idx, &cookie);
+	if (IS_ERR(pcie_dev))
+		return PTR_ERR(pcie_dev);
 
 	/*
 	 * Reject the request if it exceeds what PCIe RC is capable or if
@@ -10581,7 +10599,8 @@ int msm_pcie_set_target_link_speed(u32 rc_idx, u32 target_link_speed,
 		PCIE_DBG(pcie_dev,
 			"PCIe: RC%d: invalid target link speed: %d\n",
 			pcie_dev->rc_idx, target_link_speed);
-		return -EINVAL;
+		ret = -EINVAL;
+		goto out;
 	}
 
 	pcie_dev->target_link_speed = target_link_speed;
@@ -10601,7 +10620,9 @@ int msm_pcie_set_target_link_speed(u32 rc_idx, u32 target_link_speed,
 	PCIE_DBG(pcie_dev, "PCIe: RC%d: target_link_speed is now: 0x%x.\n",
 		pcie_dev->rc_idx, pcie_dev->target_link_speed);
 
-	return 0;
+out:
+	srcu_read_unlock(&msm_pcie_rc_srcu, cookie);
+	return ret;
 }
 EXPORT_SYMBOL(msm_pcie_set_target_link_speed);
 
@@ -11077,35 +11098,39 @@ static void msm_pcie_lock_init(struct msm_pcie_dev_t *pcie_dev)
 	INIT_LIST_HEAD(&pcie_dev->event_reg_list);
 }
 
-/*
- * Program the PWR_CTRL/PWR_MASK override-enable for every configured PCIe
- * instance over the pre-mapped pcie_sm_base. Shared by the boot-time
- * programming in msm_pcie_sm_override_init() and the post-hibernation
- * restore in msm_pcie_syscore_resume() so both paths use identical
- * addressing and cannot drift apart.
- */
-static void msm_pcie_write_sm_overrides(void)
+static int msm_pcie_sm_extent(const int *layout, int entries, u64 *size)
 {
-	int i;
-	u32 stride;
+	u64 end;
+	int nr, ctrl, mask, stride;
 
-	for (i = 0; i < pcie_sm_regs[PCIE_SM_NUM_INSTANCES]; i++) {
-		stride = i * pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET];
+	if (entries != MAX_PCIE_SM_REGS)
+		return -EINVAL;
+	nr = layout[PCIE_SM_NUM_INSTANCES];
+	ctrl = layout[PCIE_SM_PWR_CTRL_OFFSET];
+	mask = layout[PCIE_SM_PWR_MASK_OFFSET];
+	stride = layout[PCIE_SM_PWR_INSTANCE_OFFSET];
+	if (!layout[PCIE_SM_BASE] || !IS_ALIGNED((u32)layout[PCIE_SM_BASE], sizeof(u32)) ||
+	    nr < 1 || nr > MAX_RC_NUM || ctrl < 0 || mask <= ctrl || stride < 0 ||
+	    (nr > 1 && !stride) || !IS_ALIGNED(ctrl | mask | stride, sizeof(u32)))
+		return -EINVAL;
+	end = (u64)(nr - 1) * stride + mask + sizeof(u32);
+	if (end > U32_MAX)
+		return -ERANGE;
+	*size = end;
+	return 0;
+}
 
-		msm_pcie_write_reg(pcie_sm_base,
-				   pcie_sm_regs[PCIE_SM_PWR_CTRL_OFFSET] + stride, 0x1);
-		msm_pcie_write_reg(pcie_sm_base,
-				   pcie_sm_regs[PCIE_SM_PWR_MASK_OFFSET] + stride, 0x1);
-	}
+static void msm_pcie_write_sm_override(u32 index)
+{
+	u32 stride = index * pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET];
+
+	msm_pcie_write_reg(pcie_sm_base, pcie_sm_regs[PCIE_SM_PWR_CTRL_OFFSET] + stride, 1);
+	msm_pcie_write_reg(pcie_sm_base, pcie_sm_regs[PCIE_SM_PWR_MASK_OFFSET] + stride, 1);
 }
 
 /*
- * Restore PWR_CTRL and PWR_MASK overrides for all PCIe instances after
- * hibernation. These overrides are initially set by msm_pcie_sm_override_init()
- * for CXPC but are reset when the register space is reset during hibernation.
- *
- * All instances are overridden unconditionally here. CESTA instances will
- * remove their own overrides via msm_pcie_cesta_load_sm_seq() when they come up.
+ * Restore PWR_CTRL and PWR_MASK for instances that were set up before
+ * hibernation. CESTA releases the overrides when it loads its sequence.
  *
  * syscore_ops are used instead of the platform driver PM callbacks because
  * WLAN-managed PCIe instances are detached from the PM framework via
@@ -11118,76 +11143,77 @@ static void msm_pcie_write_sm_overrides(void)
  */
 static void msm_pcie_syscore_resume(void)
 {
-	if (count != MAX_PCIE_SM_REGS)
-		return;
+	unsigned int index;
 
-	if (!pcie_sm_base) {
-		pr_warn("pcie: syscore resume: SM base not set, skipping restore\n");
-		return;
-	}
-
-	pr_debug("pcie:%s restoring PWR_CTRL/MASK overrides for %d instances\n", __func__,
-		 pcie_sm_regs[PCIE_SM_NUM_INSTANCES]);
-
-	msm_pcie_write_sm_overrides();
-
-	pr_debug("pcie:%s PWR_CTRL/MASK overrides restored\n", __func__);
+	for_each_set_bit(index, &pcie_sm_active, MAX_RC_NUM)
+		msm_pcie_write_sm_override(index);
 }
 
-/* .suspend not needed - overrides are re-applied unconditionally on resume */
 static struct syscore_ops msm_pcie_syscore_ops = {
 	.resume = msm_pcie_syscore_resume,
 };
 
-/*
- * One-time setup for the PCIE_SM PWR_CTRL/PWR_MASK override mechanism: validate
- * the pcie_sm_regs[] module param, ioremap the full override register range
- * into pcie_sm_base, program the boot-time overrides, and register the
- * syscore_ops that reapply them after hibernation. This is the single place
- * that interprets pcie_sm_regs[]/count,  msm_pcie_syscore_resume() only
- * consumes the already-validated pcie_sm_base set up here.
- *
- * No-op (and non-fatal) if pcie_sm_regs[] is not fully configured or fails
- * validation, CESTA-enabled platforms without this module param configured
- * are expected and unaffected.
- */
-static void __init msm_pcie_sm_override_init(void)
+static int msm_pcie_map_sm_override(phys_addr_t base, size_t size)
 {
-	size_t map_size;
-
-	if (count != MAX_PCIE_SM_REGS)
-		return;
-
-	if (pcie_sm_regs[PCIE_SM_NUM_INSTANCES] <= 0 ||
-	    pcie_sm_regs[PCIE_SM_NUM_INSTANCES] > MAX_RC_NUM ||
-	    pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET] < 0) {
-		pr_err("pcie:%s invalid pcie_sm_regs: num_instances=%d instance_offset=%d\n",
-		       __func__, pcie_sm_regs[PCIE_SM_NUM_INSTANCES],
-		       pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET]);
-		return;
-	}
-
-	/*
-	 * map_size covers from base to the last PWR_MASK register.
-	 * PWR_MASK_OFFSET > PWR_CTRL_OFFSET (MASK follows CTRL within
-	 * each instance stride).
-	 */
-	map_size = pcie_sm_regs[PCIE_SM_PWR_MASK_OFFSET] +
-		((pcie_sm_regs[PCIE_SM_NUM_INSTANCES] - 1) *
-		 pcie_sm_regs[PCIE_SM_PWR_INSTANCE_OFFSET]) +
-		sizeof(u32);
-
-	pcie_sm_base = ioremap(pcie_sm_regs[PCIE_SM_BASE], map_size);
-	if (!pcie_sm_base) {
-		pr_err("pcie:%s ioremap failed for PCIE_SM base 0x%x\n",
-		       __func__, pcie_sm_regs[PCIE_SM_BASE]);
-		return;
-	}
-
-	msm_pcie_write_sm_overrides();
-
+	if (pcie_sm_base)
+		return 0;
+	pcie_sm_base = ioremap(base, size);
+	if (!pcie_sm_base)
+		return -ENOMEM;
 	register_syscore_ops(&msm_pcie_syscore_ops);
 	pcie_sm_syscore_registered = true;
+	return 0;
+}
+
+/* Canoe accesses the named aperture after PDC and CRM are available. */
+static int msm_pcie_bind_sm_overrides(struct msm_pcie_dev_t *dev)
+{
+	struct resource *res = dev->res[MSM_PCIE_RES_SM].resource;
+	u64 size;
+	int ret;
+
+	if (!pcie_sm_bind_first || !count)
+		return 0;
+	ret = msm_pcie_sm_extent(pcie_sm_regs, count, &size);
+	if (ret)
+		return ret;
+	if (!res || res->start != (u32)pcie_sm_regs[PCIE_SM_BASE] ||
+	    resource_size(res) < size || dev->rc_idx >= pcie_sm_regs[PCIE_SM_NUM_INSTANCES])
+		return -EINVAL;
+	ret = msm_pcie_map_sm_override(res->start, size);
+	if (ret)
+		return ret;
+	msm_pcie_write_sm_override(dev->rc_idx);
+	set_bit(dev->rc_idx, &pcie_sm_active);
+	return 0;
+}
+
+static void __init msm_pcie_sm_override_init(void)
+{
+	struct device_node *np;
+	u64 size;
+	unsigned int i;
+
+	pcie_sm_bind_first = of_machine_is_compatible("qcom,canoe") ||
+			     of_machine_is_compatible("qcom,canoep");
+	if (pcie_sm_bind_first || !count)
+		return;
+
+	/* Retain the early CXPC override on other Qualcomm hosts. */
+	for_each_compatible_node(np, NULL, "qcom,pci-msm")
+		if (of_device_is_available(np))
+			break;
+	if (!np)
+		return;
+	of_node_put(np);
+	if (msm_pcie_sm_extent(pcie_sm_regs, count, &size) ||
+	    msm_pcie_map_sm_override((u32)pcie_sm_regs[PCIE_SM_BASE], size))
+		return;
+
+	for (i = 0; i < pcie_sm_regs[PCIE_SM_NUM_INSTANCES]; i++) {
+		msm_pcie_write_sm_override(i);
+		set_bit(i, &pcie_sm_active);
+	}
 }
 
 /*
@@ -11249,41 +11275,31 @@ static int __init pcie_init(void)
 
 	ret = platform_driver_register(&msm_pcie_msi_driver);
 	if (ret)
-		pr_debug("pcie:%s msi driver registration failed\n", __func__);
+		goto err_workqueue;
 
 	ret = platform_driver_register(&msm_pcie_driver);
-	if (ret) {
-		pr_err("pcie:%s platform_driver_register failed: %d\n", __func__, ret);
-		destroy_workqueue(mpcie_wq);
-		goto err_unregister_pci;
-	}
+	if (!ret)
+		return 0;
 
-	return ret;
-
+	platform_driver_unregister(&msm_pcie_msi_driver);
+err_workqueue:
+	destroy_workqueue(mpcie_wq);
 err_unregister_pci:
 	pci_unregister_driver(&msm_pci_driver);
 err_unregister_syscore:
 	msm_pcie_sm_override_exit();
+	msm_pcie_debugfs_exit();
 	return ret;
 }
 
 static void __exit pcie_exit(void)
 {
-	int i;
-
-	pr_info("PCIe: %s\n", __func__);
-
-	if (mpcie_wq)
-		destroy_workqueue(mpcie_wq);
-
-	msm_pcie_sm_override_exit();
-
 	platform_driver_unregister(&msm_pcie_driver);
-
+	platform_driver_unregister(&msm_pcie_msi_driver);
+	pci_unregister_driver(&msm_pci_driver);
+	destroy_workqueue(mpcie_wq);
+	msm_pcie_sm_override_exit();
 	msm_pcie_debugfs_exit();
-
-	for (i = 0; i < MAX_RC_NUM; i++)
-		msm_pcie_sysfs_exit(msm_pcie_dev[i]);
 }
 
 subsys_initcall_sync(pcie_init);

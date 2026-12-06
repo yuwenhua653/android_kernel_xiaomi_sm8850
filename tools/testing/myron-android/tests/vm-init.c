@@ -22,6 +22,15 @@ void *memset(void *to, int byte, word n)
 	for (word i = 0; i < n; i++) dest[i] = byte;
 	return to;
 }
+static int same_name(const char *a, const char *b)
+{
+	while (*a && *a == *b) {
+		a++;
+		b++;
+	}
+	return *a == *b;
+}
+
 static long uart;
 static void say(const char *s)
 {
@@ -246,11 +255,26 @@ void _start(void)
 		line[len] = 0;
 		fd = op(line,0); require(fd,line);
 		const char *opts = "";
-		const char *machine = "machine_dlkm.ko";
-		unsigned i = 0;
-		while (line[prefix+i] && line[prefix+i] == machine[i]) i++;
-		if (!line[prefix+i] && !machine[i])
+		char pcie_options[128];
+
+		if (same_name(line + prefix, "machine_dlkm.ko"))
 			opts = "myron_tfa_links=1";
+		if (same_name(line + prefix, "pci_msm_drv.ko")) {
+			long config = op("/pcie.options", 0);
+
+			if (config >= 0) {
+				long size = call(63, config, (word)pcie_options,
+						 sizeof(pcie_options) - 1, 0, 0);
+				closefd(config);
+				require(size > 0 && size < sizeof(pcie_options) - 1 ? 0 : -22,
+					"PCIe board option size");
+				pcie_options[size] = 0;
+				opts = pcie_options;
+				say("MYRON_VM_PCIE_BOOT_OPTION "); say(opts); say("\n");
+			} else {
+				require(config == -2 ? 0 : config, "PCIe board option lookup");
+			}
+		}
 		require(call(273,fd,(word)opts,0,0,0), line); closefd(fd);
 		/* One printk record keeps asynchronous driver messages out of this name. */
 		char record[sizeof(line) + sizeof("<5>PASS module ")] = "<5>PASS module ";
@@ -274,6 +298,13 @@ void _start(void)
 		say("MYRON_PEACH_NO_ENDPOINT_OK\n");
 	}
 #ifdef MYRON_QEMU_FIXTURES
+	fd = op("/pcie-test.ko", 0);
+	if (fd >= 0) {
+		require(call(273, fd, (word)"", 0, 0, 0), "PCIe consumer and Root Port checks");
+		closefd(fd);
+	} else {
+		require(fd == -2 ? 0 : fd, "PCIe fixture lookup");
+	}
 	validate_events();
 	fd = op("/gauge-test.ko", 0); require(fd, "gauge fixture");
 	require(call(273,fd,(word)"",0,0,0), "gauge data and transport checks");

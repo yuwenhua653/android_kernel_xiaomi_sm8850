@@ -14,6 +14,7 @@ def cells(b):
 
 def board(blob):
     tree = nodes(blob)
+    assert {"qcom,canoe", "qcom,canoep"}.intersection(strings(tree["/"]["compatible"]))
     refs = {cells(p["phandle"])[0]: (n, p) for n, p in tree.items() if "phandle" in p}
     def with_compat(name):
         return [(n, p) for n, p in tree.items() if name in strings(p.get("compatible", b""))]
@@ -21,7 +22,22 @@ def board(blob):
         (item,) = with_compat(name)
         return item
     _, pci = one("qcom,pci-msm")
-    assert "pcie_sm" in strings(pci["reg-names"])
+    assert cells(pci["cell-index"]) == (0,) and cells(pci["qcom,boot-option"]) == (1,)
+    names = strings(pci["reg-names"])
+    index = names.index("pcie_sm") * 4
+    hi, base, size_hi, size = cells(pci["reg"])[index:index + 4]
+    bootargs, = strings(tree["/chosen"]["bootargs"])
+    args, = [arg.partition("=")[2] for arg in bootargs.split() if arg.startswith("pci-msm-drv.pcie_sm_regs=")]
+    sm_base, ctrl, mask, stride, count = [int(v, 0) for v in args.split(",")]
+    assert (hi, size_hi, base, size) == (0, 0, sm_base, 0x7000)
+    assert (ctrl, mask, stride, count) == (0x1040, 0x1048, 0x3000, 1)
+    assert mask + (count - 1) * stride + 4 <= size
+    branch, = cells(pci["qcom,pcie-sm-branch-offset"])
+    start, = cells(pci["qcom,pcie-sm-start-offset"])
+    assert (branch, start) == (0x1000, 0x1090)
+    assert len(pci["qcom,pcie-sm-seq"]) == 13 * 4 <= branch
+    assert len(pci["qcom,pcie-sm-branch-seq"]) == 7 * 4 <= ctrl - branch
+    assert start + 4 <= size
     assert cells(pci["qcom,pcie-clkreq-pin"]) == (103,)
     assert "qcom,canoe-tlmm" in strings(refs[cells(pci["wake-gpio"])[0]][1]["compatible"])
     for key, target in [("msi-map","arm,gic-v3-its"), ("iommu-map","arm,mmu-500")]:

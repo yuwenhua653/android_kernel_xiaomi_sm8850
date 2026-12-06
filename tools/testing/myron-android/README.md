@@ -2,6 +2,8 @@
 
 The two companion repositories use the `myron-6.18` branch. The hardware profile targets the AOSP vendor stack for SM8850/Canoe. The last phone-tested baseline paired the v29 `#29` kernel with the [v30 profile](profiles/v30/vendor_dlkm). It displayed the desktop and battery level, stayed on for two minutes, and woke after about 40 seconds with the display off.
 
+On the K90 Pro Max, the v32 package stayed on the text console and ADB did not appear. The last active driver on the handset is unknown. The PCIe changes after v32 have been tested offline. The v32 ZIP contains the matched v30 rollback images in `restore/`.
+
 ## Hardware profile
 
 The [v32 profile](profiles/hardware/vendor_dlkm) enables the real audio HAL and the three TFA98xx speaker links. Its module load list includes all 27 v30 modules and their rebuilt dependencies. The resulting 81-module image includes the Peach CNSS/qcacld station driver, IPA/RMNET, the modem and ADSP transports, and the Canoe machine and codec drivers. Keep both images from one build together. Wi-Fi association, SIM registration/mobile data, and actual speaker output still require a phone.
@@ -20,7 +22,7 @@ export RUSTC_BOOTSTRAP=1 KBUILD_BUILD_VERSION=32
 bash tools/testing/myron-android/build-verified.sh
 ```
 
-The script builds the kernel and complete external modules with modpost, checks the final config, and runs the host driver regressions and a signed-module QEMU guest. The guest checks signature enforcement, the QRTR socket, shared memory, touch input, fuel gauge loss and recovery, and WLAN probing with no endpoint. It resolves the dependencies of the module roots in `tests/vm-hardware-modules.txt`.
+The script builds the kernel and complete external modules with modpost, checks the final config, and runs the host driver regressions and a signed-module QEMU guest. The guest checks signature enforcement, the QRTR socket, shared memory, touch input, fuel gauge loss and recovery, and WLAN probing with no endpoint. It also checks the client API before the Qualcomm PCIe controller is ready and the handling of an unrelated PCIe Root Port. It resolves the dependencies of the module roots in `tests/vm-hardware-modules.txt`. The host test runs the driver's CESTA initialization against a register write recorder with the Canoe sequencer program, tests missing suppliers and checks resume. Physical PCIe link training and the Android boot sequence require the handset.
 
 ## Verify the images and firmware
 
@@ -28,10 +30,15 @@ To repeat the module test on the release bytes, extract the arm64 Image from And
 
 ```sh
 d=tools/testing/myron-android/tests
+python3 "$d/check_boards.py" /path/to/vendor_boot.img /path/to/dtbo.img "$d/known-boards.json" --keep-merged /path/to/merged/boards
+python3 "$d/run.py" "$PWD" "$MODULES_DIR" --boot-dtb /path/to/merged/boards/0.dtb
 python3 "$d/test_vm.py" --out "$OUT_DIR/kernel" --ext "$OUT_DIR/external" \
     --fixtures "$OUT_DIR/vm-fixtures" --modules "$d/vm-hardware-modules.txt" \
-    --image /path/to/extracted/Image --signed-dir /path/to/extracted/lib/modules --log "$OUT_DIR/qemu-images.log"
-python3 "$d/check_boards.py" /path/to/vendor_boot.img /path/to/dtbo.img "$d/known-boards.json" --keep-merged /path/to/merged/boards
+    --image /path/to/extracted/Image --signed-dir /path/to/extracted/lib/modules \
+    --boot-dtb /path/to/merged/boards/0.dtb --log "$OUT_DIR/qemu-images.log"
+python3 "$d/test_boot_groups.py" --out "$OUT_DIR/kernel" --ext "$OUT_DIR/external" \
+    --image /path/to/extracted/Image --signed-dir /path/to/extracted/lib/modules \
+    --fixtures "$OUT_DIR/vm-fixtures" --boot-dtb /path/to/merged/boards/0.dtb --log-dir "$OUT_DIR/boot-groups"
 python3 "$d/check_hardware.py" /path/to/merged/boards --firmware /path/to/firmware \
     --tfa /path/to/tfa98xx.cnt --rmt-storage /path/to/rmt_storage --pm-service /path/to/pm-service \
     --options tools/testing/myron-android/profiles/hardware/vendor_dlkm/lib/modules/modules.options
@@ -39,3 +46,5 @@ python3 "$d/test_mdt_firmware.py" "$PWD" /path/to/merged/boards/0.dtb /path/to/f
 ```
 
 The board directory holds all eight numbered merged DTBs. The firmware directory combines the matching ROM's modem and modemfirmware image directories. The checks verify board hashes and suppliers, the Peach P11U board file, IPA 5.5 firmware, TFA container and the userspace device interfaces. The real MDT loader runs against split ADSP and modem images with a mock secure monitor. On-device authentication and radio or audio behavior require the actual hardware.
+
+The group test boots four guests on the same Image. Each includes the v30 module names rebuilt for the current kernel. The WLAN group pulls in IPA through qcacld. The modem and audio groups share the PAS driver. The test verifies that the union covers the signed image and keeps the original load order for each subset.
