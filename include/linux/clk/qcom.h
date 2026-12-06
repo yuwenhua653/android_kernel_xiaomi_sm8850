@@ -21,6 +21,11 @@ enum branch_mem_flags {
 };
 
 int qcom_clk_set_flags(struct clk *clk, unsigned long flags);
+int qcom_camcc_set_bw(struct clk *clk, enum crm_drv_type type, u32 client,
+		      u32 node, u32 state, unsigned long ab, unsigned long ib);
+int qcom_clk_get_voltage(struct clk *clk, unsigned long rate);
+int qcom_clk_crm_set_rate(struct clk *clk, enum crm_drv_type type, u32 client,
+			  u32 state, unsigned long rate);
 int qcom_clk_crmb_set_rate(struct clk *clk,
 			   enum crm_drv_type client_type, u32 client_idx,
 			   u32 nd_idx, u32 pwr_st, u32 ab_rate, u32 ib_rate);

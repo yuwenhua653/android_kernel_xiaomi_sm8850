@@ -4,8 +4,10 @@
  */
 
 #include <linux/error-injection.h>
+#include <linux/mm.h>
 
 #include "rsc_mgr.h"
+#include <linux/gunyah_msgq.h>
 
 /* Message IDs: Memory Management */
 #define GUNYAH_RM_RPC_MEM_LEND 0x51000012
@@ -728,3 +730,100 @@ int gunyah_rm_get_log(struct gunyah_rm *rm, u16 log_id, u64 *addr, u64 *size)
 
 	return ret;
 }
+
+/* Host capabilities associated with the peer VM are allocated by RM at
+ * startup. A capability from a previous VM instance must not be reused.
+ */
+int gunyah_rm_get_msgq_pair(u16 vmid, u32 label, struct gunyah_msgq_pair *pair)
+{
+	struct gunyah_rm *rm = gunyah_rm_default();
+	struct gunyah_rm_hyp_resources *resources;
+	unsigned int seen = 0, i;
+	int ret;
+
+	if (!rm)
+		return -ENODEV;
+	ret = gunyah_rm_get_hyp_resources(rm, vmid, &resources);
+	if (ret)
+		return ret;
+	for (i = 0; i < le32_to_cpu(resources->n_entries); i++) {
+		const struct gunyah_rm_hyp_resource *e = &resources->entries[i];
+		unsigned int bit;
+
+		if (le32_to_cpu(e->resource_label) != label)
+			continue;
+		if (e->type == GUNYAH_RESOURCE_TYPE_MSGQ_TX)
+			bit = BIT(0);
+		else if (e->type == GUNYAH_RESOURCE_TYPE_MSGQ_RX)
+			bit = BIT(1);
+		else
+			continue;
+		if (seen & bit) {
+			ret = -EEXIST;
+			goto out;
+		}
+		seen |= bit;
+		if (bit == BIT(0))
+			pair->tx = le64_to_cpu(e->cap_id);
+		else
+			pair->rx = le64_to_cpu(e->cap_id);
+	}
+	ret = seen == (BIT(0) | BIT(1)) ? 0 : -ENXIO;
+out:
+	kfree(resources);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(gunyah_rm_get_msgq_pair);
+
+int gunyah_rm_lend_range(phys_addr_t phys, size_t size,
+			 const struct gunyah_rm_mem_acl_entry *entries,
+			 unsigned int count, u32 *handle, bool *uncertain)
+{
+	u8 request[sizeof(struct gunyah_rm_mem_share_req_header) +
+		   sizeof(struct gunyah_rm_mem_share_req_acl_section) + 2 * sizeof(*entries) +
+		   sizeof(struct gunyah_rm_mem_share_req_mem_section) +
+		   sizeof(struct gunyah_rm_mem_entry) + sizeof(u32)] = {};
+	struct gunyah_rm_mem_share_req_header *hdr = (void *)request;
+	struct gunyah_rm_mem_share_req_acl_section *acl = (void *)(hdr + 1);
+	struct gunyah_rm_mem_share_req_mem_section *mem;
+	struct gunyah_rm *rm = gunyah_rm_default();
+	__le32 *resp __free(kfree) = NULL;
+	size_t resp_size = 0, req_size;
+	int ret;
+
+	*uncertain = false;
+	if (!rm)
+		return -ENODEV;
+	if (!entries || !count || count > 2 || !size || !PAGE_ALIGNED(phys) ||
+	    !PAGE_ALIGNED(size) || phys + size < phys)
+		return -EINVAL;
+	hdr->mem_type = GUNYAH_RM_MEM_TYPE_NORMAL;
+	acl->n_entries = cpu_to_le16(count);
+	memcpy(acl->entries, entries, count * sizeof(*entries));
+	mem = (void *)&acl->entries[count];
+	mem->n_entries = cpu_to_le16(1);
+	mem->entries[0].phys_addr = cpu_to_le64(phys);
+	mem->entries[0].size = cpu_to_le64(size);
+	req_size = (u8 *)&mem->entries[1] - request + sizeof(u32);
+	ret = gunyah_rm_call_checked(rm, GUNYAH_RM_RPC_MEM_LEND, request, req_size,
+				     (void **)&resp, &resp_size, uncertain);
+	if (ret)
+		return ret;
+	if (resp_size != sizeof(*resp) || !resp || le32_to_cpu(*resp) == U32_MAX) {
+		*uncertain = true;
+		return -EBADMSG;
+	}
+	*handle = le32_to_cpu(*resp);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(gunyah_rm_lend_range);
+
+int gunyah_rm_reclaim_range(u32 handle)
+{
+	struct gunyah_rm *rm = gunyah_rm_default();
+	struct gunyah_rm_mem_release_req req = { .mem_handle = cpu_to_le32(handle) };
+
+	return rm ? gunyah_rm_call(rm, GUNYAH_RM_RPC_MEM_RECLAIM, &req, sizeof(req),
+				   NULL, NULL) : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(gunyah_rm_reclaim_range);

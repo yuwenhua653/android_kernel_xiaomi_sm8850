@@ -14,6 +14,10 @@
 #define GUNYAH_MEM_HANDLE_INVAL U32_MAX
 
 struct gunyah_rm;
+struct gunyah_rm *gunyah_rm_default(void);
+int gunyah_rm_call_checked(struct gunyah_rm *rm, u32 message_id, const void *req_buf,
+			   size_t req_buf_size, void **resp_buf, size_t *resp_buf_size,
+			   bool *uncertain);
 
 int gunyah_rm_notifier_register(struct gunyah_rm *rm,
 				struct notifier_block *nb);

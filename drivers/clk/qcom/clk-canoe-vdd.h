@@ -11,6 +11,7 @@
 enum canoe_rail_id {
 	CANOE_CX,
 	CANOE_MX,
+	CANOE_MXC,
 	CANOE_NUM_RAILS,
 };
 
@@ -40,6 +41,7 @@ struct canoe_vdd_clock {
 struct canoe_supplies {
 	const char *names[CANOE_NUM_RAILS];
 	unsigned int handoff_level;
+	unsigned int handoff_rail[CANOE_NUM_RAILS];
 	struct clk_regmap **clks;
 	size_t nclks;
 	struct canoe_vdd_clock *votes;
@@ -128,7 +130,7 @@ static int canoe_apply_votes(void)
 		if (!canoe_supplies.names[id])
 			continue;
 		if (canoe_handoff)
-			wanted[id] = canoe_supplies.handoff_level;
+			wanted[id] = canoe_supplies.handoff_rail[id] ?: canoe_supplies.handoff_level;
 		for (i = 0; i < canoe_supplies.nvotes; i++)
 			if (canoe_supplies.votes[i].rails & BIT(id))
 				wanted[id] = max(wanted[id], canoe_supplies.votes[i].level);

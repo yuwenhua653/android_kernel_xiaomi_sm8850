@@ -36,6 +36,7 @@
 #include <linux/qcom-smmu-context.h>
 #include <linux/slab.h>
 #include <linux/string_choices.h>
+#include <linux/qcom-iommu-util.h>
 
 #include <linux/fsl/mc.h>
 
@@ -455,6 +456,34 @@ static const struct iommu_flush_ops arm_smmu_s2_tlb_ops_v1 = {
 	.tlb_add_page	= arm_smmu_tlb_add_page_s2_v1,
 };
 
+
+int qcom_iommu_get_fault_ids(struct iommu_domain *domain,
+			     struct qcom_iommu_fault_ids *ids)
+{
+	struct arm_smmu_domain *d;
+	struct arm_smmu_device *smmu;
+	u32 syndrome;
+	int bank;
+
+	if (!domain || !ids)
+		return -EINVAL;
+	if (domain->ops != arm_smmu_ops.default_domain_ops)
+		return -EOPNOTSUPP;
+	d = to_smmu_domain(domain);
+	smmu = d->smmu;
+	if (!smmu || (!of_device_is_compatible(smmu->dev->of_node, "qcom,kaanapali-smmu-500") &&
+		      !of_device_is_compatible(smmu->dev->of_node, "qcom,qsmmu-v500")))
+		return -EOPNOTSUPP;
+	bank = d->cfg.cbndx;
+	if (!(arm_smmu_cb_read(smmu, bank, ARM_SMMU_CB_FSR) & ARM_SMMU_CB_FSR_FAULT))
+		return -ENODATA;
+	syndrome = arm_smmu_cb_read(smmu, bank, ARM_SMMU_CB_FSYNR1);
+	ids->bid = FIELD_GET(GENMASK(15, 13), syndrome);
+	ids->pid = FIELD_GET(GENMASK(12, 8), syndrome);
+	ids->mid = FIELD_GET(GENMASK(7, 0), syndrome);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_iommu_get_fault_ids);
 
 void arm_smmu_read_context_fault_info(struct arm_smmu_device *smmu, int idx,
 				      struct arm_smmu_context_fault_info *cfi)

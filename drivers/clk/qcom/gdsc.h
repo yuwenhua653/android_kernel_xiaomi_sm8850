@@ -11,6 +11,7 @@
 
 struct regmap;
 struct regulator;
+struct icc_path;
 struct reset_controller_dev;
 
 /**
@@ -75,6 +76,8 @@ struct gdsc {
 
 	const char 			*supply;
 	struct regulator		*rsupply;
+	const char			*path_name;
+	struct icc_path			*path;
 };
 
 struct gdsc_desc {

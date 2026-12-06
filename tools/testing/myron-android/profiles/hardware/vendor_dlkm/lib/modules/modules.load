@@ -86,3 +86,7 @@ btpower
 cambistmclkcc_canoe
 msm_hw_fence
 synx_driver
+camcc_canoe
+msm_mmrm
+smmu_proxy_dlkm
+camera

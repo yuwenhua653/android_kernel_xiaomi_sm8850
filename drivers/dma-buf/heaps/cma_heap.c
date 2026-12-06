@@ -23,6 +23,7 @@
 #include <linux/firmware/qcom/qcom_scm.h>
 #include <linux/firmware/qcom/qcom_tzmem.h>
 #include <linux/firmware/qcom/qtee_heap.h>
+#include <linux/firmware/qcom/camera-dmabuf.h>
 #include <linux/io.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -35,6 +36,7 @@
 struct cma_heap {
 	struct dma_heap *heap;
 	struct cma *cma;
+	unsigned int max_align;
 	bool qtee;
 };
 
@@ -298,6 +300,34 @@ static const struct dma_buf_ops cma_heap_buf_ops = {
 };
 
 #ifdef CONFIG_QCOM_CANOE_SMCINVOKE
+/* CSF 2.5 lends entire 2 MiB-aligned ranges to the trusted camera VM. */
+struct page *qcom_camera_alloc_pages(size_t len)
+{
+	struct cma *area = dev_get_cma_area(NULL);
+	struct page *page;
+
+	if (!area || !len || !IS_ALIGNED(len, SZ_2M))
+		return NULL;
+	page = cma_alloc(area, len >> PAGE_SHIFT, get_order(SZ_2M), true);
+	if (page) {
+		memzero_explicit(page_address(page), len);
+		arch_dma_prep_coherent(page, len);
+	}
+	return page;
+}
+EXPORT_SYMBOL_GPL(qcom_camera_alloc_pages);
+
+/* Called only after both RM and the secure monitor return host ownership. */
+void qcom_camera_free_pages(struct page *page, size_t len)
+{
+	arch_sync_dma_for_cpu(page_to_phys(page), len, DMA_FROM_DEVICE);
+	mb();
+	memzero_explicit(page_address(page), len);
+	arch_dma_prep_coherent(page, len);
+	cma_release(dev_get_cma_area(NULL), page, len >> PAGE_SHIFT);
+}
+EXPORT_SYMBOL_GPL(qcom_camera_free_pages);
+
 int qcom_qtee_heap_share(struct dma_buf *dmabuf, phys_addr_t *phys)
 {
 	struct cma_heap_buffer *buffer;
@@ -370,8 +400,7 @@ static struct dma_buf *cma_heap_allocate(struct dma_heap *heap,
 	mutex_init(&buffer->lock);
 	buffer->len = size;
 
-	if (align > CONFIG_CMA_ALIGNMENT)
-		align = CONFIG_CMA_ALIGNMENT;
+	align = min_t(unsigned long, align, cma_heap->max_align);
 
 	cma_pages = cma_alloc(cma_heap->cma, pagecount, align, false);
 	if (!cma_pages)
@@ -440,7 +469,8 @@ static const struct dma_heap_ops cma_heap_ops = {
 	.allocate = cma_heap_allocate,
 };
 
-static int __init __add_cma_heap(struct cma *cma, const char *name, bool qtee)
+static int __init __add_cma_heap(struct cma *cma, const char *name, bool qtee,
+				unsigned int max_align)
 {
 	struct dma_heap_export_info exp_info;
 	struct cma_heap *cma_heap;
@@ -450,6 +480,7 @@ static int __init __add_cma_heap(struct cma *cma, const char *name, bool qtee)
 		return -ENOMEM;
 	cma_heap->cma = cma;
 	cma_heap->qtee = qtee;
+	cma_heap->max_align = max_align;
 
 	exp_info.name = name;
 	exp_info.ops = &cma_heap_ops;
@@ -472,7 +503,7 @@ static int __init match_cma_area(struct cma *cma, void *area)
 	return cma == area;
 }
 
-static void __init add_qtee_cma_heaps(void)
+static void __init add_canoe_cma_heaps(void)
 {
 	struct device_node *parent;
 
@@ -485,20 +516,28 @@ static void __init add_qtee_cma_heaps(void)
 		struct device_node *pool;
 		struct reserved_mem *mem = NULL;
 		const char *name;
-		u32 type;
+		u32 type, align = CONFIG_CMA_ALIGNMENT;
+		bool qtee;
 		int ret = -ENODEV;
 
 		if (of_property_read_string(node, "qcom,dma-heap-name", &name) ||
-		    (strcmp(name, "qcom,qseecom") && strcmp(name, "qcom,qseecom-ta")) ||
 		    of_property_read_u32(node, "qcom,dma-heap-type", &type) || type != 2)
 			continue;
+		qtee = !strcmp(name, "qcom,qseecom") || !strcmp(name, "qcom,qseecom-ta");
+		if (!qtee && strcmp(name, "qcom,display"))
+			continue;
+		of_property_read_u32(node, "qcom,max-align", &align);
+		if (align >= BITS_PER_LONG - PAGE_SHIFT) {
+			pr_err("invalid CMA alignment order %u for %s\n", align, name);
+			continue;
+		}
 		pool = of_parse_phandle(node, "memory-region", 0);
 		if (pool && of_device_is_compatible(pool, "shared-dma-pool") &&
 		    of_property_read_bool(pool, "reusable") &&
 		    !of_property_read_bool(pool, "no-map"))
 			mem = of_reserved_mem_lookup(pool);
 		if (mem && mem->priv && cma_for_each_area(match_cma_area, mem->priv))
-			ret = __add_cma_heap(mem->priv, name, true);
+			ret = __add_cma_heap(mem->priv, name, qtee, align);
 		of_node_put(pool);
 		if (ret)
 			pr_err("could not register %s: %d\n", name, ret);
@@ -514,12 +553,12 @@ static int __init add_default_cma_heap(void)
 	int ret;
 
 #ifdef CONFIG_QCOM_CANOE_SMCINVOKE
-	add_qtee_cma_heaps();
+	add_canoe_cma_heaps();
 #endif
 	if (!default_cma)
 		return 0;
 
-	ret = __add_cma_heap(default_cma, DEFAULT_CMA_NAME, false);
+	ret = __add_cma_heap(default_cma, DEFAULT_CMA_NAME, false, CONFIG_CMA_ALIGNMENT);
 	if (ret)
 		return ret;
 
@@ -530,7 +569,7 @@ static int __init add_default_cma_heap(void)
 			return 0;
 		}
 
-		ret = __add_cma_heap(default_cma, legacy_cma_name, false);
+		ret = __add_cma_heap(default_cma, legacy_cma_name, false, CONFIG_CMA_ALIGNMENT);
 		if (ret)
 			pr_warn("failed to add legacy heap: %pe\n",
 				ERR_PTR(ret));

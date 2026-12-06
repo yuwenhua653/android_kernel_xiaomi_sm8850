@@ -94,6 +94,19 @@ def board(blob):
     assert all(f"qcom,hw-fence-client-type-{client}" in fence for client in ("ife0", "ipe"))
     assert "qcom,canoe-mmrm" in strings(one("qcom,msm-mmrm")[1]["compatible"])
     one("smmu-proxy-sender")
+    loaders = {strings(n["qcom,firmware-name"])[0]: cells(n["qcom,vmid"])[0]
+               for _, n in with_compat("qcom,gh-secure-vm-loader")}
+    assert loaders == {"trustedvm": 45, "oemvm": 49}
+    secure_cb = tree["/soc/qcom,cam_smmu/msm_cam_smmu_secure"]
+    assert cells(secure_cb["qti,smmu-proxy-cb-id"]) == (0,)
+    apps, _ = one("qcom,kaanapali-smmu-500")
+    assert apps.endswith("apps-smmu@15000000")
+    cma = tree["/reserved-memory/linux,cma"]
+    assert "linux,cma-default" in cma and "reusable" in cma
+    display_heap = tree["/soc/qcom,dma-heaps/qcom,display"]
+    pool_path, pool = refs[cells(display_heap["memory-region"])[0]]
+    assert pool_path.endswith("/non_secure_display_region") and "reusable" in pool
+    assert cells(display_heap["qcom,max-align"]) == (9,)
     _, cache = one("qcom,canoe-llcc")
     assert strings(cache["reg-names"]) == [
         "llcc0_base", "llcc1_base", "llcc2_base", "llcc3_base",
@@ -193,12 +206,42 @@ def runtime(dirs, tfa, rmt_storage, pm_service, options):
         assert (dirs/name).stat().st_size > 4096, name
     print("PASS P11U board data, Peach firmware, IPA 5.5 firmware, TFA container and userspace interfaces")
 
+def bluetooth_firmware(directory):
+    # POCO F8 Ultra and K90 Pro Max use Brahma WCN7860 with the b3e board NVM.
+    # These hashes identify our OS4.0.0.15.XPMCNXM test inputs.
+    files = {
+        "brhbtfw20.tlv": (1, "11f144d5bd80f8f61efaefbef6331faded0b97b7ffe1e2a5f529e07797af56b6"),
+        "brhbtnv20.b3e": (2, "39be94062b4264585d66800df10716176d621f223ab90f0b1256b6415222c497"),
+    }
+    for name, (expected_type, digest) in files.items():
+        data = (directory / name).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == digest, name + ": stock file mismatch"
+        header, = struct.unpack_from("<I", data)
+        assert header & 255 == expected_type and header >> 8 == len(data) - 4, name
+        if expected_type == 1:
+            total, patch = struct.unpack_from("<II", data, 4)
+            product, rom = struct.unpack_from("<HH", data, 16)
+            assert 0 < patch <= total <= len(data) - 4 and (product, rom) == (0x21, 0x200)
+        else:
+            tags = {}
+            offset = 4
+            while offset < len(data):
+                tag, size, _, _ = struct.unpack_from("<HHII", data, offset)
+                offset += 12
+                assert size <= len(data) - offset and tag not in tags
+                tags[tag] = data[offset:offset + size]
+                offset += size
+            assert tags[1].startswith(b"BTFW.BRAHMA.2.0.") and {2, 17, 27} <= tags.keys()
+            print(f"PASS WCN7860 stock Bluetooth patch and b3e NVM, {len(tags)} tags")
+
+
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boards",type=Path)
     parser.add_argument("--firmware",type=Path,help="Merged image/ contents of modem and modemfirmware")
     for opt in ("tfa","rmt-storage","pm-service","options"):
         parser.add_argument("--"+opt,type=Path)
+    parser.add_argument("--bluetooth", type=Path, help="image directory from the stock Bluetooth partition")
     a=parser.parse_args()
     known=json.loads(Path(__file__).with_name("known-boards.json").read_text())["boards"]
     resources=[]
@@ -208,6 +251,8 @@ def main():
         resources.append(board(blob))
     assert len(resources) == 8
     print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
+    if a.bluetooth:
+        bluetooth_firmware(a.bluetooth)
     if a.firmware:
         for name in resources[0]:
             for region in sorted({board_regions[name] for board_regions in resources}):
