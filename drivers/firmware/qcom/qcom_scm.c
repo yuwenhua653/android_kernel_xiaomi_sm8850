@@ -51,6 +51,12 @@ struct qcom_scm {
 	u64 dload_mode_addr;
 
 	struct qcom_tzmem_pool *mempool;
+
+	/* Dedicated coherent memory, outside TZMem/SHM bridges. */
+	struct mutex zap_lock;
+	void *zap_buf;
+	dma_addr_t zap_dma;
+	bool zap_try_dynamic;
 };
 
 struct qcom_scm_current_perm_info {
@@ -588,7 +594,12 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
 		.args[0] = peripheral,
 		.owner = ARM_SMCCC_OWNER_SIP,
 	};
-	struct qcom_scm_res res;
+	struct qcom_scm_res res = {};
+	const bool zap = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+			 peripheral == 13 && !ctx;
+	const char *stage = "alloc";
+	bool reserved = false;
+	int result;
 
 	/*
 	 * During the scm call memory protection will be enabled for the meta
@@ -602,23 +613,49 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
 	 * If we pass a buffer that is already part of an SHM Bridge to this
 	 * call, it will fail.
 	 */
-	mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys,
-				       GFP_KERNEL);
-	if (!mdata_buf)
-		return -ENOMEM;
+	if (zap)
+		mutex_lock(&__scm->zap_lock);
+
+	/* KGSL's qcom_mdt_load() does not request a long-lived context.
+	 * For PAS 13 reserve one coherent buffer while low memory is still
+	 * available. Keep all other callers, including ctx users, unchanged.
+	 * If PAS itself returned an allocation error, let KGSL's existing
+	 * bounded retry try an ordinary allocation and alternate back.
+	 */
+	mdata_buf = NULL;
+	if (zap && __scm->zap_buf && size <= SZ_64K) {
+		if (__scm->zap_try_dynamic)
+			mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys,
+						       GFP_KERNEL | __GFP_NOWARN);
+		if (!mdata_buf) {
+			mdata_buf = __scm->zap_buf;
+			mdata_phys = __scm->zap_dma;
+			reserved = true;
+			memset(mdata_buf, 0, SZ_64K);
+		}
+	} else {
+		mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys, GFP_KERNEL);
+	}
+	if (!mdata_buf) {
+		ret = -ENOMEM;
+		goto report;
+	}
 
 	memcpy(mdata_buf, metadata, size);
 
+	stage = "clk";
 	ret = qcom_scm_clk_enable();
 	if (ret)
 		goto out;
 
+	stage = "bw";
 	ret = qcom_scm_bw_enable();
 	if (ret)
 		goto disable_clk;
 
 	desc.args[1] = mdata_phys;
 
+	stage = "pas";
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
 	qcom_scm_bw_disable();
 
@@ -626,6 +663,8 @@ disable_clk:
 	qcom_scm_clk_disable();
 
 out:
+	if (reserved)
+		goto report;
 	if (ret < 0 || !ctx) {
 		dma_free_coherent(__scm->dev, size, mdata_buf, mdata_phys);
 	} else if (ctx) {
@@ -634,7 +673,16 @@ out:
 		ctx->size = size;
 	}
 
-	return ret ? : res.result[0];
+report:
+	result = ret ?: (int)res.result[0];
+	if (zap) {
+		__scm->zap_try_dynamic = reserved && result == -ENOMEM;
+		dev_info_ratelimited(__scm->dev,
+			"MYRON29 ZAP stage=%s bytes=%zu reserve=%d transport=%d pas=%d\n",
+			stage, size, reserved, ret, (int)res.result[0]);
+		mutex_unlock(&__scm->zap_lock);
+	}
+	return result;
 }
 EXPORT_SYMBOL_GPL(qcom_scm_pas_init_image);
 
@@ -2508,6 +2556,15 @@ static int qcom_scm_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return dev_err_probe(scm->dev, ret,
 					     "Failed to request qcom-scm irq\n");
+	}
+
+	mutex_init(&scm->zap_lock);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+	    of_machine_is_compatible("qcom,canoe")) {
+		scm->zap_buf = dmam_alloc_coherent(scm->dev, SZ_64K, &scm->zap_dma,
+						   GFP_KERNEL | __GFP_NOWARN);
+		dev_info(scm->dev, "MYRON29 GPU PAS coherent reserve=%u bytes\n",
+			 scm->zap_buf ? (unsigned int)SZ_64K : 0U);
 	}
 
 	/*

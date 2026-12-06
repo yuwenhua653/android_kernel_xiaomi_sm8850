@@ -5,6 +5,8 @@
 #include <linux/i2c.h>
 #include <linux/devm-helpers.h>
 #include <linux/module.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
@@ -116,7 +118,7 @@ static void bq_poll(struct work_struct *work)
 	mutex_lock(&b->lock);
 	if (!rc) {
 		if (!b->valid)
-			dev_info(&b->i2c->dev, "MYRON28 gauge valid soc=%d mV=%d dC=%d mA=%d\n",
+			dev_info(&b->i2c->dev, "MYRON29 gauge valid soc=%d mV=%d dC=%d mA=%d\n",
 				 s.soc, s.uv / 1000, s.temp, s.ua / 1000);
 		changed = !b->valid || memcmp(&s, &b->sample, sizeof(s));
 		b->errors = 0;
@@ -126,7 +128,7 @@ static void bq_poll(struct work_struct *work)
 		changed = b->valid;
 		b->valid = false;
 		if (b->errors < 5) {
-			dev_warn(&b->i2c->dev, "MYRON28 gauge unavailable rc=%d\n", rc);
+			dev_warn(&b->i2c->dev, "MYRON29 gauge unavailable rc=%d\n", rc);
 			b->errors++;
 		}
 		secs = 1U << b->errors;
@@ -137,10 +139,21 @@ static void bq_poll(struct work_struct *work)
 	queue_delayed_work(system_freezable_wq, &b->poll, secs * HZ);
 }
 
+static void bq_unregister(void *data)
+{
+	power_supply_unregister(data);
+}
+
+/* Android labels the original MCA battery path. Publishing under the I2C
+ * client produces generic sysfs files that the vendor health HAL can't read.
+ * Keep the I2C device in charge of poll cancellation and unregister.
+ */
 static int bq_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct power_supply_config cfg = { .fwnode = dev_fwnode(dev) };
+	struct power_supply_config cfg = {};
+	struct platform_device *business;
+	struct device_node *np;
 	struct myron_bq *b;
 	int rc;
 
@@ -152,10 +165,26 @@ static int bq_probe(struct i2c_client *client)
 		return -ENOMEM;
 	b->i2c = client;
 	mutex_init(&b->lock);
+	np = of_find_compatible_node(NULL, NULL, "mca,business_battery");
+	if (!np || !of_device_is_available(np)) {
+		of_node_put(np);
+		return dev_err_probe(dev, -ENODEV, "MYRON29 MCA battery node unavailable\n");
+	}
+	business = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!business)
+		return dev_err_probe(dev, -EPROBE_DEFER, "MYRON29 MCA battery parent\n");
+	cfg.fwnode = dev_fwnode(&business->dev);
 	cfg.drv_data = b;
-	b->psy = devm_power_supply_register(dev, &bq_desc, &cfg);
+	b->psy = power_supply_register(&business->dev, &bq_desc, &cfg);
+	dev_info(dev, "MYRON29 battery parent=%s rc=%d\n", dev_name(&business->dev),
+		 PTR_ERR_OR_ZERO(b->psy));
+	put_device(&business->dev);
 	if (IS_ERR(b->psy))
-		return dev_err_probe(dev, PTR_ERR(b->psy), "MYRON28 battery registration\n");
+		return dev_err_probe(dev, PTR_ERR(b->psy), "MYRON29 battery registration\n");
+	rc = devm_add_action_or_reset(dev, bq_unregister, b->psy);
+	if (rc)
+		return rc;
 	rc = devm_delayed_work_autocancel(dev, &b->poll, bq_poll);
 	if (rc)
 		return rc;
@@ -183,5 +212,5 @@ static struct i2c_driver myron_bq_driver = {
 };
 module_i2c_driver(myron_bq_driver);
 MODULE_DESCRIPTION("Read-only Myron BQ27Z561 measurements");
-MODULE_VERSION("myron-v28");
+MODULE_VERSION("myron-v29");
 MODULE_LICENSE("GPL");
