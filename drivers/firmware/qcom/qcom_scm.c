@@ -35,6 +35,13 @@
 
 static u32 download_mode;
 
+/* The DTB and firmware PAS contexts overlap until ADSP authentication. */
+struct myron_pas_slot {
+	void *buf;
+	dma_addr_t dma;
+	struct qcom_scm_pas_metadata *owner;
+};
+
 struct qcom_scm {
 	struct device *dev;
 	struct clk *core_clk;
@@ -57,6 +64,8 @@ struct qcom_scm {
 	void *zap_buf;
 	dma_addr_t zap_dma;
 	bool zap_try_dynamic;
+
+	struct myron_pas_slot adsp[2];
 };
 
 struct qcom_scm_current_perm_info {
@@ -597,6 +606,9 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
 	struct qcom_scm_res res = {};
 	const bool zap = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
 			 peripheral == 13 && !ctx;
+	const bool adsp = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+			  ctx && (peripheral == 1 || peripheral == 0x24);
+	struct myron_pas_slot *slot = NULL;
 	const char *stage = "alloc";
 	bool reserved = false;
 	int result;
@@ -618,12 +630,25 @@ int qcom_scm_pas_init_image(u32 peripheral, const void *metadata, size_t size,
 
 	/* KGSL's qcom_mdt_load() does not request a long-lived context.
 	 * For PAS 13 reserve one coherent buffer while low memory is still
-	 * available. Keep all other callers, including ctx users, unchanged.
+	 * available. ADSP also has separate reservations for both contexts.
 	 * If PAS itself returned an allocation error, let KGSL's existing
 	 * bounded retry try an ordinary allocation and alternate back.
 	 */
 	mdata_buf = NULL;
-	if (zap && __scm->zap_buf && size <= SZ_64K) {
+	if (adsp && ctx->ptr) {
+		ret = -EBUSY;
+		goto report;
+	}
+	if (adsp && size <= SZ_64K && __scm->adsp[peripheral == 0x24].buf) {
+		slot = &__scm->adsp[peripheral == 0x24];
+		if (cmpxchg(&slot->owner, NULL, ctx)) {
+			ret = -EBUSY;
+			goto report;
+		}
+		mdata_buf = slot->buf;
+		mdata_phys = slot->dma;
+		memset(mdata_buf, 0, SZ_64K);
+	} else if (zap && __scm->zap_buf && size <= SZ_64K) {
 		if (__scm->zap_try_dynamic)
 			mdata_buf = dma_alloc_coherent(__scm->dev, size, &mdata_phys,
 						       GFP_KERNEL | __GFP_NOWARN);
@@ -665,7 +690,9 @@ disable_clk:
 out:
 	if (reserved)
 		goto report;
-	if (ret < 0 || !ctx) {
+	if (slot && ret < 0) {
+		smp_store_release(&slot->owner, NULL);
+	} else if (ret < 0 || !ctx) {
 		dma_free_coherent(__scm->dev, size, mdata_buf, mdata_phys);
 	} else if (ctx) {
 		ctx->ptr = mdata_buf;
@@ -675,6 +702,10 @@ out:
 
 report:
 	result = ret ?: (int)res.result[0];
+	if (adsp)
+		dev_info_ratelimited(__scm->dev,
+			"MYRON31 ADSP id=%u stage=%s bytes=%zu reserve=%d transport=%d pas=%d\n",
+			peripheral, stage, size, !!slot, ret, (int)res.result[0]);
 	if (zap) {
 		__scm->zap_try_dynamic = reserved && result == -ENOMEM;
 		dev_info_ratelimited(__scm->dev,
@@ -692,9 +723,27 @@ EXPORT_SYMBOL_GPL(qcom_scm_pas_init_image);
  */
 void qcom_scm_pas_metadata_release(struct qcom_scm_pas_metadata *ctx)
 {
+	unsigned int i;
+
 	if (!ctx->ptr)
 		return;
 
+	/* Keep coherent slots allocated, but never lend them to another
+	 * request until the caller releases the corresponding context.
+	 */
+	for (i = 0; i < ARRAY_SIZE(__scm->adsp); i++) {
+		struct myron_pas_slot *slot = &__scm->adsp[i];
+
+		if (ctx->ptr == slot->buf) {
+			if (READ_ONCE(slot->owner) != ctx)
+				return;
+			ctx->ptr = NULL;
+			ctx->phys = 0;
+			ctx->size = 0;
+			smp_store_release(&slot->owner, NULL);
+			return;
+		}
+	}
 	dma_free_coherent(__scm->dev, ctx->size, ctx->ptr, ctx->phys);
 
 	ctx->ptr = NULL;
@@ -2561,10 +2610,20 @@ static int qcom_scm_probe(struct platform_device *pdev)
 	mutex_init(&scm->zap_lock);
 	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
 	    of_machine_is_compatible("qcom,canoe")) {
+		unsigned int i;
+
 		scm->zap_buf = dmam_alloc_coherent(scm->dev, SZ_64K, &scm->zap_dma,
 						   GFP_KERNEL | __GFP_NOWARN);
 		dev_info(scm->dev, "MYRON29 GPU PAS coherent reserve=%u bytes\n",
 			 scm->zap_buf ? (unsigned int)SZ_64K : 0U);
+		for (i = 0; i < ARRAY_SIZE(scm->adsp); i++) {
+			struct myron_pas_slot *slot = &scm->adsp[i];
+
+			slot->buf = dmam_alloc_coherent(scm->dev, SZ_64K, &slot->dma,
+							GFP_KERNEL | __GFP_NOWARN);
+		}
+		dev_info(scm->dev, "MYRON31 ADSP reserve image=%d dtb=%d\n",
+			 !!scm->adsp[0].buf, !!scm->adsp[1].buf);
 	}
 
 	/*

@@ -1630,6 +1630,7 @@ static const struct qcom_pas_data canoe_adsp = {
 	.load_state = "adsp", .ssr_name = "lpass", .sysmon_name = "adsp", .ssctl_id = 0x14,
 };
 
+#ifndef MYRON_PAS_ADSP_ONLY
 static const struct qcom_pas_data canoe_cdsp = {
 	.canoe_rails = 3, .boot_delay = 36,
 	.crash_reason_smem = 601, .smem_host_id = 5, .minidump_id = 7,
@@ -1646,11 +1647,14 @@ static const struct qcom_pas_data canoe_modem = {
 	.region_assign_idx = 3, .region_assign_count = 2,
 	.region_assign_vmid = QCOM_SCM_VMID_MSS_MSA,
 };
+#endif
 
 static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,canoe-adsp-pas", .data = &canoe_adsp },
+#ifndef MYRON_PAS_ADSP_ONLY
 	{ .compatible = "qcom,canoe-cdsp-pas", .data = &canoe_cdsp },
 	{ .compatible = "qcom,canoe-modem-pas", .data = &canoe_modem },
+#endif
 	{ .compatible = "qcom,milos-adsp-pas", .data = &sm8550_adsp_resource},
 	{ .compatible = "qcom,milos-cdsp-pas", .data = &milos_cdsp_resource},
 	{ .compatible = "qcom,milos-mpss-pas", .data = &sm8450_mpss_resource},
