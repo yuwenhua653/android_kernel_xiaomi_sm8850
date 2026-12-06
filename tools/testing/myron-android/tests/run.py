@@ -24,9 +24,10 @@ def definitions(source, names):
         bodies.append(f'#line {line} "{source}"\n' + m[0] + "\n")
     return "".join(bodies)
 
-def check(label, source, names, cflags=()):
+def check(label, source, names, cflags=(), types=""):
     wrapper = (here / f"{label}.c").read_text()
     assert wrapper.count("/* DRIVER FUNCTIONS */") == 1
+    wrapper = wrapper.replace("/* DRIVER TYPES */", types)
     content = wrapper.replace("/* DRIVER FUNCTIONS */", definitions(source, names))
     with tempfile.TemporaryDirectory() as tmp:
         c = Path(tmp, "test.c")
@@ -36,6 +37,14 @@ def check(label, source, names, cflags=()):
                         "-Wno-unused-variable", "-Wno-unused-but-set-variable", "-Werror",
                         "-fsanitize=undefined", "-fno-sanitize-recover=all", *cflags, c, "-o", exe], check=True)
         subprocess.run([exe], check=True)
+
+def check_camera_rsc(kernel):
+    source = kernel / "drivers/soc/qcom/rpmh-cam.c"
+    text = source.read_text()
+    constants = text[text.index("#define CAM_DRVS"):text.index("struct cam_rsc {")]
+    actions = re.search(r"enum cam_rsc_action [^;]+;", text)[0]
+    check("camera_rsc", source, ["rpmh_rsc_cache_channel", "cam_rsc_check_capacity",
+          "cam_rsc_write_tcs", "cam_rsc_ack", "cam_rsc_apply"], types=constants + actions)
 
 def sm_program_flags(dtb):
     controllers = [props for props in nodes(dtb.read_bytes()).values()
@@ -78,6 +87,9 @@ if __name__ == "__main__":
     check("crm_channel", a.kernel / "drivers/soc/qcom/crm-v2.c",
           ["crm_channel_switch_complete", "crm_write_pwr_states"])
     check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
+    check_camera_rsc(a.kernel)
+    check("icc_late_voter", a.kernel / "drivers/interconnect/qcom/icc-rpmh.c",
+          ["qcom_icc_pre_aggregate", "qcom_icc_set", "qcom_icc_rpmh_xlate"])
     check("bcm_no_amc", a.kernel / "drivers/interconnect/qcom/bcm-voter.c",
           ["qcom_icc_bcm_voter_commit"], ["-I", str(a.kernel / "tools/include")])
     check("bcm_crm", a.kernel / "drivers/interconnect/qcom/bcm-voter.c",

@@ -74,9 +74,19 @@ def board(blob):
     (rsc_path, rsc), = [(n, p) for n, p in with_compat("qcom,rpmh-rsc")
                          if strings(p.get("label", b"")) == ["cam_rsc"]]
     assert "qcom,hw-channel" in rsc and cells(rsc["qcom,drv-count"]) == (3,)
+    assert strings(rsc["reg-names"]) == ["drv-0", "drv-1", "drv-2"]
     for index in range(3):
         path = f"{rsc_path}/drv@{index}"
+        assert cells(rsc["reg"])[4*index:4*index+4] == (0, 0x9545000 + 0x1000 * index, 0, 0x1000)
         assert cells(tree[path]["qcom,drv-id"]) == (index,)
+        assert cells(tree[path]["qcom,tcs-offset"]) == (0x520,)
+        assert cells(tree[path]["qcom,tcs-distance"]) == (0x150,)
+        voter_path = path + "/bcm_voter"
+        assert "qcom,no-amc" in tree[voter_path]
+        for fabric in ("gem_noc", "mc_virt", "mmss_noc"):
+            _, fabric_node = one("qcom,canoe-" + fabric)
+            pos = strings(fabric_node["qcom,bcm-voter-names"]).index(f"cam_ife_{index}")
+            assert refs[cells(fabric_node["qcom,bcm-voters"])[pos]][0] == voter_path
         for channel in range(2):
             assert cells(tree[f"{path}/channel@{channel}"]["qcom,tcs-config"]) == (2, 0, 1, 1, 0, 1, 3, 0, 4, 0)
     _, fence = one("qcom,msm-hw-fence")

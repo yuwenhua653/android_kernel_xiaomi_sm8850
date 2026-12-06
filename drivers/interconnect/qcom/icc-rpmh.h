@@ -88,6 +88,7 @@ struct qcom_icc_qosbox {
  * @num_links: the total number of @links
  * @channels: num of channels at this node
  * @buswidth: width of the interconnect between a node and the bus
+ * @late_voter: resolve the peripheral's private voter when its path is used
  * @sum_avg: current sum aggregate value of all avg bw requests
  * @max_peak: current max aggregate value of all peak bw requests
  * @bcms: list of bcms associated with this logical node
@@ -105,6 +106,7 @@ struct qcom_icc_node {
 	u16 num_links;
 	u16 channels;
 	u16 buswidth;
+	bool late_voter;
 	u64 sum_avg[QCOM_ICC_NUM_BUCKETS];
 	u64 max_peak[QCOM_ICC_NUM_BUCKETS];
 	struct qcom_icc_bcm *bcms[MAX_BCM_PER_NODE];
@@ -133,7 +135,7 @@ struct qcom_icc_node {
  */
 struct qcom_icc_bcm {
 	u8 crm_node;
-	bool crm_mask;
+	bool is_mask;
 	const char *name;
 	u32 type;
 	u32 addr;

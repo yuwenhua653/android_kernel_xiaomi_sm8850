@@ -60,6 +60,7 @@ void qcom_icc_pre_aggregate(struct icc_node *node)
 	size_t i;
 	struct qcom_icc_node *qn;
 	struct qcom_icc_provider *qp;
+	struct bcm_voter *voter;
 
 	qn = node->data;
 	qp = to_qcom_provider(node->provider);
@@ -69,8 +70,17 @@ void qcom_icc_pre_aggregate(struct icc_node *node)
 		qn->max_peak[i] = 0;
 	}
 
+	/* Pin this vote's supplier under the ICC bandwidth lock, including across set(). */
+	if (qn->late_voter) {
+		qcom_icc_bcm_voter_put(qn->voter);
+		qn->voter = of_bcm_voter_get_ref(qp->dev, qn->voter_name);
+	}
+
+	voter = qn->voter_name ? qn->voter : qp->voter;
+	if (IS_ERR_OR_NULL(voter))
+		return;
 	for (i = 0; i < qn->num_bcms; i++)
-		qcom_icc_bcm_voter_add(qn->voter ?: qp->voter, qn->bcms[i]);
+		qcom_icc_bcm_voter_add(voter, qn->bcms[i]);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_pre_aggregate);
 
@@ -122,17 +132,14 @@ EXPORT_SYMBOL_GPL(qcom_icc_aggregate);
  */
 int qcom_icc_set(struct icc_node *src, struct icc_node *dst)
 {
-	struct qcom_icc_provider *qp;
-	struct icc_node *node;
+	struct icc_node *node = src ?: dst;
+	struct qcom_icc_provider *qp = to_qcom_provider(node->provider);
+	struct qcom_icc_node *qn = node->data;
+	struct bcm_voter *voter = qn->voter_name ? qn->voter : qp->voter;
 
-	if (!src)
-		node = dst;
-	else
-		node = src;
-
-	qp = to_qcom_provider(node->provider);
-
-	return qcom_icc_bcm_voter_commit(((struct qcom_icc_node *)node->data)->voter ?: qp->voter);
+	if (IS_ERR_OR_NULL(voter))
+		return voter ? PTR_ERR(voter) : -EPROBE_DEFER;
+	return qcom_icc_bcm_voter_commit(voter);
 }
 EXPORT_SYMBOL_GPL(qcom_icc_set);
 
@@ -169,7 +176,7 @@ int qcom_icc_bcm_init(struct qcom_icc_bcm *bcm, struct device *dev)
 			bcm->name, PTR_ERR(data));
 		return PTR_ERR(data);
 	}
-	if (data_count < sizeof(*data) || (!bcm->enable_mask && !bcm->crm_mask && (!data->unit || !data->width))) {
+	if (data_count < sizeof(*data) || (!bcm->enable_mask && !bcm->is_mask && (!data->unit || !data->width))) {
 		dev_err(dev, "%s command db missing or partial aux data\n",
 			bcm->name);
 		return -EINVAL;
@@ -274,6 +281,46 @@ static int qcom_icc_crm_init_bw(struct icc_node *node, u32 *avg, u32 *peak)
 	return 0;
 }
 
+static struct icc_node_data *qcom_icc_rpmh_xlate(const struct of_phandle_args *spec,
+						void *data)
+{
+	struct icc_node_data *nd = qcom_icc_xlate_extended(spec, data);
+	struct qcom_icc_node *qn;
+	struct bcm_voter *voter;
+
+	if (IS_ERR(nd))
+		return nd;
+	if (!nd->node) {
+		kfree(nd);
+		return ERR_PTR(-EINVAL);
+	}
+	qn = nd->node->data;
+	if (qn->late_voter) {
+		voter = of_bcm_voter_get_ref(nd->node->provider->dev, qn->voter_name);
+		if (IS_ERR(voter)) {
+			kfree(nd);
+			return ERR_CAST(voter);
+		}
+		qcom_icc_bcm_voter_put(voter);
+	}
+	return nd;
+}
+
+static void qcom_icc_put_late_voters(void *data)
+{
+	struct qcom_icc_provider *qp = data;
+	size_t i;
+
+	for (i = 0; i < qp->num_nodes; i++) {
+		struct qcom_icc_node *qn = qp->nodes[i];
+
+		if (qn && qn->late_voter) {
+			qcom_icc_bcm_voter_put(qn->voter);
+			qn->voter = NULL;
+		}
+	}
+}
+
 int qcom_icc_rpmh_probe(struct platform_device *pdev)
 {
 	const struct qcom_icc_desc *desc;
@@ -334,22 +381,32 @@ int qcom_icc_rpmh_probe(struct platform_device *pdev)
 					     qp->bcms[i]->name);
 	}
 
-	/* Look up client-specific voters before publishing any nodes. */
+	/* A private peripheral voter must not hold up other clients of this fabric. */
 	for (i = 0; i < num_nodes; i++) {
 		struct bcm_voter *voter;
 
 		qn = qnodes[i];
 		if (!qn || !qn->voter_name)
 			continue;
+		provider->get_bw = qcom_icc_crm_init_bw;
+		if (qn->late_voter) {
+			qn->voter = NULL;
+			provider->xlate_extended = qcom_icc_rpmh_xlate;
+			continue;
+		}
 		voter = of_bcm_voter_get(qp->dev, qn->voter_name);
 		if (IS_ERR(voter))
 			return dev_err_probe(dev, PTR_ERR(voter), "missing %s\n",
 					     qn->voter_name);
 		qn->voter = voter;
-		provider->get_bw = qcom_icc_crm_init_bw;
 	}
 
 	/* A missing clock supplier must defer before any nodes become visible. */
+	if (provider->xlate_extended == qcom_icc_rpmh_xlate) {
+		ret = devm_add_action_or_reset(dev, qcom_icc_put_late_voters, qp);
+		if (ret)
+			return ret;
+	}
 	ret = qcom_icc_get_qos_resources(pdev, qp, desc);
 	if (ret) {
 		if (ret == -EPROBE_DEFER || desc->strict_resources)

@@ -18,6 +18,9 @@
 #define MAX_TCS_SLOTS			(MAX_CMDS_PER_TCS * MAX_TCS_PER_TYPE)
 
 struct rsc_drv;
+struct platform_device;
+
+int rpmh_rsc_probe_camera(struct platform_device *pdev);
 
 /**
  * struct tcs_group: group of Trigger Command Sets (TCS) to send state requests

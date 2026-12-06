@@ -13,12 +13,12 @@ enum { MAX_VCD = 1, MAX_BCMS = 1 };
 struct tcs_cmd { unsigned x, y; };
 struct qcom_icc_bcm {
 	struct list_head list, ws_list;
-	bool enable_mask, crm_mask;
+	bool enable_mask, is_mask;
 	unsigned vote_x[3], vote_y[3];
 };
 struct bcm_voter {
 	struct list_head commit_list, ws_list;
-	bool no_amc;
+	bool no_amc, cam_ife, removed;
 	const char *crm_name;
 	int lock, dev;
 };
@@ -30,8 +30,15 @@ static int fail_state = -1;
 #define pr_err(...) do {} while (0)
 #define list_sort(priv, head, cmp) do {} while (0)
 
-static void bcm_aggregate_mask(struct qcom_icc_bcm *b) { assert(!b->crm_mask); }
+static void bcm_aggregate_mask(struct qcom_icc_bcm *b) { assert(!b->is_mask); }
 static void bcm_aggregate(struct qcom_icc_bcm *b) { assert(!b->enable_mask); }
+static unsigned staged;
+static int bcm_cache_cam_ife(struct bcm_voter *v)
+{
+	assert(v->no_amc && v->cam_ife && !list_empty(&v->commit_list));
+	staged++;
+	return 0;
+}
 static int bcm_commit_crm(struct bcm_voter *v) { assert(v->crm_name); return 0; }
 static void rpmh_invalidate(int dev) { invalidates++; }
 
@@ -104,6 +111,16 @@ int main(void)
 		run_vote(&v, &b, RPMH_SLEEP_STATE, false);
 		run_vote(&v, &b, -1, false);
 		run_vote(&v, &b, -1, true);
+		v.removed = true;
+		assert(qcom_icc_bcm_voter_commit(&v) == -ENODEV && !v.lock);
+		v.removed = false;
+		if (no_amc) {
+			v.cam_ife = true;
+			list_add_tail(&b.list, &v.commit_list);
+			nwrite = invalidates = 0;
+			assert(!qcom_icc_bcm_voter_commit(&v));
+			assert(staged == 1 && !nwrite && !invalidates && list_empty(&b.list));
+		}
 	}
 	puts("PASS BCM voters with and without an active TCS, equal and zero votes, wake/sleep failure and retry");
 	return 0;

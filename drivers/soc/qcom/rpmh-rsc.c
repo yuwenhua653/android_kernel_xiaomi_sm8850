@@ -1060,6 +1060,11 @@ static int rpmh_rsc_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret,
 				     "Command DB not available\n");
 
+	if ((of_machine_is_compatible("qcom,canoe") || of_machine_is_compatible("qcom,canoep")) &&
+	    of_property_read_bool(dn, "qcom,hw-channel") &&
+	    of_property_match_string(dn, "label", "cam_rsc") == 0)
+		return rpmh_rsc_probe_camera(pdev);
+
 	drv = devm_kzalloc(&pdev->dev, sizeof(*drv), GFP_KERNEL);
 	if (!drv)
 		return -ENOMEM;

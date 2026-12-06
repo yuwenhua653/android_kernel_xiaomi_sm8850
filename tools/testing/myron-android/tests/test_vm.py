@@ -178,12 +178,8 @@ def main():
                 raise RuntimeError("camera interconnect fixture returned incomplete results")
             missing = [i for i, mask in paths if int(mask, 0) != 0xf]
             if missing:
-                msg = "missing camera-to-DDR paths for IFE " + ", ".join(missing)
-                if "camera" in ordered:
-                    raise RuntimeError(msg)
-                print("Camera supplier-only group: " + msg)
-            else:
-                print("PASS four input-to-DDR routes on each of three camera IFE voters")
+                raise RuntimeError("missing camera-to-DDR paths for IFE " + ", ".join(missing))
+            print("PASS 12 isolated camera-to-DDR routes and 18 BCM vote groups")
         if "msm_geni_serial" in ordered:
             uart = a.signed_dir / "msm_geni_serial.ko" if a.signed_dir else objects["msm_geni_serial"]
             if "MYRON_HSUART_DRIVER_OK" not in output or "Cqcom,msm-geni-serial-hs" not in value(uart, "alias"):

@@ -5,6 +5,7 @@
 
 #include <asm/div64.h>
 #include <linux/interconnect-provider.h>
+#include <linux/kref.h>
 #include <linux/list_sort.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -33,12 +34,15 @@ static DEFINE_MUTEX(bcm_voter_lock);
 struct bcm_voter {
 	struct device *dev;
 	struct device_node *np;
+	struct kref ref;
+	bool removed;
 	struct mutex lock;
 	struct list_head commit_list;
 	struct list_head ws_list;
 	struct list_head voter_node;
 	u32 tcs_wait;
 	bool no_amc;
+	bool cam_ife;
 	const char *crm_name;
 	u32 crm_idx;
 	u32 crm_states;
@@ -202,9 +206,10 @@ static void tcs_list_gen(struct bcm_voter *voter, int bucket,
 }
 
 /**
- * of_bcm_voter_get - gets a bcm voter handle from DT node
+ * bcm_voter_find - gets a bcm voter handle from DT node
  * @dev: device pointer for the consumer device
  * @name: name for the bcm voter device
+ * @take_ref: hold the private supplier across changes to the registry
  *
  * This function will match a device_node pointer for the phandle
  * specified in the device DT and return a bcm_voter handle on success.
@@ -212,7 +217,7 @@ static void tcs_list_gen(struct bcm_voter *voter, int bucket,
  * Returns bcm_voter pointer or ERR_PTR() on error. EPROBE_DEFER is returned
  * when matching bcm voter is yet to be found.
  */
-struct bcm_voter *of_bcm_voter_get(struct device *dev, const char *name)
+static struct bcm_voter *bcm_voter_find(struct device *dev, const char *name, bool take_ref)
 {
 	struct bcm_voter *voter = ERR_PTR(-EPROBE_DEFER);
 	struct bcm_voter *temp;
@@ -235,6 +240,8 @@ struct bcm_voter *of_bcm_voter_get(struct device *dev, const char *name)
 	mutex_lock(&bcm_voter_lock);
 	list_for_each_entry(temp, &bcm_voters, voter_node) {
 		if (temp->np == node) {
+			if (take_ref)
+				kref_get(&temp->ref);
 			voter = temp;
 			break;
 		}
@@ -244,7 +251,36 @@ struct bcm_voter *of_bcm_voter_get(struct device *dev, const char *name)
 	of_node_put(node);
 	return voter;
 }
+
+struct bcm_voter *of_bcm_voter_get(struct device *dev, const char *name)
+{
+	return bcm_voter_find(dev, name, false);
+}
 EXPORT_SYMBOL_GPL(of_bcm_voter_get);
+
+/* A removable private voter must not own the lifetime of an entire boot fabric. */
+struct bcm_voter *of_bcm_voter_get_ref(struct device *dev, const char *name)
+{
+	return bcm_voter_find(dev, name, true);
+}
+EXPORT_SYMBOL_GPL(of_bcm_voter_get_ref);
+
+static void bcm_voter_release(struct kref *ref)
+{
+	kfree(container_of(ref, struct bcm_voter, ref));
+}
+
+void qcom_icc_bcm_voter_put(struct bcm_voter *voter)
+{
+	if (!IS_ERR_OR_NULL(voter))
+		kref_put(&voter->ref, bcm_voter_release);
+}
+EXPORT_SYMBOL_GPL(qcom_icc_bcm_voter_put);
+
+static void bcm_voter_put_managed(void *data)
+{
+	qcom_icc_bcm_voter_put(data);
+}
 
 /**
  * qcom_icc_bcm_voter_add - queues up the bcm nodes that require updates
@@ -257,6 +293,10 @@ void qcom_icc_bcm_voter_add(struct bcm_voter *voter, struct qcom_icc_bcm *bcm)
 		return;
 
 	mutex_lock(&voter->lock);
+	if (voter->removed) {
+		mutex_unlock(&voter->lock);
+		return;
+	}
 	if (list_empty(&bcm->list))
 		list_add_tail(&bcm->list, &voter->commit_list);
 
@@ -302,6 +342,19 @@ static int bcm_commit_crm(struct bcm_voter *voter)
 	return 0;
 }
 
+static int bcm_cache_cam_ife(struct bcm_voter *voter)
+{
+	struct tcs_cmd wake[MAX_RPMH_PAYLOAD], sleep[MAX_RPMH_PAYLOAD];
+	int counts[MAX_VCD + 1];
+	size_t count = list_count_nodes(&voter->commit_list);
+
+	if (count > ARRAY_SIZE(wake))
+		return -E2BIG;
+	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, wake, counts);
+	tcs_list_gen(voter, QCOM_ICC_BUCKET_SLEEP, sleep, counts);
+	return rpmh_rsc_cache_channel(voter->dev->parent, wake, sleep, count);
+}
+
 /**
  * qcom_icc_bcm_voter_commit - generates and commits tcs cmds based on bcms
  * @voter: voter that needs flushing
@@ -326,8 +379,12 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 		return 0;
 
 	mutex_lock(&voter->lock);
+	if (voter->removed) {
+		mutex_unlock(&voter->lock);
+		return -ENODEV;
+	}
 	list_for_each_entry(bcm, &voter->commit_list, list) {
-		if (bcm->enable_mask || bcm->crm_mask)
+		if (bcm->enable_mask || bcm->is_mask)
 			bcm_aggregate_mask(bcm);
 		else
 			bcm_aggregate(bcm);
@@ -348,7 +405,8 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 		if (!commit_idx[0])
 			goto out;
 	}
-	rpmh_invalidate(voter->dev);
+	if (!voter->cam_ife)
+		rpmh_invalidate(voter->dev);
 	if (!voter->no_amc) {
 		ret = rpmh_write_batch(voter->dev, RPMH_ACTIVE_ONLY_STATE,
 				       cmds, commit_idx);
@@ -378,6 +436,10 @@ int qcom_icc_bcm_voter_commit(struct bcm_voter *voter)
 
 	list_sort(NULL, &voter->commit_list, cmp_vcd);
 
+	if (voter->cam_ife) {
+		ret = bcm_cache_cam_ife(voter);
+		goto out;
+	}
 	tcs_list_gen(voter, QCOM_ICC_BUCKET_WAKE, cmds, commit_idx);
 
 	ret = rpmh_write_batch(voter->dev, RPMH_WAKE_ONLY_STATE, cmds, commit_idx);
@@ -438,13 +500,21 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	struct bcm_voter *voter;
 	int ret;
 
-	voter = devm_kzalloc(&pdev->dev, sizeof(*voter), GFP_KERNEL);
+	voter = kzalloc(sizeof(*voter), GFP_KERNEL);
 	if (!voter)
 		return -ENOMEM;
+	kref_init(&voter->ref);
+	ret = devm_add_action_or_reset(&pdev->dev, bcm_voter_put_managed, voter);
+	if (ret)
+		return ret;
 
 	voter->dev = &pdev->dev;
 	voter->np = np;
 	voter->no_amc = of_property_read_bool(np, "qcom,no-amc");
+	if (voter->no_amc && (of_machine_is_compatible("qcom,canoe") || of_machine_is_compatible("qcom,canoep")) &&
+	    np->parent && of_node_name_eq(np->parent, "drv") && np->parent->parent)
+		voter->cam_ife = of_property_read_bool(np->parent->parent, "qcom,hw-channel") &&
+			of_property_match_string(np->parent->parent, "label", "cam_rsc") == 0;
 
 	ret = bcm_voter_configure_crm(voter, np);
 	if (ret)
@@ -456,12 +526,28 @@ static int qcom_icc_bcm_voter_probe(struct platform_device *pdev)
 	mutex_init(&voter->lock);
 	INIT_LIST_HEAD(&voter->commit_list);
 	INIT_LIST_HEAD(&voter->ws_list);
+	platform_set_drvdata(pdev, voter);
 
 	mutex_lock(&bcm_voter_lock);
 	list_add_tail(&voter->voter_node, &bcm_voters);
 	mutex_unlock(&bcm_voter_lock);
 
 	return 0;
+}
+
+static void qcom_icc_bcm_voter_remove(struct platform_device *pdev)
+{
+	struct bcm_voter *voter = platform_get_drvdata(pdev);
+	struct qcom_icc_bcm *bcm, *next;
+
+	scoped_guard(mutex, &bcm_voter_lock)
+		list_del(&voter->voter_node);
+	guard(mutex)(&voter->lock);
+	voter->removed = true;
+	list_for_each_entry_safe(bcm, next, &voter->commit_list, list)
+		list_del_init(&bcm->list);
+	list_for_each_entry_safe(bcm, next, &voter->ws_list, ws_list)
+		list_del_init(&bcm->ws_list);
 }
 
 static const struct of_device_id bcm_voter_of_match[] = {
@@ -472,6 +558,7 @@ MODULE_DEVICE_TABLE(of, bcm_voter_of_match);
 
 static struct platform_driver qcom_icc_bcm_voter_driver = {
 	.probe = qcom_icc_bcm_voter_probe,
+	.remove = qcom_icc_bcm_voter_remove,
 	.driver = {
 		.name		= "bcm_voter",
 		.of_match_table = bcm_voter_of_match,
