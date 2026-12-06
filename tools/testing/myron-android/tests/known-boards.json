@@ -1,0 +1,77 @@
+{
+  "boards": [
+    {
+      "qup1_iommus": true,
+      "index": 0,
+      "model": "Qualcomm Technologies, Inc. Canoe Alt. Thermal Profile v2 SoC",
+      "merged_sha256": "841647ffb138b47ec030d1545affb3186c317b76e2712f466f10b848aed35ec1",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": false,
+      "index": 1,
+      "model": "Qualcomm Technologies, Inc. Canoe Alt. Thermal Profile SoC",
+      "merged_sha256": "76aa87ea5343dda60b309bc9ea86dbcc30b39a283fd4261f7e4bc342f2e762e6",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": true,
+      "index": 2,
+      "model": "Qualcomm Technologies, Inc. Canoe v2 SoC",
+      "merged_sha256": "6767c09f48123f60180fdf4a628bfb17030a87c3875948c6436d888283e2b1c0",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": false,
+      "index": 3,
+      "model": "Qualcomm Technologies, Inc. Canoe SoC",
+      "merged_sha256": "90b12298a7f6e97f82a6b73fc7aa9f6f59c0c63c89388b175dae70ccdbfaf11f",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": true,
+      "index": 4,
+      "model": "Qualcomm Technologies, Inc. CanoeP Alt. Thermal Profile v2 SoC",
+      "merged_sha256": "39170e8bd9bb0f23540ee54746d4ea061b2b7ec45f2c45d34e09ea35f155d71d",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": false,
+      "index": 5,
+      "model": "Qualcomm Technologies, Inc. CanoeP Alt. Thermal Profile SoC",
+      "merged_sha256": "9ccd66f0dfea5dadfcb13e9f03a95a82ee080dd360da9741bf114d1289de5891",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": true,
+      "index": 6,
+      "model": "Qualcomm Technologies, Inc. CanoeP v2 SoC",
+      "merged_sha256": "5f4418cec1753a630a5e8167f8d6e7c5ebadd2b674549cccc08685eb096166b6",
+      "mca_battery": "/soc/mca_business_battery"
+    },
+    {
+      "qup1_iommus": false,
+      "index": 7,
+      "model": "Qualcomm Technologies, Inc. CanoeP SoC",
+      "merged_sha256": "c1bd6a5c63a585cf47a87de53db9840339c0114a9a02cba1eaa55d795fd6d081",
+      "mca_battery": "/soc/mca_business_battery"
+    }
+  ],
+  "device": "myron",
+  "spi": "SE19 CS0",
+  "qup_sid": 1315,
+  "gpi_sid": 1334,
+  "static_gpii": 0,
+  "pins": {
+    "reset": 66,
+    "irq": 158,
+    "avdd": 117
+  },
+  "iovdd": "L4I_E0",
+  "panel": [
+    1200,
+    2608
+  ],
+  "slots": 10,
+  "dtbo_sha256": "0236b580aa391163af0a29277ce537e5b153014657dd3564b9ed3fd7ef500e01"
+}

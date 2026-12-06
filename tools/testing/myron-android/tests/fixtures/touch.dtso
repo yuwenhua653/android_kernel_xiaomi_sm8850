@@ -1,0 +1,45 @@
+/dts-v1/;
+/plugin/;
+&{/} {
+	av: ft-avdd {
+		compatible="regulator-fixed";
+		regulator-name="mock-ft-avdd";
+		regulator-always-on;
+	};
+	io: ft-iovdd {
+		compatible="regulator-fixed";
+		regulator-name="mock-ft-iovdd";
+		regulator-always-on;
+	};
+	ft: vm-touch {
+		compatible="test,myron-virt-ft";
+		#address-cells=<1>;
+		#size-cells=<0>;
+		interrupt-controller;
+		#interrupt-cells=<2>;
+		gpio-controller;
+		#gpio-cells=<2>;
+		touch@0 {
+			compatible="focal,touch-spi";
+			reg=<0>;
+			spi-max-frequency=<15000000>;
+			interrupts=<1 0x2008>;
+			interrupt-parent=<&ft>;
+			focaltech,display-coords=<0 0 119999 260799>;
+			focaltech,max-x=<1200>;
+			focaltech,max-y=<2608>;
+			focaltech,super-resolution-factors=<100>;
+			focaltech,max-touch-number=<10>;
+			focaltech,reset-gpio=<&ft 0 0>;
+			pinctrl-names="pmx_ts_active";
+			pinctrl-0=<>;
+			avdd-supply=<&av>;
+			iovdd-supply=<&io>;
+		};
+	};
+};
+&{/} {
+	mca-battery {
+		compatible = "mca,business_battery";
+	};
+};

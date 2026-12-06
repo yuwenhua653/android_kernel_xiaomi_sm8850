@@ -2,7 +2,9 @@
 
 This branch targets the SM8850/Canoe phone running Evolution X. The source root uses Android common tag `android17-6.18-2026-09_r17` (Linux 6.18.32, `b1e96f99cc54fce82ed2e4f3ddc909e5e25fa5a3`). The board data and calibration tables come from the myron 6.12.118 kernel at `fdd7d9b99d979fc26e762525ab99f8992f0dd4dd`.
 
-| Companion source | Revision tested with this port |
+The [Android driver checks and v30 baseline](tools/testing/myron-android/README.md) cover the later desktop, touch, fuel-gauge and DSP work, with separate checks for the incomplete networking drivers.
+
+| Companion source | Revision tested during initial storage bring-up |
 | --- | --- |
 | [Kernel modules](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-modules/tree/myron-6.18) | `ce2318ff8afd45a42c28686986062e192375febf` |
 | [Device trees](https://github.com/yuwenhua653/android_kernel_xiaomi_sm8850-devicetrees/tree/myron-6.18) | `8ad311d2337589284797baf22e0a763cad0e9516` |
