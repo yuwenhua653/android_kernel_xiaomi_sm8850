@@ -298,6 +298,13 @@ void _start(void)
 		say("MYRON_PEACH_NO_ENDPOINT_OK\n");
 	}
 #ifdef MYRON_QEMU_FIXTURES
+	fd = op("/ipa-dump-test.ko", 0);
+	if (fd >= 0) {
+		require(call(273, fd, (word)"", 0, 0, 0), "IPA post-firmware dump and extraction");
+		closefd(fd);
+	} else {
+		require(fd == -2 ? 0 : fd, "IPA fixture lookup");
+	}
 	fd = op("/pcie-test.ko", 0);
 	if (fd >= 0) {
 		require(call(273, fd, (word)"", 0, 0, 0), "PCIe consumer and Root Port checks");

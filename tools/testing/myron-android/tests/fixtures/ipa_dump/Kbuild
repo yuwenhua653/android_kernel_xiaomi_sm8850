@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += myron_ipa_dump_test.o
+myron_ipa_dump_test-y := probe.o ipa_elf_dump.o
+
+$(obj)/ipa_elf_dump.o: $(src)/ipa_elf_dump.o_shipped FORCE
+	$(call if_changed,copy)

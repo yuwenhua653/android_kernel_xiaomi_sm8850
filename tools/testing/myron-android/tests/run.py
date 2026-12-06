@@ -57,6 +57,8 @@ if __name__ == "__main__":
     check("pas", a.kernel / "drivers/remoteproc/qcom_q6v5_pas.c",
           ["qcom_pas_handover", "qcom_pas_power_down", "qcom_pas_unprepare", "qcom_pas_prepare",
            "qcom_pas_load", "qcom_pas_start", "qcom_pas_stop"])
+    check("ipa_dump", a.modules / "qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_elf_dump.c",
+          ["ipa_ssr_driver_dump_register_region", "ipa_ssr_driver_dump_init", "ipa_ipc_logs_register_each_page"])
     check("audio", a.modules / "qcom/opensource/audio-kernel/dsp/msm_audio_ion.c",
           ["msm_audio_sg_phys_range", "msm_audio_set_ownership", "msm_audio_release_entry"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])

@@ -17,6 +17,34 @@ def run(args, **kw):
 def value(ko, key):
     return subprocess.check_output(["modinfo", "-F", key, ko], text=True).strip()
 
+def check_ipa_dump_caller(module):
+    # Check the arguments' caller as well as the code exercised by the fixture.
+    # The old caller dereferenced its optional log handle before entering the helper.
+    asm = subprocess.check_output(
+        ["llvm-objdump", "-dr", "--disassemble-symbols=ipa3_post_init", module], text=True)
+    calls = re.findall(r"R_AARCH64_CALL26\s+(\w+)", asm)
+    if "ipa_ssr_driver_dump_register_region" in calls:
+        raise ValueError("IPA post-init still registers dump regions directly")
+    setup = "ipa_ssr_driver_dump_init"
+    if calls.count(setup) != 1 or "complete_all" not in calls or calls.index(setup) > calls.index("complete_all"):
+        raise ValueError("IPA dump contexts must be ready before post-init wakes its clients")
+
+def build_ipa_dump_fixture(out, ext, signed_dir, tmp):
+    ipa = ext / "dataipa"
+    def build_id(module):
+        notes = subprocess.check_output(["llvm-readelf", "-n", module], text=True)
+        return re.search(r"Build ID: ([a-f0-9]+)", notes)[1]
+    if signed_dir and build_id(ipa / "ipam.ko") != build_id(signed_dir / "ipam.ko"):
+        raise ValueError("IPA dump test needs the object from the build of the signed module")
+    check_ipa_dump_caller((signed_dir or ipa) / "ipam.ko")
+    fixture = tmp / "ipa_dump"
+    shutil.copytree(Path(__file__).with_name("fixtures") / "ipa_dump", fixture)
+    compiled = ipa / "drivers/platform/msm/ipa/ipa_v3/ipa_elf_dump.o"
+    shutil.copyfile(compiled, fixture / "ipa_elf_dump.o_shipped")
+    run(["make", "-s", "-C", out, "ARCH=arm64", "LLVM=1", f"M={fixture}",
+         f"KBUILD_EXTRA_SYMBOLS={ipa.resolve() / 'Module.symvers'}", "modules"])
+    return fixture / "myron_ipa_dump_test.ko"
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--out", type=Path, required=True)
@@ -44,6 +72,7 @@ def main():
         ordered.append(name)
     for name in wanted: visit(name)
     check_pcie = bool(a.fixtures and "pci_msm_drv" in ordered)
+    check_ipa_dump = bool(a.fixtures and "ipam" in ordered)
     with tempfile.TemporaryDirectory() as scratch:
         t = Path(scratch)
         init = t / "init"
@@ -79,6 +108,8 @@ def main():
             if check_pcie:
                 fixtures.extend([("myron_pcie_mock.ko", "pcie-test.ko"),
                                  ("myron_icc_mock.ko", "icc-test.ko")])
+            if check_ipa_dump:
+                fixtures.append((build_ipa_dump_fixture(a.out, a.ext, a.signed_dir, t), "ipa-dump-test.ko"))
             for src, dst in fixtures:
                 f = t / dst
                 shutil.copyfile(a.fixtures / src, f)
@@ -127,6 +158,10 @@ def main():
             raise RuntimeError("guest kernel reported a fault or warning")
         if board_option and "MYRON_VM_PCIE_BOOT_OPTION " + option not in output:
             raise RuntimeError("guest did not apply the board's PCIe module option")
+        if check_ipa_dump:
+            if "MYRON_VM_IPA_DUMP_OK" not in output:
+                raise RuntimeError("missing post-firmware IPA dump setup with no IPC logger")
+            print("PASS compiled IPA post-firmware dump setup and extraction with a missing IPC logger")
         if check_pcie:
             if "MYRON_VM_PCIE_CLIENT_OK" not in output:
                 raise RuntimeError("missing PCIe supplier and generic Root Port checks")
