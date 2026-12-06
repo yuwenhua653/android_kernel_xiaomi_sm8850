@@ -36,6 +36,7 @@ external graphics-kernel KBUILD_EXTRA_SYMBOLS= msm_kgsl.ko
 external dsp-kernel KBUILD_EXTRA_SYMBOLS= frpc-adsprpc.ko
 external audio-kernel KBUILD_EXTRA_SYMBOLS="$ext/mm-drivers/msm_ext_display/Module.symvers" modules
 bash "$here/check-network-build.sh"
+external bt-kernel KBUILD_EXTRA_SYMBOLS="$ext/wlan/platform/Module.symvers" btpower.ko
 make "${args[@]}" M="$here/tests/fixtures" MO="$build/vm-fixtures" modules
 python3 "$here/tests/run.py" "$kernel" "$modules"
 python3 "$here/tests/gdsc-check.py" "$kernel"

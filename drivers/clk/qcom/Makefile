@@ -176,6 +176,7 @@ obj-$(CONFIG_SM_GPUCC_MILOS) += gpucc-milos.o
 obj-$(CONFIG_SM_LPASSCC_6115) += lpasscc-sm6115.o
 obj-$(CONFIG_SM_TCSRCC_8550) += tcsrcc-sm8550.o
 obj-$(CONFIG_SM_TCSRCC_8650) += tcsrcc-sm8650.o
+obj-$(CONFIG_SM_CAMBISTMCLKCC_CANOE) += cambistmclkcc-canoe.o
 obj-$(CONFIG_SM_DISPCC_CANOE) += dispcc-canoe.o
 obj-$(CONFIG_SM_GPUCC_CANOE) += gpucc-canoe.o
 obj-$(CONFIG_SM_GCC_CANOE) += gcc-canoe.o

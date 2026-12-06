@@ -17,6 +17,6 @@ with tempfile.TemporaryDirectory() as d:
     c.write_text(wrapper.replace("/* MDT FUNCTIONS */",source))
     subprocess.run([os.environ.get("TEST_CC","cc"),"-std=gnu11","-Wall","-Werror","-fsanitize=undefined","-fno-sanitize-recover=all",c,"-o",exe],check=True)
     regions=board(a.dtb.read_bytes())
-    for name,pas in (("adsp.mdt",1),("adsp_dtb.mdt",0x24),("modem.mdt",4),("modem_dtb.mdt",0x26)):
+    for name,pas in (("adsp.mdt",1),("adsp_dtb.mdt",0x24),("modem.mdt",4),("modem_dtb.mdt",0x26),("cdsp.mdt",18),("cdsp_dtb.mdt",0x25)):
         addr,size=regions[name]
         subprocess.run([exe,name,hex(addr),str(size),str(pas)],cwd=a.firmware,check=True)

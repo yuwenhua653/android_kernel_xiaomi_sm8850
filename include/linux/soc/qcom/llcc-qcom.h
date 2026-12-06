@@ -76,6 +76,14 @@
 #define LLCC_CAMSRTRF	 75
 #define LLCC_CPUSSMPAM	 89
 
+#define LLCC_VIDEO_APV		83
+#define LLCC_COMPUTE1		87
+#define LLCC_CPUSS_OPP		88
+#define LLCC_CAM_IPE_STROV	92
+#define LLCC_CAM_OFE_STROV	93
+#define LLCC_CPUSS_HEU		94
+#define LLCC_MDM_PNG_FIXED	100
+
 /**
  * struct llcc_slice_desc - Cache slice descriptor
  * @slice_id: llcc slice id
@@ -164,7 +172,29 @@ struct llcc_drv_data {
 	u32 version;
 };
 
+enum llcc_staling_mode {
+	LLCC_STALING_MODE_CAPACITY,
+	LLCC_STALING_MODE_NOTIFY,
+};
+
+enum llcc_staling_notify_op {
+	LLCC_NOTIFY_STALING_WRITEBACK,
+	LLCC_NOTIFY_STALING_NO_WRITEBACK,
+};
+
+struct llcc_staling_mode_params {
+	enum llcc_staling_mode staling_mode;
+	struct {
+		u8 staling_distance;
+		enum llcc_staling_notify_op op;
+	} notify_params;
+};
+
 #if IS_ENABLED(CONFIG_QCOM_LLCC)
+int llcc_configure_staling_mode(struct llcc_slice_desc *desc,
+				const struct llcc_staling_mode_params *params);
+int llcc_notif_staling_inc_counter(struct llcc_slice_desc *desc);
+
 /**
  * llcc_slice_getd - get llcc slice descriptor
  * @uid: usecase_id of the client
@@ -202,6 +232,17 @@ int llcc_slice_activate(struct llcc_slice_desc *desc);
 int llcc_slice_deactivate(struct llcc_slice_desc *desc);
 
 #else
+static inline int llcc_configure_staling_mode(struct llcc_slice_desc *desc,
+					     const struct llcc_staling_mode_params *params)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int llcc_notif_staling_inc_counter(struct llcc_slice_desc *desc)
+{
+	return -EOPNOTSUPP;
+}
+
 static inline struct llcc_slice_desc *llcc_slice_getd(u32 uid)
 {
 	return NULL;

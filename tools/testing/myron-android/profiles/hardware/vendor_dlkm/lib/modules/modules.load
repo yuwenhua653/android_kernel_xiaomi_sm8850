@@ -1,4 +1,5 @@
 socinfo
+llcc_qcom
 zsmalloc
 zram
 msm_ext_display
@@ -80,3 +81,6 @@ q6_dlkm
 stub_dlkm
 swr_haptics_dlkm
 qca_cld3_peach_v2
+msm_geni_serial
+btpower
+cambistmclkcc_canoe

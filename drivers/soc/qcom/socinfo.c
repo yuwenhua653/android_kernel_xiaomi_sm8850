@@ -815,6 +815,54 @@ int qcom_socinfo_part_word(enum subset_part_type part, bool feature, u32 *value)
 }
 EXPORT_SYMBOL_GPL(qcom_socinfo_part_word);
 
+/* Firmware stores one availability flag in bit zero of each subset entry. */
+static int qcom_socinfo_subset_mask(const struct socinfo *info, size_t size, u32 *mask)
+{
+	u32 count, offset, value = 0;
+	unsigned int i;
+
+	if (size < offsetofend(struct socinfo, nsubset_parts_array_offset) ||
+	    le32_to_cpu(info->fmt) < SOCINFO_VERSION(0, 14))
+		return -ENODATA;
+	offset = le32_to_cpu(info->nsubset_parts_array_offset);
+	count = le32_to_cpu(info->num_subset_parts);
+	if (!offset || !count || count > 32 || offset > size ||
+	    count > (size - offset) / sizeof(__le32))
+		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		if (get_unaligned_le32((const u8 *)info + offset + i * sizeof(__le32)) & 1)
+			value |= BIT(i);
+	}
+	*mask = value;
+	return 0;
+}
+
+static ssize_t subset_parts_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	const struct socinfo *info;
+	size_t size;
+	u32 mask;
+	int ret;
+
+	info = qcom_smem_get(QCOM_SMEM_HOST_ANY, SMEM_HW_SW_BUILD_ID, &size);
+	if (IS_ERR(info))
+		return PTR_ERR(info);
+	ret = qcom_socinfo_subset_mask(info, size, &mask);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%x\n", mask);
+}
+static DEVICE_ATTR_RO(subset_parts);
+
+static struct attribute *qcom_subset_attrs[] = {
+	&dev_attr_subset_parts.attr,
+	NULL,
+};
+
+static const struct attribute_group qcom_socinfo_subset_group = {
+	.attrs = qcom_subset_attrs,
+};
+
 static int qcom_socinfo_probe(struct platform_device *pdev)
 {
 	struct qcom_socinfo *qs;
@@ -851,6 +899,9 @@ static int qcom_socinfo_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+	if (item_size >= offsetofend(struct socinfo, nsubset_parts_array_offset) &&
+	    le32_to_cpu(info->fmt) >= SOCINFO_VERSION(0, 14))
+		qs->attr.custom_attr_group = &qcom_socinfo_subset_group;
 	qs->soc_dev = soc_device_register(&qs->attr);
 	if (IS_ERR(qs->soc_dev))
 		return PTR_ERR(qs->soc_dev);

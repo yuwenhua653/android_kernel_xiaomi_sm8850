@@ -1,4 +1,5 @@
 socinfo
+llcc-qcom
 zsmalloc
 zram
 msm_ext_display
@@ -77,3 +78,6 @@ wcd_core_dlkm
 wsa883x_dlkm
 wsa884x_dlkm
 qca_cld3_peach_v2
+msm_geni_serial
+btpower
+cambistmclkcc-canoe

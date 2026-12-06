@@ -19,6 +19,7 @@
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/qcom/llcc-qcom.h>
+#include <linux/soc/qcom/socinfo.h>
 
 #define ACTIVATE                      BIT(0)
 #define DEACTIVATE                    BIT(1)
@@ -75,6 +76,7 @@
 #define LLCC_VERSION_2_0_0_0          0x02000000
 #define LLCC_VERSION_2_1_0_0          0x02010000
 #define LLCC_VERSION_4_1_0_0          0x04010000
+#define LLCC_VERSION_5_0_0_0          0x05000000
 #define LLCC_VERSION_6_0_0_0          0X06000000
 
 /**
@@ -180,6 +182,392 @@ enum llcc_reg_offset {
 	LLCC_TRP_ALGO_ALLOC3,
 	LLCC_TRP_WRS_EN,
 	LLCC_TRP_WRS_CACHEABLE_EN,
+};
+
+static const struct llcc_slice_config canoe_data[] = {
+	{
+		.usecase_id = LLCC_CPUSS,
+		.slice_id = 1,
+		.max_cap = 5120,
+		.priority = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.activate_on_init = 1,
+		.write_scid_en = 1,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_VIDSC0,
+		.slice_id = 2,
+		.max_cap = 512,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_AUDIO,
+		.slice_id = 35,
+		.max_cap = 512,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_MDMHPGRW,
+		.slice_id = 25,
+		.max_cap = 1024,
+		.priority = 5,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CMPT,
+		.slice_id = 34,
+		.max_cap = 4096,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_GPUHTW,
+		.slice_id = 11,
+		.max_cap = 512,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_GPU,
+		.slice_id = 9,
+		.max_cap = 5632,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.write_scid_cacheable_en = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_MMUHWT,
+		.slice_id = 18,
+		.max_cap = 768,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.activate_on_init = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_DISP,
+		.slice_id = 16,
+		.max_cap = 7168,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.cache_mode = 2,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_MDMHPFX,
+		.slice_id = 24,
+		.max_cap = 1024,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_MDMPNG,
+		.slice_id = 27,
+		.max_cap = 256,
+		.priority = 5,
+		.bonus_ways = 0xFFFFF000,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CVP,
+		.slice_id = 8,
+		.max_cap = 800,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_MODPE,
+		.slice_id = 29,
+		.max_cap = 256,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xF0000000,
+		.mru_uncap_en = 1,
+		.alloc_oneway_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_WRCACHE,
+		.slice_id = 31,
+		.max_cap = 512,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.activate_on_init = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CVPFW,
+		.slice_id = 19,
+		.max_cap = 512,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CPUMTE,
+		.slice_id = 7,
+		.max_cap = 256,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.activate_on_init = 1,
+		.mru_uncap_en = 1,
+		.alloc_oneway_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CMPTHCP,
+		.slice_id = 15,
+		.max_cap = 256,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_LCPDARE,
+		.slice_id = 30,
+		.max_cap = 128,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.activate_on_init = 1,
+		.mru_uncap_en = 1,
+		.alloc_oneway_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_AENPU,
+		.slice_id = 3,
+		.max_cap = 3072,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.cache_mode = 2,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_ISLAND1,
+		.slice_id = 12,
+		.max_cap = 7937,
+		.priority = 7,
+		.fixed_size = 1,
+		.bonus_ways = 0x7FFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_DISP_WB,
+		.slice_id = 23,
+		.max_cap = 512,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_VIDVSP,
+		.slice_id = 4,
+		.max_cap = 256,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_VIDDEC,
+		.slice_id = 5,
+		.max_cap = 512,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.cache_mode = 2,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CAMOFE,
+		.slice_id = 33,
+		.max_cap = 6144,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CAMRTIP,
+		.slice_id = 13,
+		.max_cap = 6144,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CAMRTRF,
+		.slice_id = 10,
+		.max_cap = 3584,
+		.priority = 3,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CAMSRTRF,
+		.slice_id = 21,
+		.max_cap = 6144,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_VIDEO_APV,
+		.slice_id = 6,
+		.max_cap = 768,
+		.priority = 4,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_COMPUTE1,
+		.slice_id = 22,
+		.max_cap = 4096,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CPUSS_OPP,
+		.slice_id = 32,
+		.fixed_size = 1,
+		.activate_on_init = 1,
+		.write_scid_en = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CPUSSMPAM,
+		.slice_id = 17,
+		.max_cap = 2048,
+		.priority = 1,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.activate_on_init = 1,
+		.write_scid_en = 1,
+		.stale_en = 1,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_CAM_IPE_STROV,
+		.slice_id = 14,
+		.max_cap = 400,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CAM_OFE_STROV,
+		.slice_id = 20,
+		.max_cap = 400,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFFFFFFFF,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+		.parent_slice_id = 33,
+	},
+	{
+		.usecase_id = LLCC_CPUSS_HEU,
+		.slice_id = 28,
+		.fixed_size = 1,
+		.mru_uncap_en = 1,
+		.ovcap_en = 1,
+		.vict_prio = 1,
+	},
+	{
+		.usecase_id = LLCC_MDM_PNG_FIXED,
+		.slice_id = 26,
+		.max_cap = 256,
+		.priority = 5,
+		.fixed_size = 1,
+		.bonus_ways = 0xFF000000,
+		.mru_uncap_en = 1,
+		.vict_prio = 1,
+	},
 };
 
 static const struct llcc_slice_config ipq5424_data[] =  {
@@ -3505,6 +3893,18 @@ static const u32 llcc_v6_reg_offset[] = {
 	[LLCC_TRP_WRS_CACHEABLE_EN]	= 0x00042088,
 };
 
+static const struct qcom_llcc_config canoe_cfg = {
+	.sct_data = canoe_data,
+	.size = ARRAY_SIZE(canoe_data),
+	.reg_offset = llcc_v6_reg_offset,
+	.edac_reg_offset = &llcc_v6_edac_reg_offset,
+};
+
+static const struct qcom_sct_config canoe_cfgs = {
+	.llcc_config = &canoe_cfg,
+	.num_config = 1,
+};
+
 static const struct qcom_llcc_config qcs615_cfg[] = {
 	{
 		.sct_data	= qcs615_data,
@@ -4049,6 +4449,69 @@ size_t llcc_get_slice_size(struct llcc_slice_desc *desc)
 }
 EXPORT_SYMBOL_GPL(llcc_get_slice_size);
 
+#define LLCC_STAL_TRIGGER(sid)	(0x0c + SZ_4K * (sid))
+#define LLCC_STAL_CONFIG(sid)	(0x10 + SZ_4K * (sid))
+#define LLCC_STAL_NOTIFY		BIT(0)
+#define LLCC_STAL_DISTANCE	GENMASK(6, 4)
+#define LLCC_STAL_INVALIDATE	BIT(12)
+
+int llcc_configure_staling_mode(struct llcc_slice_desc *desc,
+				const struct llcc_staling_mode_params *params)
+{
+	u32 mask = LLCC_STAL_NOTIFY, value = 0;
+
+	if (IS_ERR(drv_data))
+		return PTR_ERR(drv_data);
+	if (IS_ERR_OR_NULL(desc) || !params || desc->slice_id > drv_data->max_slices)
+		return -EINVAL;
+	if (drv_data->version < LLCC_VERSION_5_0_0_0)
+		return -EOPNOTSUPP;
+	if (drv_data->version >= LLCC_VERSION_6_0_0_0)
+		mask |= LLCC_STAL_INVALIDATE;
+	switch (params->staling_mode) {
+	case LLCC_STALING_MODE_CAPACITY:
+		break;
+	case LLCC_STALING_MODE_NOTIFY:
+		if (params->notify_params.op != LLCC_NOTIFY_STALING_WRITEBACK &&
+		    params->notify_params.op != LLCC_NOTIFY_STALING_NO_WRITEBACK)
+			return -EINVAL;
+		if (!FIELD_FIT(LLCC_STAL_DISTANCE, params->notify_params.staling_distance))
+			return -ERANGE;
+		mask |= LLCC_STAL_DISTANCE;
+		value = LLCC_STAL_NOTIFY |
+			FIELD_PREP(LLCC_STAL_DISTANCE, params->notify_params.staling_distance);
+		if (drv_data->version >= LLCC_VERSION_6_0_0_0 &&
+		    params->notify_params.op == LLCC_NOTIFY_STALING_NO_WRITEBACK)
+			value |= LLCC_STAL_INVALIDATE;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return regmap_update_bits(drv_data->bcast_regmap, LLCC_STAL_CONFIG(desc->slice_id),
+				  mask, value);
+}
+EXPORT_SYMBOL_GPL(llcc_configure_staling_mode);
+
+int llcc_notif_staling_inc_counter(struct llcc_slice_desc *desc)
+{
+	u32 reg, value;
+	int ret;
+
+	if (IS_ERR(drv_data))
+		return PTR_ERR(drv_data);
+	if (IS_ERR_OR_NULL(desc) || desc->slice_id > drv_data->max_slices)
+		return -EINVAL;
+	if (drv_data->version < LLCC_VERSION_5_0_0_0)
+		return -EOPNOTSUPP;
+	reg = LLCC_STAL_TRIGGER(desc->slice_id);
+	ret = regmap_write_bits(drv_data->bcast_regmap, reg, BIT(0), BIT(0));
+	if (ret)
+		return ret;
+	/* Flush the self-clearing trigger before the next frame. */
+	return regmap_read(drv_data->bcast_regmap, reg, &value);
+}
+EXPORT_SYMBOL_GPL(llcc_notif_staling_inc_counter);
+
 static int _qcom_llcc_cfg_program(const struct llcc_slice_config *config,
 				  const struct qcom_llcc_config *cfg)
 {
@@ -4419,6 +4882,38 @@ static struct regmap *qcom_llcc_init_mmio(struct platform_device *pdev, u8 index
 	return devm_regmap_init_mmio(&pdev->dev, base, &llcc_regmap_config);
 }
 
+static const struct llcc_slice_config *canoe_slice_table(struct device *dev)
+{
+	struct llcc_slice_config *table;
+	u32 slc;
+	int i, ret;
+
+	if (!IS_REACHABLE(CONFIG_QCOM_SOCINFO))
+		return ERR_PTR(-EOPNOTSUPP);
+	ret = qcom_socinfo_part_word(PART_SLC, true, &slc);
+	if (ret)
+		return ERR_PTR(ret);
+	if (!slc)
+		return canoe_data;
+	table = devm_kmemdup(dev, canoe_data, sizeof(canoe_data), GFP_KERNEL);
+	if (!table)
+		return ERR_PTR(-ENOMEM);
+
+	/* Both partial-SLC bins change only CPU MTE and ISLAND1. */
+	for (i = 0; i < ARRAY_SIZE(canoe_data); i++) {
+		if (table[i].usecase_id == LLCC_CPUMTE) {
+			table[i].priority = 1;
+			table[i].activate_on_init = false;
+			table[i].alloc_oneway_en = false;
+		} else if (table[i].usecase_id == LLCC_ISLAND1) {
+			table[i].max_cap = 4096;
+			table[i].bonus_ways = slc & GENMASK(31, 16) ?
+					      GENMASK(15, 0) : GENMASK(31, 16);
+		}
+	}
+	return table;
+}
+
 static int qcom_llcc_probe(struct platform_device *pdev)
 {
 	u32 num_banks;
@@ -4522,13 +5017,20 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 	}
 
 	llcc_cfg = cfg->sct_data;
+	if (cfg == &canoe_cfg) {
+		llcc_cfg = canoe_slice_table(dev);
+		if (IS_ERR(llcc_cfg)) {
+			ret = PTR_ERR(llcc_cfg);
+			goto err;
+		}
+	}
 	sz = cfg->size;
 
 	for (i = 0; i < sz; i++)
 		if (llcc_cfg[i].slice_id > drv_data->max_slices)
 			drv_data->max_slices = llcc_cfg[i].slice_id;
 
-	drv_data->bitmap = devm_bitmap_zalloc(dev, drv_data->max_slices,
+	drv_data->bitmap = devm_bitmap_zalloc(dev, drv_data->max_slices + 1,
 					      GFP_KERNEL);
 	if (!drv_data->bitmap) {
 		ret = -ENOMEM;
@@ -4564,11 +5066,12 @@ static int qcom_llcc_probe(struct platform_device *pdev)
 
 	return 0;
 err:
-	drv_data = ERR_PTR(-ENODEV);
+	drv_data = ERR_PTR(ret == -EPROBE_DEFER ? -EPROBE_DEFER : -ENODEV);
 	return ret;
 }
 
 static const struct of_device_id qcom_llcc_of_match[] = {
+	{ .compatible = "qcom,canoe-llcc", .data = &canoe_cfgs },
 	{ .compatible = "qcom,ipq5424-llcc", .data = &ipq5424_cfgs},
 	{ .compatible = "qcom,qcs615-llcc", .data = &qcs615_cfgs},
 	{ .compatible = "qcom,qcs8300-llcc", .data = &qcs8300_cfgs},

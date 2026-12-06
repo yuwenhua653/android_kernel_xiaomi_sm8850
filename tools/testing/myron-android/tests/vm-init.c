@@ -288,6 +288,33 @@ void _start(void)
 	}
 	require(ret,"read manifest"); closefd(manifest); closefd(kmsg);
 	if (len != prefix) require(-22,"incomplete manifest");
+	fd = op("/sys/module/msm_geni_serial", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/msm_geni_serial", 0);
+		require(fd, "GENI HS UART platform driver");
+		closefd(fd);
+		say("MYRON_HSUART_DRIVER_OK\n");
+	}
+	fd = op("/sys/module/cambistmclkcc_canoe", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/cambistmclkcc-canoe", 0);
+		require(fd, "Canoe camera sensor clock controller registration");
+		closefd(fd);
+		say("MYRON_SENSOR_MCLK_DRIVER_OK\n");
+	}
+	fd = op("/sys/module/btpower", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/bt_power", 0);
+		require(fd, "Bluetooth power driver registration");
+		closefd(fd);
+		fd = op("/sys/class/bt-dev/btpower/dev", 0);
+		require(fd, "Bluetooth power character device");
+		closefd(fd);
+		say("MYRON_BTPOWER_DRIVER_OK\n");
+	}
 	fd = op("/sys/module/qca_cld3_peach_v2", 0);
 	if (fd >= 0) {
 		closefd(fd);

@@ -918,6 +918,13 @@ config SERIAL_QCOM_GENI
 	depends on QCOM_GENI_SE
 	select SERIAL_CORE
 
+config SERIAL_MYRON_GENI_HS
+	tristate "Canoe high-speed GENI UART for Bluetooth"
+	depends on TARGET_PRODUCT_MYRON && QCOM_GENI_SE && SERIAL_CORE && PM
+	help
+	  Use the stock hsuart alias and GENI runtime power ioctls used by the
+	  Android Bluetooth transport. The debug console uses SERIAL_QCOM_GENI.
+
 config SERIAL_QCOM_GENI_CONSOLE
 	bool "QCOM GENI Serial Console support"
 	depends on SERIAL_QCOM_GENI

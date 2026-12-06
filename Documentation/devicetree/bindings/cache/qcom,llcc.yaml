@@ -20,6 +20,7 @@ description: |
 properties:
   compatible:
     enum:
+      - qcom,canoe-llcc
       - qcom,ipq5424-llcc
       - qcom,qcs615-llcc
       - qcom,qcs8300-llcc
@@ -68,6 +69,25 @@ required:
   - reg-names
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,canoe-llcc
+    then:
+      properties:
+        reg:
+          minItems: 6
+          maxItems: 6
+        reg-names:
+          items:
+            - const: llcc0_base
+            - const: llcc1_base
+            - const: llcc2_base
+            - const: llcc3_base
+            - const: llcc_broadcast_or_base
+            - const: llcc_broadcast_and_base
+
   - if:
       properties:
         compatible:

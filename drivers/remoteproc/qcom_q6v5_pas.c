@@ -1733,12 +1733,13 @@ static const struct qcom_pas_data canoe_adsp = {
 };
 
 #if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
-#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM)
+#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM) || IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP)
 static const struct qcom_pas_data canoe_cdsp = {
-	.canoe_rails = 3, .boot_delay = 36,
+	.canoe_rails = 3, .boot_delay = IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP) ? 0 : 36,
 	.crash_reason_smem = 601, .smem_host_id = 5, .minidump_id = 7,
 	.firmware_name = "cdsp.mdt", .dtb_firmware_name = "cdsp_dtb.mdt",
-	.pas_id = 18, .dtb_pas_id = 0x25, .auto_boot = true,
+	.pas_id = 18, .dtb_pas_id = 0x25,
+	.auto_boot = !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP),
 	.load_state = "cdsp", .ssr_name = "cdsp", .sysmon_name = "cdsp", .ssctl_id = 0x17,
 };
 
@@ -1757,7 +1758,7 @@ static const struct qcom_pas_data canoe_modem = {
 static const struct of_device_id qcom_pas_of_match[] = {
 	{ .compatible = "qcom,canoe-adsp-pas", .data = &canoe_adsp },
 #if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
-#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM)
+#if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM) || IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP)
 	{ .compatible = "qcom,canoe-cdsp-pas", .data = &canoe_cdsp },
 #endif
 	{ .compatible = "qcom,canoe-modem-pas", .data = &canoe_modem },

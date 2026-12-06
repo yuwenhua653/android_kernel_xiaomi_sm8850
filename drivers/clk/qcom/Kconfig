@@ -1430,6 +1430,13 @@ config SM_TCSRCC_8650
 	  Support for the TCSR clock controller on SM8650 devices.
 	  Say Y if you want to use peripheral devices such as SD/UFS.
 
+config SM_CAMBISTMCLKCC_CANOE
+	tristate "Canoe Camera Sensor MCLK Controller"
+	depends on ARM64 || COMPILE_TEST
+	select PM_CLK
+	help
+	  Drive the eight sensor master clocks on SM8850.
+
 config SM_DISPCC_CANOE
 	bool "Canoe Display Clock Controller"
 	depends on ARM64 && REGULATOR && QCOM_CRM_V2=y

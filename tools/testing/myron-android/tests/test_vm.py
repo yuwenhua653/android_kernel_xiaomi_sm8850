@@ -168,6 +168,20 @@ def main():
             if "MYRON_VM_ICC_OK" not in output:
                 raise RuntimeError("missing compiled Canoe ICC path checks")
             print("PASS Canoe ICC routing, PCIe client deferral and unrelated Root Port")
+        if "msm_geni_serial" in ordered:
+            uart = a.signed_dir / "msm_geni_serial.ko" if a.signed_dir else objects["msm_geni_serial"]
+            if "MYRON_HSUART_DRIVER_OK" not in output or "Cqcom,msm-geni-serial-hs" not in value(uart, "alias"):
+                raise RuntimeError("missing GENI high-speed UART driver or board alias")
+        if "cambistmclkcc_canoe" in ordered:
+            mclk = a.signed_dir / "cambistmclkcc_canoe.ko" if a.signed_dir else objects["cambistmclkcc_canoe"]
+            if "MYRON_SENSOR_MCLK_DRIVER_OK" not in output or "Cqcom,canoe-cambistmclkcc" not in value(mclk, "alias"):
+                raise RuntimeError("missing Canoe sensor clock platform driver or alias")
+            print("PASS Canoe camera sensor clock platform driver registration and board alias")
+        if "btpower" in ordered:
+            driver = a.signed_dir / "btpower.ko" if a.signed_dir else objects["btpower"]
+            if "MYRON_BTPOWER_DRIVER_OK" not in output or "Cqcom,wcn786x" not in value(driver, "alias"):
+                raise RuntimeError("WCN786x power driver registration, char device or board alias missing")
+            print("PASS Bluetooth power platform driver and character device registration")
         if "qca_cld3_peach_v2" in ordered and "MYRON_PEACH_NO_ENDPOINT_OK" not in output:
             raise RuntimeError("missing no-endpoint control")
         if "qca_cld3_peach_v2" in ordered:

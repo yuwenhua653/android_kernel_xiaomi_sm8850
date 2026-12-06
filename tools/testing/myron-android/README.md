@@ -45,9 +45,9 @@ python3 "$d/check_hardware.py" /path/to/merged/boards --firmware /path/to/firmwa
 python3 "$d/test_mdt_firmware.py" "$PWD" /path/to/merged/boards/0.dtb /path/to/firmware
 ```
 
-The board directory holds all eight numbered merged DTBs. The firmware directory combines the matching ROM's modem and modemfirmware image directories. The checks verify board hashes and suppliers, the Peach P11U board file, IPA 5.5 firmware, TFA container and the userspace device interfaces. The real MDT loader runs against split ADSP and modem images with a mock secure monitor. On-device authentication and radio or audio behavior require the actual hardware.
+The board directory holds all eight numbered merged DTBs. The firmware directory combines the matching ROM's modem and modemfirmware image directories. The checks verify board hashes and suppliers, the Peach P11U board file, IPA 5.5 firmware, TFA container and the userspace device interfaces. The real MDT loader runs against split ADSP, modem and CDSP images with a mock secure monitor. On-device authentication and radio or audio behavior require the actual hardware.
 
-The group test boots four guests on the same Image. Each includes the v30 module names rebuilt for the current kernel. The WLAN group pulls in IPA through qcacld. The modem and audio groups share the PAS driver. The test verifies that the union covers the signed image and keeps the original load order for each subset.
+The group test boots desktop, WLAN, Bluetooth, modem, audio and camera-supplier groups on the same Image. Each includes the v30 module names rebuilt for the current kernel. The WLAN group pulls in IPA through qcacld. The modem and audio groups share the PAS driver. The test verifies that the union covers the signed image and keeps the original load order for each subset.
 
 For a Wi-Fi-only device trial, pair the v30 `vendor_dlkm/etc` files with
 `profiles/wlan/vendor_dlkm/lib/modules/modules.load`. The list contains the
@@ -60,3 +60,16 @@ fabric tables and checks PCIe node 4003 through DDR node 4512, the IPA clock,
 and the six BCM resource indices. The host checks the five CRM power states
 and failure propagation. The full hardware profile exercises PAS and physical
 audio separately.
+
+Before packaging a candidate for all five hardware functions, run the full
+hardware inventory on the Image and files extracted from vendor_dlkm:
+
+```sh
+python3 "$d/check_hardware_release.py" --out "$OUT_DIR/kernel" --image /path/to/extracted/Image \
+    --signed-dir /path/to/extracted/lib/modules --properties /path/to/extracted/etc/build.prop
+```
+
+A nonzero exit lists missing hardware dependencies. Run this check together
+with the eight board and firmware checks and signed guest tests above. QEMU
+exercises module loading and driver registration. Real RF, the secure DSPs,
+audio playback and camera streaming require the phone.

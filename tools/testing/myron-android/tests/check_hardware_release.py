@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Check the full Myron hardware profile against the files intended for release."""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+
+
+# Firmware transports, codec components and clock suppliers can be required
+# without generating an ELF dependency on the eventual consumer.
+REQUIRED = {
+    "Wi-Fi": ("cnss2", "mhi", "qrtr_mhi", "qca_cld3_peach_v2"),
+    "Bluetooth": ("msm_geni_serial", "btpower"),
+    "Modem": ("qcom_q6v5_pas", "rmnet_core", "ipam", "smem_mailbox"),
+    "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm"),
+    "Camera": ("camera", "frpc_adsprpc", "qcom_q6v5_pas"),
+}
+ALIASES = {
+    "Wi-Fi": ("platform:cnss-peach-hdd", "mhi:IPCR", "of:N*T*Cqcom,cnss-peach"),
+    "Bluetooth": ("of:N*T*Cqcom,wcn786x", "of:N*T*Cqcom,pmh0104-gpio",
+                  "of:N*T*Cqcom,msm-geni-serial-hs"),
+    "Modem": ("of:N*T*Cqcom,canoe-modem-pas", "of:N*T*Cqcom,rmnet-ipa3"),
+    "Audio": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,canoe-asoc-snd", "i2c:tfa98xx"),
+    "Camera": ("of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
+               "of:N*T*Cqcom,canoe-camcc", "of:N*T*Cqcom,canoe-llcc"),
+}
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").digest()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("out", "image", "signed-dir", "properties"):
+        parser.add_argument("--" + name, type=Path, required=True)
+    args = parser.parse_args()
+    out, modules = args.out, args.signed_dir
+    errors = []
+    if digest(args.image) != digest(out / "arch/arm64/boot/Image"):
+        errors.append("Image does not match the build supplying the kernel metadata")
+    release = (out / "include/config/kernel.release").read_text().strip()
+    order = (modules / "modules.load").read_text().split()
+    paths = {f.stem: f for f in modules.glob("*.ko")}
+    if len(order) != len(set(order)) or set(order) != paths.keys():
+        errors.append("modules.load differs from module inventory")
+    # Each built-in record has a module name prefix, e.g. pinctrl_spmi_gpio.alias=...
+    records = (out / "modules.builtin.modinfo").read_bytes().decode().split("\0")
+    aliases = {record.split(".alias=", 1)[1] for record in records if ".alias=" in record}
+    loaded = set()
+    for name in order:
+        if name not in paths:
+            continue
+        lines = subprocess.check_output(["modinfo", str(paths[name])], text=True).splitlines()
+        fields = {}
+        for line in lines:
+            key, _, value = line.partition(":")
+            fields.setdefault(key, []).append(value.strip())
+        aliases.update(fields.get("alias", []))
+        if fields.get("name") != [name]:
+            errors.append(f"{name}: internal module name differs from load-list entry")
+        if not fields.get("signer", [""])[0] or fields.get("vermagic", [""])[0].split()[:1] != [release]:
+            errors.append(f"{name}: missing signature or wrong kernel release")
+        deps = fields.get("depends", [""])[0].replace("-", "_").split(",")
+        missing = sorted(set(filter(None, deps)) - loaded)
+        if missing:
+            errors.append(f"{name}: unavailable earlier in modules.load: {', '.join(missing)}")
+        loaded.add(name)
+
+    baseline = Path(__file__).resolve().parents[1] / "profiles/v30/vendor_dlkm/lib/modules/modules.load"
+    missing = set(baseline.read_text().split()) - loaded
+    if missing:
+        errors.append("desktop baseline: " + ", ".join(sorted(missing)))
+    props = dict(line.split("=", 1) for line in args.properties.read_text().splitlines()
+                 if "=" in line and not line.lstrip().startswith("#"))
+    opts = modules / "modules.options"
+    links = [line.split("#", 1)[0].split() for line in opts.read_text().splitlines()] if opts.exists() else []
+
+    for group, required in REQUIRED.items():
+        gaps = sorted(set(required) - loaded) + sorted(set(ALIASES[group]) - aliases)
+        if group == "Audio":
+            if props.get("vendor.audio.hal.stubmode") != "0":
+                gaps.append("physical audio HAL disabled")
+            if not any(o[:2] == ["options", "machine_dlkm"] and "myron_tfa_links=1" in o[2:] for o in links):
+                gaps.append("missing TFA links option")
+        if group == "Camera" and "camera" in loaded:
+            if b"qcom,cam-req-mgr\0" not in paths["camera"].read_bytes():
+                gaps.append("no request-manager driver in camera.ko")
+        if gaps:
+            errors.append(group + ": " + ", ".join(gaps))
+        else:
+            print(f"PASS {group} module, supplier and profile checks")
+    for error in errors:
+        print("BLOCKED " + error, file=sys.stderr)
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

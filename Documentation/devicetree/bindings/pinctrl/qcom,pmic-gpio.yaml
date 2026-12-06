@@ -60,11 +60,17 @@ properties:
           - qcom,pmc8180c-gpio
           - qcom,pmc8380-gpio
           - qcom,pmd8028-gpio
+          - qcom,pmd802x-gpio
           - qcom,pmi632-gpio
+          - qcom,pmh0104-gpio
+          - qcom,pmk8850-gpio
           - qcom,pmi8950-gpio
           - qcom,pmi8994-gpio
           - qcom,pmi8998-gpio
+          - qcom,pmh0110-gpio
           - qcom,pmih0108-gpio
+          - qcom,pmh0101-gpio
+          - qcom,pmih010x-gpio
           - qcom,pmiv0104-gpio
           - qcom,pmk8350-gpio
           - qcom,pmk8550-gpio
@@ -148,6 +154,7 @@ allOf:
               - qcom,pm8450-gpio
               - qcom,pm8916-gpio
               - qcom,pmd8028-gpio
+              - qcom,pmd802x-gpio
               - qcom,pmk8350-gpio
               - qcom,pmr735a-gpio
               - qcom,pmr735b-gpio
@@ -191,6 +198,8 @@ allOf:
               - qcom,pm8950-gpio
               - qcom,pm8953-gpio
               - qcom,pmi632-gpio
+              - qcom,pmh0104-gpio
+              - qcom,pmk8850-gpio
     then:
       properties:
         gpio-line-names:
@@ -304,6 +313,7 @@ allOf:
           contains:
             enum:
               - qcom,pmi8998-gpio
+              - qcom,pmh0110-gpio
     then:
       properties:
         gpio-line-names:
@@ -319,6 +329,8 @@ allOf:
           contains:
             enum:
               - qcom,pmih0108-gpio
+              - qcom,pmh0101-gpio
+              - qcom,pmih010x-gpio
     then:
       properties:
         gpio-line-names:

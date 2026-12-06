@@ -69,6 +69,36 @@ def board(blob):
     assert "qcom,canoe-gcc" in strings(refs[gcc][1]["compatible"])
     assert cells(one("qcom,canoe-pcie-pdc")[1]["reg"]) == (0,0xb370000,0,0x10000)
     assert strings(one("qcom,pcie-crm-v3")[1]["label"]) == ["pcie_crm"]
+    _, cache = one("qcom,canoe-llcc")
+    assert strings(cache["reg-names"]) == [
+        "llcc0_base", "llcc1_base", "llcc2_base", "llcc3_base",
+        "llcc_broadcast_or_base", "llcc_broadcast_and_base"]
+    _, camcc = one("qcom,canoe-camcc")
+    assert cells(camcc["reg"])[1] == 0x956d000
+    for rail in ("vdd_mm", "vdd_mx", "vdd_mxc", "vdd_mm_mxc_voter"):
+        assert cells(camcc[rail + "-supply"])[0] in refs
+    _, mclk = one("qcom,canoe-cambistmclkcc")
+    assert cells(mclk["reg"]) == (0, 0x1760000, 0, 0x6000)
+    assert "regulator" in refs[cells(mclk["vdd_mx-supply"])[0]][0]
+    assert strings(mclk["clock-names"]) == ["bi_tcxo", "sleep_clk", "iface"]
+    sensors = with_compat("qcom,cam-sensor") + with_compat("qcom,cam-i2c-sensor")
+    clocks = {}
+    for path, sensor in sensors:
+        assert strings(sensor["clock-names"]) == ["cam_clk"]
+        supplier, index = cells(sensor["clocks"])
+        assert supplier == cells(mclk["phandle"])[0]
+        clocks[path.rsplit("/", 1)[1]] = index
+    assert clocks == {f"qcom,cam-sensor{n}": idx for n, idx in enumerate((12, 10, 6, 8))}
+    _, bt = one("qcom,wcn786x")
+    assert strings(bt["clock-names"]) == ["bt_rf_clk1"]
+    for prop, pin in (("qcom,bt-reset-gpio", 5), ("qcom,bt-fmd-clk-gpio", 6)):
+        phandle, number, flags = cells(bt[prop])
+        assert number == pin and "qcom,pmh0104-gpio" in strings(refs[phandle][1]["compatible"])
+    uart = tree[strings(tree["/aliases"]["hsuart0"])[0]]
+    assert "qcom,msm-geni-serial-hs" in strings(uart["compatible"])
+    assert cells(uart["reg"]) == (0x1994000, 0x4000)
+    assert strings(uart["clock-names"]) == ["se-clk"] and cells(uart["qcom,wakeup-byte"]) == (0xfd,)
+    assert strings(uart["interconnect-names"]) == ["qup-core", "qup-config", "qup-memory"]
     _, cnss = one("qcom,cnss-peach")
     assert cells(cnss["supported-ids"]) == (0x110e,) and cells(cnss["qcom,wlan-rc-num"]) == (0,)
     assert cells(cnss["mpm_wake_set_gpios"]) == (18,19)
@@ -84,7 +114,15 @@ def board(blob):
     assert cells(regions[2][1]["alloc-ranges"]) == (0,0,0,0xffffffff)
     assert strings(modem["firmware-name"]) == ["modem.mdt","modem_dtb.mdt"]
     assert strings(adsp["firmware-name"]) == ["adsp.mdt","adsp_dtb.mdt"]
-    for node in (n, adsp_name):
+    cdsp_name, cdsp = one("qcom,canoe-cdsp-pas")
+    assert strings(cdsp["firmware-name"]) == ["cdsp.mdt", "cdsp_dtb.mdt"]
+    assert [refs[h][0].split("/")[-1].split("@")[0] for h in cells(cdsp["memory-region"])] == [
+        "cdsp_region", "q6_cdsp_dtb_region"]
+    for rail in ("cx", "mx", "nsp"):
+        assert cells(cdsp[rail + "-uV-uA"]) == (384, 100000)
+        assert cells(cdsp[rail + "-supply"])[0] in refs
+    assert "crypto_ddr" in strings(cdsp["interconnect-names"])
+    for node in (n, adsp_name, cdsp_name):
         assert any("IPCRTR" in strings(p.get("qcom,glink-channels",b"")) for k,p in tree.items() if k.startswith(node+"/"))
     _, rmt = one("qcom,sharedmem-uio")
     assert strings(rmt["reg-names"]) == ["rmtfs"] and cells(rmt["qcom,client-id"]) == (1,)
@@ -98,7 +136,7 @@ def board(blob):
     assert cells(gpi["reg"])[1] == 0x01900000 and cells(gpi["qcom,gpii-mask"]) == (0x1e,)
     assert strings(one("qcom,canoe-asoc-snd")[1]["qcom,model"]) == ["canoe-mtp-snd-card"]
     return {name: (cells(refs[x][1]["reg"])[1], cells(refs[x][1]["reg"])[3])
-            for p in (adsp,modem) for name,x in zip(strings(p["firmware-name"]),cells(p["memory-region"]))}
+            for p in (adsp,modem,cdsp) for name,x in zip(strings(p["firmware-name"]),cells(p["memory-region"]))}
 
 def mdt(directory, name, region):
     b = (directory/name).read_bytes()
@@ -144,7 +182,7 @@ def main():
         assert hashlib.sha256(blob).hexdigest() == expected["merged_sha256"]
         resources.append(board(blob))
     assert len(resources) == 8
-    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO and ADSP/TDM/3 I2C amplifiers")
+    print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, main camera rails and 4 sensor MCLK routes")
     if a.firmware:
         for name in resources[0]:
             for region in sorted({board_regions[name] for board_regions in resources}):

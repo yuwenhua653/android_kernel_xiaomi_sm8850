@@ -59,6 +59,8 @@ if __name__ == "__main__":
            "qcom_pas_load", "qcom_pas_start", "qcom_pas_stop"])
     check("ipa_dump", a.modules / "qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_elf_dump.c",
           ["ipa_ssr_driver_dump_register_region", "ipa_ssr_driver_dump_init", "ipa_ipc_logs_register_each_page"])
+    check("cache_frame", a.kernel / "drivers/soc/qcom/llcc-qcom.c",
+          ["llcc_configure_staling_mode", "llcc_notif_staling_inc_counter"])
     check("audio", a.modules / "qcom/opensource/audio-kernel/dsp/msm_audio_ion.c",
           ["msm_audio_sg_phys_range", "msm_audio_set_ownership", "msm_audio_release_entry"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
@@ -76,5 +78,7 @@ if __name__ == "__main__":
           ["msm_pcie_sm_extent", "msm_pcie_write_sm_override", "msm_pcie_bind_sm_overrides",
            "msm_pcie_sm_override_init", "msm_pcie_syscore_resume", "msm_pcie_cesta_load_sm_seq",
            "msm_pcie_cesta_init"], sm_program_flags(a.boot_dtb) if a.boot_dtb else ())
+    check("wlan_command", a.modules / "qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c",
+          ["hdd_validate_wlan_string"])
     check("wlan_probe", a.modules / "qcom/opensource/wlan/qcacld-3.0/core/hdd/src/wlan_hdd_main.c",
           ["hdd_peach_probe", "hdd_peach_remove"])

@@ -252,8 +252,16 @@ config QCOM_MYRON_PAS_MODEM
 	depends on TARGET_PRODUCT_MYRON && QCOM_Q6V5_PAS && !QCOM_MYRON_PAS_ADSP_ONLY
 	depends on UIO_QCOM_RMTFS
 	help
-	  Keep CDSP disabled. Require the RMTFS UIO supplier before exposing
+	  Require the RMTFS UIO supplier before exposing
 	  the modem to Android's remote processor loader.
+
+config QCOM_MYRON_PAS_CDSP
+	bool "Myron demand-started compute DSP"
+	depends on QCOM_MYRON_PAS_MODEM
+	help
+	  Expose the Canoe CDSP to Android through remoteproc. In this profile
+	  only a client request starts it, using the matching cdsp and cdsp_dtb
+	  firmware images.
 
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"

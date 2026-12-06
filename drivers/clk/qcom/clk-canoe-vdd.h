@@ -125,6 +125,8 @@ static int canoe_apply_votes(void)
 	int ret;
 
 	for (id = 0; id < ARRAY_SIZE(wanted); id++) {
+		if (!canoe_supplies.names[id])
+			continue;
 		if (canoe_handoff)
 			wanted[id] = canoe_supplies.handoff_level;
 		for (i = 0; i < canoe_supplies.nvotes; i++)
@@ -279,8 +281,11 @@ static int canoe_init_voltage(struct device *dev, struct regmap *regmap)
 		return -ENOMEM;
 	saved->dev = dev;
 	for (i = 0; i < CANOE_NUM_RAILS; i++) {
-		struct regulator *reg = devm_regulator_get_optional(dev, names[i]);
+		struct regulator *reg;
 
+		if (!names[i])
+			continue;
+		reg = devm_regulator_get_optional(dev, names[i]);
 		if (IS_ERR(reg))
 			return PTR_ERR(reg);
 		canoe_rails[i].reg = reg;
