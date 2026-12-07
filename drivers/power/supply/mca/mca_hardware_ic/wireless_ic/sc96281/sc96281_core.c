@@ -84,7 +84,7 @@ static const struct regmap_config sc96281_regmap_config = {
 };
 
 static int __sc96281_read_block(struct sc96281 *sc, uint16_t reg, uint8_t *data,
-				uint8_t length)
+				size_t length)
 {
 	int ret;
 
@@ -97,7 +97,7 @@ static int __sc96281_read_block(struct sc96281 *sc, uint16_t reg, uint8_t *data,
 }
 
 static int __sc96281_write_block(struct sc96281 *sc, uint16_t reg,
-				 uint8_t *data, uint8_t length)
+				 uint8_t *data, size_t length)
 {
 	int ret;
 
@@ -110,131 +110,84 @@ static int __sc96281_write_block(struct sc96281 *sc, uint16_t reg,
 	return ret;
 }
 
-static int sc96281_read_block(struct sc96281 *sc, uint16_t reg, uint8_t *data,
-			      uint8_t len)
+/* The OEM cust_rx/cust_tx host register maps are 0x200 bytes. Block
+ * operations are aligned to four bytes; keep the older bounded wire
+ * transfer size, and do not enter programming/register-debug apertures. */
+static int sc96281_aligned_span(u16 reg, size_t len, u16 *start,
+				size_t *offset, size_t *span)
+{
+	if (!len || reg >= 0x200 || len > 0x200 - reg)
+		return -EINVAL;
+	*start = reg & ~3U;
+	*offset = reg - *start;
+	*span = ALIGN(*offset + len, 4);
+	return *span <= 252 ? 0 : -EMSGSIZE;
+}
+
+static int sc96281_read_block(struct sc96281 *sc, u16 reg, u8 *data, size_t len)
 {
 	int ret;
-	uint16_t alignAddr = reg & 0XFFFFFFFC;
-	uint32_t alignOffs = reg % 4;
-	uint8_t ext = (reg + len) % 4;
-	uint16_t length = len;
-	uint8_t *pbuf = NULL;
+	u16 start;
+	size_t offset, span;
+	u8 *pbuf;
 
-	if (sc->fw_program) {
-		mca_log_err("firmware programming\n");
-		return -1;
-	}
-
-	mutex_lock(&sc->i2c_rw_lock);
-	length += alignOffs;
-	if (ext != 0) {
-		length += (4 - ext);
-	}
-
-	pbuf = kzalloc(length, GFP_KERNEL);
-	if (!pbuf) {
-		mutex_unlock(&sc->i2c_rw_lock);
+	if (!data)
+		return -EINVAL;
+	ret = sc96281_aligned_span(reg, len, &start, &offset, &span);
+	if (ret)
+		return ret;
+	pbuf = kmalloc(span, GFP_KERNEL);
+	if (!pbuf)
 		return -ENOMEM;
-	}
-
-	ret = __sc96281_read_block(sc, alignAddr, pbuf, length);
-	if (ret) {
-		mca_log_err("read fail\n");
-	} else {
-		memcpy(data, pbuf + alignOffs, len);
-	}
-
-	kfree(pbuf);
+	mutex_lock(&sc->i2c_rw_lock);
+	if (sc->fw_program)
+		ret = -EBUSY;
+	else
+		ret = __sc96281_read_block(sc, start, pbuf, span);
+	if (!ret)
+		memcpy(data, pbuf + offset, len);
 	mutex_unlock(&sc->i2c_rw_lock);
-
+	kfree(pbuf);
 	return ret;
 }
 
-static int __sc96281_write_read_block(struct sc96281 *sc, uint16_t reg,
-				      uint8_t *data, uint8_t len)
+static int sc96281_write_block(struct sc96281 *sc, u16 reg, u8 *data, size_t len)
 {
 	int ret;
-	uint16_t alignAddr = reg & 0XFFFFFFFC;
-	uint32_t alignOffs = reg % 4;
-	uint8_t ext = (reg + len) % 4;
-	uint16_t length = len;
-	uint8_t *pbuf = NULL;
+	u16 start;
+	size_t offset, span;
+	u8 *pbuf;
 
-	length += alignOffs;
-	if (ext != 0) {
-		length += (4 - ext);
-	}
-
-	pbuf = kzalloc(length, GFP_KERNEL);
-	if (!pbuf) {
+	if (!data)
+		return -EINVAL;
+	ret = sc96281_aligned_span(reg, len, &start, &offset, &span);
+	if (ret)
+		return ret;
+	pbuf = kzalloc(span, GFP_KERNEL);
+	if (!pbuf)
 		return -ENOMEM;
-	}
-
-	ret = __sc96281_read_block(sc, alignAddr, pbuf, length);
-	if (ret) {
-		mca_log_err("read fail\n");
-	} else {
-		memcpy(data, pbuf + alignOffs, len);
-	}
-
-	kfree(pbuf);
-
-	return ret;
-}
-
-static int sc96281_write_block(struct sc96281 *sc, uint16_t reg, uint8_t *data,
-			       uint8_t len)
-{
-	int ret;
-	uint16_t alignAddr = reg & 0XFFFFFFFC;
-	uint32_t alignOffs = reg % 4;
-	uint8_t ext = (reg + len) % 4;
-	uint16_t length = len;
-	uint8_t *pbuf = NULL;
-
-	if (sc->fw_program) {
-		mca_log_err("firmware programming\n");
-		return -1;
-	}
-
 	mutex_lock(&sc->i2c_rw_lock);
-	pbuf = kzalloc(len + 8, GFP_KERNEL);
-	if (!pbuf) {
-		mutex_unlock(&sc->i2c_rw_lock);
-		return -ENOMEM;
+	if (sc->fw_program) {
+		ret = -EBUSY;
+		goto out;
 	}
-	if (alignOffs != 0) {
-		ret = __sc96281_write_read_block(sc, alignAddr, pbuf, len + 8);
-		if (ret) {
-			mca_log_err(
-				"sc96281 block read failed: reg=0x%04X len=%d ret=%d\n",
-				alignAddr, alignOffs, ret);
-			goto write_fail;
-		}
-		memcpy(pbuf + alignOffs, data, length);
-		length += alignOffs;
-	} else {
-		memcpy(pbuf, data, length);
+	/* Only partial boundary words need a read. Never invent padding
+	 * bytes or issue a write after a failed read. */
+	if (offset) {
+		ret = __sc96281_read_block(sc, start, pbuf, 4);
+		if (ret)
+			goto out;
 	}
-
-	if (ext != 0) {
-		ret = __sc96281_write_read_block(sc, alignAddr + length,
-						 pbuf + length, 4 - ext);
-		if (ret) {
-			mca_log_err(
-				"sc96281 block read failed: reg=0x%04X len=%d ret=%d\n",
-				alignAddr + length, 4 - ext, ret);
-			goto write_fail;
-		}
-		length += (4 - ext);
+	if (offset + len < span && (!offset || span > 4)) {
+		ret = __sc96281_read_block(sc, start + span - 4, pbuf + span - 4, 4);
+		if (ret)
+			goto out;
 	}
-
-	ret = __sc96281_write_block(sc, alignAddr, pbuf, length);
-
-write_fail:
-	kfree(pbuf);
+	memcpy(pbuf + offset, data, len);
+	ret = __sc96281_write_block(sc, start, pbuf, span);
+out:
 	mutex_unlock(&sc->i2c_rw_lock);
-
+	kfree(pbuf);
 	return ret;
 }
 
@@ -3099,9 +3052,11 @@ static int __init sc96281_myron_init(void)
 	return i2c_add_driver(&sc96281_wireless_charger_driver);
 }
 module_init(sc96281_myron_init);
-/* No module_exit: MCA retains callbacks and has no synchronized unregister API. */
+/* Keep the native qualification module resident; the full policy stop
+ * sequence has not yet been qualified on the physical handset. */
 
 MODULE_DESCRIPTION("SC SC96281 Wireless Charge Driver");
+MODULE_VERSION("myron-v45-qup4-native");
 MODULE_AUTHOR("tianye9@xiaomi.com");
 MODULE_LICENSE("GPL v2");
 

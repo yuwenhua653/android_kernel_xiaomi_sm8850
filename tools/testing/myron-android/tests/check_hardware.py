@@ -209,6 +209,31 @@ def board(blob):
         assert cells(gpi.get("qcom,static-gpii-mask", bytes(4))) == (fixed,)
         assert cells(gpi["qcom,gpi-ee-offset"]) == (0x10000,)
         assert cells(gpi["qcom,ev-factor"]) == (1,)
+    # The wireless receiver uses another SE on the same physical QUP4 as
+    # touch. Its dynamic GPI channels must not take the fixed touch pair.
+    qup4 = "/soc/qcom,qupv3_4_geni_se@1ac0000"
+    assert cells(tree[qup4]["reg"]) == (0, 0x1ac0000, 0, 0x2000)
+    assert cells(tree[qup4]["iommus"])[1] == 0x523
+    gpi4 = gpios[0x1a00000]
+    gpi_ph, = cells(gpi4["phandle"])
+    assert cells(gpi4["iommus"])[1] == 0x536
+    touch = tree[qup4 + "/spi@1a80000"]
+    assert cells(touch["reg"]) == (0x1a80000, 0x4000)
+    assert cells(touch["dmas"]) == (gpi_ph, 0, 0, 1, 64, 2, gpi_ph, 1, 0, 1, 64, 2)
+    assert "qcom,la-vm" in touch and strings(touch["status"]) in (["ok"], ["okay"])
+    assert strings(tree[qup4 + "/spi@1a80000/focaltech_ts@0"]["compatible"]) == ["focal,touch-spi"]
+    receiver = qup4 + "/i2c@1a8c000"
+    i2c4 = tree[receiver]
+    assert cells(i2c4["reg"]) == (0x1a8c000, 0x4000)
+    assert cells(i2c4["dmas"]) == (gpi_ph, 0, 3, 3, 64, 0, gpi_ph, 1, 3, 3, 64, 0)
+    assert strings(i2c4["clock-names"]) == ["se-clk"] and "qcom,shared" not in i2c4
+    assert strings(i2c4["status"]) in (["ok"], ["okay"])
+    children = [(n, p) for n, p in tree.items() if n.rsplit("/", 1)[0] == receiver
+                and strings(p.get("status", b"okay\0")) in (["ok"], ["okay"])]
+    assert len(children) == 1
+    path, sc = children[0]
+    assert path.endswith("/sc96281@33") and cells(sc["reg"]) == (0x33,)
+    assert strings(sc["compatible"]) == ["sc,sc96281-wireless-charger"]
     lpi_name, lpi = one("qcom,lpi-pinctrl")
     assert strings(lpi["clock-names"]) == ["lpass_core_hw_vote", "lpass_audio_hw_vote"]
     core, core_index, audio, audio_index = cells(lpi["clocks"])
@@ -224,6 +249,19 @@ def board(blob):
             assert all(refs[x][0].startswith(lpi_name + "/") for x in cells(gpio[prop]))
     _, sound_card = one("qcom,canoe-asoc-snd")
     assert cells(sound_card["qcom,wcn-bt"]) == (1,)
+    assert cells(sound_card["qcom,wcd-disabled"]) == (1,)
+    assert cells(sound_card["qcom,wsa-max-devs"]) == (0,)
+    assert cells(sound_card["qcom,tdm-audio-intf"]) == (1,)
+    assert strings(sound_card["asoc-codec-names"]) == [
+        "msm-stub-codec.1", "lpass-cdc", "wcd939x_codec", "swr-haptics"]
+    codecs = [refs[h][1] for h in cells(sound_card["asoc-codec"])]
+    assert [strings(p["compatible"]) for p in codecs] == [["qcom,msm-stub-codec"],
+        ["qcom,lpass-cdc"], ["qcom,wcd939x-codec"], ["qcom,pmih010x-swr-haptics"]]
+    assert strings(codecs[2]["status"]) == ["disabled"]
+    assert all(strings(p.get("status", b"okay\0")) in (["ok"], ["okay"]) for i,p in enumerate(codecs) if i != 2)
+    ssr = [refs[h][1] for h in cells(sound_card["qcom,msm_audio_ssr_devs"])]
+    assert [strings(p["compatible"]) for p in ssr] == [["qcom,gpr"], ["qcom,lpi-pinctrl"],
+        ["qcom,lpass-cdc"], ["qcom,lpass-bt-swr"]]
     slave_path, slave = one("qcom,btfmswr_slave")
     master = tree[slave_path.rsplit("/", 1)[0]]
     assert "qcom,swr-mstr" in strings(master["compatible"])
@@ -326,14 +364,18 @@ def main():
     a=parser.parse_args()
     known=json.loads(a.known.read_text())["boards"]
     resources=[]
+    roots=[]
     for i, expected in enumerate(known):
         blob=(a.boards/f"{expected.get('index', i)}.dtb").read_bytes()
         assert hashlib.sha256(blob).hexdigest() == expected["merged_sha256"]
+        roots.append(strings(nodes(blob)["/"]["compatible"]))
         resources.append(board(blob))
     assert len(resources) == 8
+    assert roots.count(["qcom,canoe"]) == roots.count(["qcom,canoep"]) == 4
     print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
     print("PASS sensor ADSP/GLINK, root and sensor SMMU CBs, protected display CMA, EVA bank and camera-display proxy on eight P11U trees")
     print("PASS WCN SoundWire master and slave, QUP2 DMA streams, both camera I2C controllers and their four clients, and three camera flash handles to PMH0101 channel 1 (500 mA) on all eight boards")
+    print("PASS four Canoe and four CanoeP roots, separate QUP4 touch and SC96281 SEs/DMA masks, the selected ASoC codecs and four SSR providers")
     if a.bluetooth:
         bluetooth_firmware(a.bluetooth)
     if a.firmware:

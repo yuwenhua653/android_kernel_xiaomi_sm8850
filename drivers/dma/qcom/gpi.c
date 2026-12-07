@@ -911,6 +911,15 @@ exit_irq:
 	return IRQ_HANDLED;
 }
 
+static bool gpi_myron_wireless(const struct gchan *gchan);
+
+static bool myron_gpi_i2c_completion_ok(u8 code, u16 status)
+{
+	/* Match the OEM GSI NACK, bus-protocol and arbitration-lost bits. */
+	return (code == MSM_GPI_TCE_SUCCESS || code == MSM_GPI_TCE_EOB ||
+		code == MSM_GPI_TCE_EOT) && !(status & ((BIT(1) | BIT(3) | BIT(4)) << 5));
+}
+
 /* process DMA Immediate completion data events */
 static void gpi_process_imed_data_event(struct gchan *gchan,
 					struct immediate_data_event *imed_event)
@@ -976,7 +985,9 @@ static void gpi_process_imed_data_event(struct gchan *gchan,
 			return;
 	}
 
-	if (imed_event->code == MSM_GPI_TCE_UNEXP_ERR)
+	if (imed_event->code == MSM_GPI_TCE_UNEXP_ERR ||
+	    (gpi_myron_wireless(gchan) &&
+	     !myron_gpi_i2c_completion_ok(imed_event->code, imed_event->status)))
 		result.result = DMA_TRANS_ABORTED;
 	else
 		result.result = DMA_TRANS_NOERROR;
@@ -1051,7 +1062,9 @@ static void gpi_process_xfer_compl_event(struct gchan *gchan,
 			return;
 	}
 
-	if (compl_event->code == MSM_GPI_TCE_UNEXP_ERR) {
+	if (compl_event->code == MSM_GPI_TCE_UNEXP_ERR ||
+	    (gpi_myron_wireless(gchan) &&
+	     !myron_gpi_i2c_completion_ok(compl_event->code, compl_event->status))) {
 		dev_err(gpii->gpi_dev->dev, "Error in Transaction\n");
 		result.result = DMA_TRANS_ABORTED;
 	} else {
@@ -1382,7 +1395,8 @@ static void gpi_ring_recycle_ev_element(struct gpi_ring *ring)
 static void gpi_free_ring(struct gpi_ring *ring,
 			  struct gpii *gpii)
 {
-	dma_free_coherent(gpii->gpi_dev->dev, ring->alloc_size,
+	if (ring->pre_aligned)
+		dma_free_coherent(gpii->gpi_dev->dev, ring->alloc_size,
 			  ring->pre_aligned, ring->dma_handle);
 	memset(ring, 0, sizeof(*ring));
 }
@@ -1456,12 +1470,21 @@ static void gpi_queue_xfer(struct gpii *gpii, struct gchan *gchan,
 }
 
 /* reset and restart transfer channel */
+static bool gpi_myron_wireless(const struct gchan *gchan)
+{
+	return IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C) &&
+		gchan->seid == 3 && gchan->protocol == QCOM_GPI_I2C &&
+		gchan->gpii->gpii_id > 0 &&
+		of_device_is_compatible(gchan->gpii->gpi_dev->dev->of_node, "qcom,gpi-dma");
+}
+
 static int gpi_terminate_all(struct dma_chan *chan)
 {
 	struct gchan *gchan = to_gchan(chan);
 	struct gpii *gpii = gchan->gpii;
 	int schid, echid, i;
 	int ret = 0;
+	bool wireless = gpi_myron_wireless(gchan);
 
 	mutex_lock(&gpii->ctrl_lock);
 
@@ -1471,6 +1494,14 @@ static int gpi_terminate_all(struct dma_chan *chan)
 	 */
 	schid = (gchan->protocol == QCOM_GPI_UART) ? gchan->chid : 0;
 	echid = (gchan->protocol == QCOM_GPI_UART) ? schid + 1 : MAX_CHANNELS_PER_GPII;
+	if (wireless) {
+		/* No callbacks from either half after an uncertain stop. The
+		 * client retains its private DMA buffer until both are stopped. */
+		write_lock_irq(&gpii->pm_lock);
+		for (i = schid; i < echid; i++)
+			gpii->gchan[i].pm_state = PREPARE_TERMINATE;
+		write_unlock_irq(&gpii->pm_lock);
+	}
 
 	/* stop the channel */
 	for (i = schid; i < echid; i++) {
@@ -1483,6 +1514,8 @@ static int gpi_terminate_all(struct dma_chan *chan)
 
 		/* send command to Stop the channel */
 		ret = gpi_stop_chan(gchan);
+		if (ret && wireless)
+			goto terminate_exit;
 	}
 
 	/* reset the channels (clears any pending tre) */
@@ -1664,13 +1697,19 @@ static int gpi_create_i2c_tre(struct gchan *chan, struct gpi_desc *desc,
 		tre->dword[0] |= u32_encode_bits(i2c->stretch, TRE_I2C_GO_STRETCH);
 
 		tre->dword[1] = 0;
-		tre->dword[2] = u32_encode_bits(i2c->rx_len, TRE_RX_LEN);
+		tre->dword[2] = u32_encode_bits(
+			gpi_myron_wireless(chan) && !i2c->multi_msg ? 0 : i2c->rx_len,
+			TRE_RX_LEN);
 
 		tre->dword[3] = u32_encode_bits(TRE_TYPE_GO, TRE_FLAGS_TYPE);
 
-		if (i2c->multi_msg)
+		if (i2c->multi_msg) {
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_LINK);
-		else
+			/* The receiver I2C client waits for the GO event AND the
+			 * RX DMA event before releasing the receive mapping. */
+			if (gpi_myron_wireless(chan))
+				tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_IEOB);
+		} else
 			tre->dword[3] |= u32_encode_bits(1, TRE_FLAGS_CHAIN);
 	}
 
@@ -1959,12 +1998,12 @@ static int gpi_ch_init(struct gchan *gchan)
 error_start_chan:
 	for (i = i - 1; i >= 0; i--) {
 		gpi_stop_chan(&gpii->gchan[i]);
-		gpi_send_cmd(gpii, gchan, GPI_CH_CMD_RESET);
+		gpi_send_cmd(gpii, &gpii->gchan[i], GPI_CH_CMD_RESET);
 	}
 	i = 2;
 error_alloc_chan:
 	for (i = i - 1; i >= 0; i--)
-		gpi_reset_chan(gchan, GPI_CH_CMD_DE_ALLOC);
+		gpi_reset_chan(&gpii->gchan[i], GPI_CH_CMD_DE_ALLOC);
 error_alloc_ev_ring:
 	gpi_disable_interrupts(gpii);
 error_config_int:
@@ -2005,6 +2044,7 @@ static void gpi_free_chan_resources(struct dma_chan *chan)
 	gpi_free_ring(&gchan->ch_ring, gpii);
 	vchan_free_chan_resources(&gchan->vc);
 	kfree(gchan->config);
+	gchan->config = NULL;
 
 	write_lock_irq(&gpii->pm_lock);
 	gchan->pm_state = DISABLE_STATE;
@@ -2069,14 +2109,14 @@ xfer_alloc_err:
 	return ret;
 }
 
-static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
+static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid, u32 mask)
 {
 	struct gchan *tx_chan, *rx_chan;
 	unsigned int gpii;
 
 	/* check if same seid is already configured for another chid */
 	for (gpii = 0; gpii < gpi_dev->max_gpii; gpii++) {
-		if (!((1 << gpii) & gpi_dev->gpii_mask))
+		if (!((1 << gpii) & mask))
 			continue;
 
 		tx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_TX_CHAN];
@@ -2090,7 +2130,7 @@ static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
 
 	/* no channels configured with same seid, return next avail gpii */
 	for (gpii = 0; gpii < gpi_dev->max_gpii; gpii++) {
-		if (!((1 << gpii) & gpi_dev->gpii_mask))
+		if (!((1 << gpii) & mask))
 			continue;
 
 		tx_chan = &gpi_dev->gpiis[gpii].gchan[GPI_TX_CHAN];
@@ -2109,12 +2149,27 @@ static int gpi_find_avail_gpii(struct gpi_dev *gpi_dev, u32 seid)
 	return -EIO;
 }
 
+/* OEM QUP4 uses five DMA cells. The existing touchscreen owns GPII 0;
+ * the opt-in receiver SE3 is allowed only in the four dynamic AP slots. */
+static u32 myron_gpi_client_mask(const u32 *args, unsigned int count,
+				 bool wireless)
+{
+	if (count != 5 || args[0] >= MAX_CHANNELS_PER_GPII || args[3] != CHAN_TRES)
+		return 0;
+	if (!args[1] && args[2] == QCOM_GPI_SPI && args[4] == 2)
+		return BIT(0);
+	if (wireless && args[1] == 3 && args[2] == QCOM_GPI_I2C && !args[4])
+		return GENMASK(4, 1);
+	return 0;
+}
+
 /* gpi_of_dma_xlate: open client requested channel */
 static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 					 struct of_dma *of_dma)
 {
 	struct gpi_dev *gpi_dev = (struct gpi_dev *)of_dma->of_dma_data;
 	u32 seid, chid;
+	u32 mask = gpi_dev->gpii_mask;
 	int gpii;
 	struct gchan *gchan;
 
@@ -2124,15 +2179,10 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 		return NULL;
 	}
 
-	/*
-	 * Canoe cells: direction, SE, protocol, TRE count, assignment.
-	 * Accept only assignment 2: ((2 & 0x1e) >> 1) - 1 == GPII 0.
-	 * The driver exposes just that static SE0 (global SE19) pair.
-	 */
-	if (of_device_is_compatible(gpi_dev->dev->of_node, "qcom,gpi-dma") &&
-	    (args->args_count != 5 || args->args[1] ||
-	     args->args[2] != QCOM_GPI_SPI || args->args[3] != 64 ||
-	     args->args[4] != 2))
+	if (of_device_is_compatible(gpi_dev->dev->of_node, "qcom,gpi-dma"))
+		mask &= myron_gpi_client_mask(args->args, args->args_count,
+			IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C));
+	if (!mask)
 		return NULL;
 
 	chid = args->args[0];
@@ -2144,7 +2194,7 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 	seid = args->args[1];
 
 	/* find next available gpii to use */
-	gpii = gpi_find_avail_gpii(gpi_dev, seid);
+	gpii = gpi_find_avail_gpii(gpi_dev, seid, mask);
 	if (gpii < 0) {
 		dev_err(gpi_dev->dev, "no available gpii instances\n");
 		return NULL;
@@ -2178,7 +2228,8 @@ static int gpi_probe(struct platform_device *pdev)
 		u32 fixed_mask;
 
 		if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
-		    !of_machine_is_compatible("qcom,canoe") ||
+		    (!of_machine_is_compatible("qcom,canoe") &&
+		     !of_machine_is_compatible("qcom,canoep")) ||
 		    !r || r->start != 0x1a00000 || resource_size(r) != 0x60000 ||
 		    of_property_read_u32(np, "qcom,gpi-ee-offset", &ee_offset) ||
 		    ee_offset != 0x10000 ||
@@ -2219,9 +2270,10 @@ static int gpi_probe(struct platform_device *pdev)
 		if (gpi_dev->max_gpii != 12 || gpi_dev->gpii_mask != GENMASK(4, 1))
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "MYRON26 unexpected GPII mask\n");
-		/* Do not allocate from the separate dynamic pool. */
-		gpi_dev->gpii_mask = BIT(0);
-		dev_info(&pdev->dev, "MYRON26 QUP4 static GPI mask=%#x\n", gpi_dev->gpii_mask);
+		/* Keep the production configuration's exact static-only mask. */
+		gpi_dev->gpii_mask = BIT(0) |
+			(IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C) ? GENMASK(4, 1) : 0);
+		dev_info(&pdev->dev, "MYRON45 QUP4 GPI owned mask=%#x\n", gpi_dev->gpii_mask);
 	}
 	ee_offset = (uintptr_t)device_get_match_data(gpi_dev->dev);
 	gpi_dev->ee_base = gpi_dev->ee_base - ee_offset;
@@ -2322,6 +2374,7 @@ static int gpi_probe(struct platform_device *pdev)
 					 gpi_of_dma_xlate, gpi_dev);
 	if (ret) {
 		dev_err(gpi_dev->dev, "of_dma_controller_reg failed ret:%d", ret);
+		dma_async_device_unregister(&gpi_dev->dma_device);
 		return ret;
 	}
 
@@ -2364,4 +2417,8 @@ subsys_initcall(gpi_init)
 
 MODULE_DESCRIPTION("QCOM GPI DMA engine driver");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("myron-v26");
+#if IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C)
+MODULE_VERSION("myron-v45-qup4-native");
+#else
+MODULE_VERSION("myron-v45-touch");
+#endif

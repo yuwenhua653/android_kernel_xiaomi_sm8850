@@ -1,5 +1,134 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v45 board/provider completion checkpoint (2026-12-07)
+
+This checkpoint preserves the v40 desktop kernel configuration and the
+retained v42 support images. The v40 handset capture establishes desktop,
+ADSP/PDR/GLINK activity, FastRPC and four SoundWire controller probes, not a
+registered physical ALSA card or working radio, camera or charging. No new
+phone image is being released from this checkpoint.
+
+### Source changes
+
+* ASoC no longer mutates template DAI arrays or retains a disabled codec's
+  phandle on a deferred probe. Copy CPU, codec and platform components for
+  each card instance, retain the parsed phandles for that instance, keep
+  named BTFM/display components and select only enabled DT codec variants.
+  Prepare the real pin, clock and common-data providers before registering
+  the card. All eight board trees select a disabled WCD939x alternative,
+  no internal WSA speakers, the existing three TFA amplifiers, Bluetooth
+  SoundWire and the PMIH010x haptics provider. The master event framework
+  must wait for GPR, LPI, LPASS CDC and LPASS BT-SWR. The paired audio
+  changes make failure and partial-provider removal retryable, balance
+  core/MCLK votes and keep the SoundWire slave alive across probe deferral.
+  SPF accepts only the matching real APM response and releases the DSP
+  lock between retries; child devices are not published before APM ready.
+* The eight support-image merges describe four `qcom,canoe` and four
+  `qcom,canoep` roots. Admit both on the exact QUP4 touch SPI/DMA binding,
+  retaining the fixed touch GPII 0. SC96281 is on the dedicated QUP4 SE3
+  I2C controller, and previously had no admitted DMA pair. The independent
+  native qualification configuration admits only its board-described
+  dynamic GPI pair, keeping touch ownership separate. Validate transaction
+  shape, GSI completion status and the SC96281's aligned normal-register
+  transfers. Wait for both completion events on a receive; failed or
+  uncertain DMA stop never releases a potentially active private buffer
+  or reports data as fresh. Preserve adjacent register bytes on a partial
+  write. Do not enable raw I2C, IC firmware programming or native MCA in
+  the desktop configuration, and do not change power/thermal limits.
+* Rebuild the current camera composite and its actual MMRM, secure SMMU,
+  SYNX and hardware-fence providers. The staged graph requires the new
+  camera, touch and audio revisions as well as the previous Wi-Fi,
+  QUP2-camera and LPASS revisions; the machine driver has explicit BTFM
+  soft prerequisites. No old camera binary can silently satisfy this
+  revision check.
+
+The matching audio/camera source commit is
+`8f19608db59872180ff932a68da5246dbf068b2e` in the modules repository.
+
+### Offline qualification
+
+* The #45 ARM64 Image and module build completed using Android Clang
+  r584948c and the exact v40 config, with only the original four new
+  disabled optional-power symbols. Merging the separate native fragment
+  and running `olddefconfig` enables SC96281's new I2C path without the
+  independent gauge, readonly MCA, raw I2C or firmware-programming options.
+* 61 extracted-driver host regression groups pass. New tests exercise
+  ASoC allocation/ref ownership and codec selection, partial SSR detach,
+  SoundWire clock vote rollback, APM response matching, QUP4 channel
+  isolation and SC96281 boundary/failed-DMA behavior. All 8 retained
+  board hashes and actual supplier bindings pass, including SC96281 and
+  the four ASoC SSR dependencies.
+* The first 99-module dependency graph has 25 rebuilt replacements or
+  additions and 8,909 verified import CRCs. QEMU loads all 99 with local
+  temporary signatures and the existing enforcement policy, verifies the
+  QRTR/shared-memory controls and checks radio, camera, Bluetooth and
+  other driver registration on its fixture board. It also detects five
+  BTF name-offset mismatches in modules retained from the older build;
+  this graph is **not** a release candidate. The exploratory mode can
+  reproduce this result with `--allow-mixed-btf`. The default guest gate
+  now rejects such mismatches, even if the modules happened to load.
+* `FRESH_ALL=1` then rebuilt **all 99 providers**, including the complete
+  Peach WLAN, IPA/RMNET, display, KGSL, FastRPC and readonly charging
+  modules. All 8,909 imported-symbol CRCs pass again, without retaining
+  an old module binary. Two full fixture runs select Canoe and CanoeP
+  respectively. Both insert 99/99 signed modules, reject the unsigned
+  control, and finish without BTF mismatch diagnostics, an Oops, panic or
+  CPU warning. Both exercise FocalTech touch/fault recovery, the virtual
+  fuel gauge/read-loss recovery, WCN's four DAIs and card bind/remove/rebind,
+  12 camera interconnect routes and 18 BCM vote groups, PCIe supplier
+  deferral, IPA dump setup, QRTR, gralloc and camera memory ownership.
+  These are actual kernel driver/fixture executions, not Android UI or
+  physical radio tests.
+* All 49 native MCA modules and the separate native GENI/GPI providers
+  build and link. The combined hardware/native graph resolves 148 modules
+  and 10,974 import CRCs, with no duplicate providers or cycles, on both
+  the initial graph and the fully rebuilt normal graph. It is a source/ABI
+  check only, not an actual charge operation. All entries in the retained
+  v42 archive's `SHA256SUMS` still verify.
+
+To rebuild all providers without silently reusing the old v42 binaries,
+first run `qualify-charging.sh` and then set `FRESH_ALL=1` and `CHARGE_QUAL`
+for `qualify-hardware.sh`. The baseline directory supplies just the
+expected inventory, load order, options and ABI identity in this mode.
+The graph contains the full network, audio, GPU/display and camera builds
+and the separate read-only charge providers. It does not contain the
+native charge controller. An absent or ambiguous rebuilt object is fatal.
+
+```sh
+export KERNEL_BUILD=/path/to/completed/kernel-build MODULES_DIR=/path/to/modules
+CHARGE_OUT=/path/to/charge-qualification
+DRIVER_OUT=/path/to/external-build
+GRAPH=/path/to/new-offline-graph
+OUT_DIR="$CHARGE_OUT" bash tools/testing/myron-android/qualify-charging.sh
+BASE_MODULES=/path/to/v42/lib/modules OUT_DIR="$DRIVER_OUT" \
+    FRESH_ALL=1 CHARGE_QUAL="$CHARGE_OUT" GRAPH_STAGE="$GRAPH" \
+    bash tools/testing/myron-android/qualify-hardware.sh
+d=tools/testing/myron-android/tests
+FIXTURES=/path/to/vm-fixtures
+make -C "$KERNEL_BUILD" ARCH=arm64 LLVM=1 MYRON_DESKTOP_TEST=y \
+    M="$(realpath "$d/fixtures")" MO="$FIXTURES" modules
+python3 "$d/test_vm.py" --out "$KERNEL_BUILD" --ext "$DRIVER_OUT" \
+    --modules "$GRAPH/modules.load" --candidate-graph "$GRAPH" --fixtures "$FIXTURES" \
+    --boot-dtb /path/to/merged/boards/0.dtb --log /path/to/load.log
+python3 "$d/test_vm.py" --out "$KERNEL_BUILD" --ext "$DRIVER_OUT" \
+    --modules "$GRAPH/modules.load" --candidate-graph "$GRAPH" --fixtures "$FIXTURES" \
+    --fixture-soc canoep --boot-dtb /path/to/merged/boards/4.dtb --log /path/to/load-canoep.log
+python3 "$d/check_charge_modules.py" "$KERNEL_BUILD" "$GRAPH" \
+    "$CHARGE_OUT/adc" "$CHARGE_OUT/i2c-native" "$CHARGE_OUT/miev" "$CHARGE_OUT/mca" \
+    --combined --qup4-i2c "$CHARGE_OUT/qup4-i2c/i2c-qcom-geni.ko" \
+    --replace "$CHARGE_OUT/qup4-gpi/gpi.ko" \
+    --replace "$CHARGE_OUT/transport/qti_pmic_glink.ko"
+```
+
+The virtual board has no physical Canoe PCIe endpoint, RF, DSP, panel,
+camera sensor, battery charger or PMIC. Before a new full partition set
+can be released, qualify the final signed, assembled images and reconcile
+the matching stock vendor HAL/firmware inputs. Physical MHI Mission mode,
+Bluetooth enable, native ALSA/PCM and capture, modem/SIM and mobile data,
+camera sensor identification and streaming, and real PMIC/thermal/stop
+paths remain device tests. The native charge profile stays separate from
+the retained desktop policy until those charging/protection gates pass.
+
 ## v44 hardware provider source checkpoint (2026-12-07)
 
 Rechecked the real v40 handset capture and the retained v42 EROFS. The

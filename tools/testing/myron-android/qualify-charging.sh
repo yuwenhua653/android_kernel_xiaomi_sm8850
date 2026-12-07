@@ -28,6 +28,12 @@ make "${args[@]}" M="$kernel/drivers/misc/miev" MO="$out/miev" CONFIG_MIEV=m mod
 make "${args[@]}" M="$kernel/drivers/iio/adc/myron-adc5" MO="$out/adc" CONFIG_MYRON_PMIC_ADC5_GEN4=m modules
 make "${args[@]}" M="$kernel/drivers/i2c/busses/myron" MO="$out/i2c-native" CONFIG_I2C_MYRON_QUP1=m \
     CONFIG_BATTERY_MYRON_BQ27Z561=n KCFLAGS="-DCONFIG_MYRON_MCA_NATIVE_I2C=1" modules
+# Qualify the extra QUP4 controller with its own native-only build; the
+# ordinary signed/desktop configuration must retain the static touch pair.
+make "${args[@]}" M="$kernel/drivers/dma/qcom" MO="$out/qup4-gpi" CONFIG_QCOM_GPI_DMA=m \
+    KCFLAGS="-DCONFIG_MYRON_MCA_WIRELESS_I2C=1" gpi.ko
+make "${args[@]}" M="$kernel/drivers/i2c/busses" MO="$out/qup4-i2c" CONFIG_I2C_QCOM_GENI=m \
+    KCFLAGS="-DCONFIG_MYRON_MCA_WIRELESS_I2C=1" i2c-qcom-geni.ko
 make "${args[@]}" M="$kernel/drivers/power/supply/mca" MO="$out/mca" \
     CONFIG_MYRON_MCA_BASE=m CONFIG_MYRON_MCA_INTERFACE=m CONFIG_MYRON_MCA_PLATFORM=m \
     CONFIG_MYRON_MCA_SERVICES=m CONFIG_MYRON_CHARGE_IC=m CONFIG_MYRON_MCA_COMPLETE_SERVICES=m \
@@ -39,3 +45,4 @@ test "$(find "$out/mca" -type f -name '*.ko' | wc -l)" -eq 49
     -I "$kernel/drivers/usb/typec/ucsi" "$here/tests/ucsi_qti_frame.c" -o "$out/ucsi-frame-test"
 "$out/ucsi-frame-test"
 echo 'PASS MCA: 49 policy/IC modules built and linked. No physical charging qualification.'
+echo 'PASS native QUP4: separate GPI and GENI provider build. Not enabled in the desktop profile.'

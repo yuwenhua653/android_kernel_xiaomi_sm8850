@@ -142,6 +142,26 @@ if __name__ == "__main__":
                               clocks.read_text(), re.S)[0]
     check("cdc_clock", cdc / "msm-cdc-pinctrl.c", ["msm_cdc_pinctrl_apply"],
           types=clock_parents + "\n" + definitions(clocks, ["audio_ext_clk_parent_index"]))
+    audio = a.modules / "qcom/opensource/audio-kernel"
+    check("audio_machine_links", audio / "asoc/audio_machine.c",
+          ["msm_audio_put_node", "msm_audio_parse_phandle", "msm_audio_clone_link_components",
+           "msm_resolve_link_codecs"])
+    check("snd_event_retry", audio / "soc/snd_event.c",
+          ["check_and_update_fwk_state", "snd_event_detach_client", "snd_event_detach_all"])
+    check("bt_swr_votes", cdc / "lpass-bt-swr.c",
+          ["lpass_bt_swr_check_core_votes", "lpass_bt_swr_core_vote", "lpass_bt_swr_mclk_enable",
+           "lpass_bt_swr_runtime_resume", "lpass_bt_swr_runtime_suspend"])
+    check("spf_response", audio / "dsp/spf-core.c",
+          ["spf_core_begin_request", "spf_core_end_request", "spf_core_callback"])
+    gpi4 = a.kernel / "drivers/dma/qcom/gpi.c"
+    receiver = native / "mca_hardware_ic/wireless_ic/sc96281/sc96281_core.c"
+    wireless_i2c = a.kernel / "drivers/i2c/busses/i2c-qcom-geni.c"
+    tce = re.search(r"enum msm_gpi_tce_code \{.*?\};", gpi4.read_text(), re.S)[0]
+    check("qup4_wireless", wireless_i2c, ["myron_wireless_messages_allowed"], types=tce + "\n" +
+          definitions(gpi4, ["myron_gpi_client_mask", "myron_gpi_i2c_completion_ok"]) +
+          definitions(receiver, ["sc96281_aligned_span", "sc96281_read_block", "sc96281_write_block"]))
+    check("wireless_dma", wireless_i2c, ["myron_wireless_tx_complete", "myron_wireless_rx_complete",
+          "myron_wireless_release_mapping", "myron_wireless_gpi_xfer"])
     check("qup2_gpi", a.kernel / "drivers/i2c/busses/myron/msm_gpi.c",
           ["myron_gpi_camera_args", "myron_gpi_board_config"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])

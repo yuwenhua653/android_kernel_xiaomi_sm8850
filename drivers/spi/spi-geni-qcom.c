@@ -1123,7 +1123,8 @@ static int spi_geni_probe(struct platform_device *pdev)
 		struct device_node *ts;
 
 		if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
-		    !of_machine_is_compatible("qcom,canoe") ||
+		    (!of_machine_is_compatible("qcom,canoe") &&
+		     !of_machine_is_compatible("qcom,canoep")) ||
 		    !r || r->start != 0x1a80000 || resource_size(r) != 0x4000 ||
 		    !of_property_read_bool(dev->of_node, "qcom,la-vm") ||
 		    of_property_read_bool(dev->of_node, "qcom,le-vm") ||
@@ -1349,4 +1350,4 @@ module_platform_driver(spi_geni_driver);
 
 MODULE_DESCRIPTION("SPI driver for GENI based QUP cores");
 MODULE_LICENSE("GPL v2");
-MODULE_VERSION("myron-v26");
+MODULE_VERSION("myron-v45-touch");

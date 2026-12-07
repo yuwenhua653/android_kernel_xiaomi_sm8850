@@ -1087,6 +1087,17 @@ config I2C_QCOM_GENI
 	  This driver can also be built as a module.  If so, the module
 	  will be called i2c-qcom-geni.
 
+config MYRON_MCA_WIRELESS_I2C
+	bool "Myron QUP4 SC96281 controller (qualification only)"
+	depends on MYRON_MCA_NATIVE_I2C && I2C_QCOM_GENI && QCOM_GPI_DMA
+	depends on MCA_EXTERNAL_WIRELESS_SC96281 && I2C_CHARDEV = n
+	depends on MYRON_IC_FIRMWARE_PROGRAMMING = n
+	help
+	  Admit the dedicated, board-described wireless receiver bus alongside
+	  the existing touchscreen. The static SPI DMA pair remains reserved;
+	  only the SC96281 serial engine may allocate an AP-owned dynamic pair.
+	  This is a compile/ABI qualification option, not a desktop default.
+
 config I2C_QUP
 	tristate "Qualcomm QUP based I2C controller"
 	depends on ARCH_QCOM || COMPILE_TEST

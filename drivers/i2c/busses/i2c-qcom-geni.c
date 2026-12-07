@@ -10,6 +10,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -100,6 +101,14 @@ struct geni_i2c_dev {
 	bool no_dma;
 	bool gpi_mode;
 	bool abort_done;
+	bool myron_wireless;
+	bool wireless_read;
+	bool wireless_dma_faulted;
+	struct completion wireless_rx_done;
+	void *wireless_buf;
+	dma_addr_t wireless_dma;
+	size_t wireless_len;
+	enum dma_data_direction wireless_dir;
 };
 
 struct geni_i2c_desc {
@@ -667,6 +676,178 @@ err:
 	return ret;
 }
 
+/* The receiver's documented host register area ends at 0x01ff. Its driver
+ * uses aligned raw regmap reads and writes, never firmware programming. */
+static bool myron_wireless_messages_allowed(const struct i2c_msg *msgs, int num)
+{
+	unsigned int i, reg, len;
+
+	if (!msgs || num < 1 || num > 2)
+		return false;
+	for (i = 0; i < num; i++)
+		if (msgs[i].addr != 0x33 || !msgs[i].buf ||
+		    (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
+			return false;
+	if (msgs[0].flags & I2C_M_RD || msgs[0].len < 2)
+		return false;
+	reg = ((unsigned int)msgs[0].buf[0] << 8) | msgs[0].buf[1];
+	if (num == 2) {
+		if (msgs[0].len != 2 || !(msgs[1].flags & I2C_M_RD))
+			return false;
+		len = msgs[1].len;
+	} else {
+		len = msgs[0].len - 2;
+	}
+	return len && len <= 252 && !(reg & 3) && !(len & 3) &&
+		reg < 0x200 && len <= 0x200 - reg;
+}
+
+static void myron_wireless_tx_complete(void *cb, const struct dmaengine_result *result)
+{
+	struct geni_i2c_dev *gi2c = cb;
+
+	if (result->result != DMA_TRANS_NOERROR ||
+	    (!gi2c->wireless_read && result->residue))
+		WRITE_ONCE(gi2c->err, -EIO);
+	complete(&gi2c->done);
+}
+
+static void myron_wireless_rx_complete(void *cb, const struct dmaengine_result *result)
+{
+	struct geni_i2c_dev *gi2c = cb;
+
+	if (result->result != DMA_TRANS_NOERROR || result->residue)
+		WRITE_ONCE(gi2c->err, -EIO);
+	complete(&gi2c->wireless_rx_done);
+}
+
+static int myron_wireless_submit(struct dma_chan *chan, struct dma_slave_config *cfg,
+				 dma_addr_t dma, size_t len, enum dma_transfer_direction dir,
+				 struct geni_i2c_dev *gi2c)
+{
+	struct dma_async_tx_descriptor *desc;
+	int ret;
+
+	ret = dmaengine_slave_config(chan, cfg);
+	if (ret)
+		return ret;
+	desc = dmaengine_prep_slave_single(chan, dma, len, dir,
+					 DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	if (!desc)
+		return -EIO;
+	desc->callback_result = dir == DMA_MEM_TO_DEV ?
+		myron_wireless_tx_complete : myron_wireless_rx_complete;
+	desc->callback_param = gi2c;
+	return dma_submit_error(dmaengine_submit(desc));
+}
+
+static void myron_wireless_release_mapping(struct geni_i2c_dev *gi2c,
+					   struct i2c_msg *received)
+{
+	if (!gi2c->wireless_buf)
+		return;
+	dma_unmap_single(gi2c->se.dev->parent, gi2c->wireless_dma,
+			 gi2c->wireless_len, gi2c->wireless_dir);
+	if (received)
+		memcpy(received->buf, gi2c->wireless_buf, received->len);
+	kfree(gi2c->wireless_buf);
+	gi2c->wireless_buf = NULL;
+}
+
+static int myron_wireless_gpi_xfer(struct geni_i2c_dev *gi2c,
+				  struct i2c_msg *msgs, int num)
+{
+	const struct geni_i2c_clk_fld *itr = gi2c->clk_fld;
+	struct gpi_i2c_config peripheral = {
+		.pack_enable = I2C_PACK_TX | I2C_PACK_RX,
+		.cycle_count = itr->t_cycle_cnt,
+		.high_count = itr->t_high_cnt,
+		.low_count = itr->t_low_cnt,
+		.clk_div = itr->clk_div,
+	};
+	struct dma_slave_config cfg = {
+		.peripheral_config = &peripheral,
+		.peripheral_size = sizeof(peripheral),
+	};
+	unsigned long left;
+	int i, ret;
+
+	for (i = 0; i < num; i++) {
+		struct i2c_msg *msg = &msgs[i];
+		bool read = msg->flags & I2C_M_RD;
+
+		/* Private DMA memory: a failed stop must never leave a mapping
+		 * into the caller's short-lived regmap buffer. */
+		gi2c->wireless_buf = kmalloc(msg->len, GFP_KERNEL);
+		if (!gi2c->wireless_buf) {
+			ret = -ENOMEM;
+			goto stop;
+		}
+		if (!read)
+			memcpy(gi2c->wireless_buf, msg->buf, msg->len);
+		gi2c->wireless_len = msg->len;
+		gi2c->wireless_dir = read ? DMA_FROM_DEVICE : DMA_TO_DEVICE;
+		gi2c->wireless_dma = dma_map_single(gi2c->se.dev->parent,
+			gi2c->wireless_buf, msg->len, gi2c->wireless_dir);
+		if (dma_mapping_error(gi2c->se.dev->parent, gi2c->wireless_dma)) {
+			kfree(gi2c->wireless_buf);
+			gi2c->wireless_buf = NULL;
+			ret = -ENOMEM;
+			goto stop;
+		}
+
+		gi2c->wireless_read = read;
+		WRITE_ONCE(gi2c->err, 0);
+		reinit_completion(&gi2c->done);
+		reinit_completion(&gi2c->wireless_rx_done);
+		peripheral.set_config = !i;
+		peripheral.stretch = i < num - 1;
+		peripheral.addr = msg->addr;
+		peripheral.rx_len = msg->len;
+		/* In the GPI I2C descriptor dialect, a command-only TX with
+		 * multi_msg=true is a read GO. It contains no data address. */
+		peripheral.op = I2C_WRITE;
+		peripheral.multi_msg = read;
+		ret = myron_wireless_submit(gi2c->tx_c, &cfg,
+			read ? 0 : gi2c->wireless_dma, msg->len, DMA_MEM_TO_DEV, gi2c);
+		if (ret)
+			goto stop;
+		if (read) {
+			peripheral.set_config = 0;
+			peripheral.op = I2C_READ;
+			ret = myron_wireless_submit(gi2c->rx_c, &cfg,
+				gi2c->wireless_dma, msg->len, DMA_DEV_TO_MEM, gi2c);
+			if (ret)
+				goto stop;
+			dma_async_issue_pending(gi2c->rx_c);
+		}
+		dma_async_issue_pending(gi2c->tx_c);
+		left = wait_for_completion_timeout(&gi2c->done, XFER_TIMEOUT);
+		if (left && read && !READ_ONCE(gi2c->err))
+			left = wait_for_completion_timeout(&gi2c->wireless_rx_done, left);
+		ret = READ_ONCE(gi2c->err);
+		if (!ret && !left)
+			ret = -ETIMEDOUT;
+		if (ret)
+			goto stop;
+		myron_wireless_release_mapping(gi2c, read ? msg : NULL);
+	}
+	return num;
+
+stop:
+	/* GENI GPI stops both channels of a non-UART pair together. If
+	 * stopping fails, quarantine the mapping and reject all new traffic. */
+	if (dmaengine_terminate_sync(gi2c->tx_c)) {
+		gi2c->wireless_dma_faulted = true;
+		/* A quarantined descriptor still holds this driver's callback. */
+		__module_get(THIS_MODULE);
+		dev_err(gi2c->se.dev, "SC96281 DMA stop uncertain; controller quarantined\n");
+	} else {
+		myron_wireless_release_mapping(gi2c, NULL);
+	}
+	return ret;
+}
+
 static int geni_i2c_fifo_xfer(struct geni_i2c_dev *gi2c,
 			      struct i2c_msg msgs[], int num)
 {
@@ -697,25 +878,37 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 	struct geni_i2c_dev *gi2c = i2c_get_adapdata(adap);
 	int ret;
 
+	if (gi2c->myron_wireless) {
+		if (gi2c->wireless_dma_faulted)
+			return -EIO;
+		if (!myron_wireless_messages_allowed(msgs, num))
+			return -EOPNOTSUPP;
+	}
 	gi2c->err = 0;
 	reinit_completion(&gi2c->done);
-	ret = pm_runtime_get_sync(gi2c->se.dev);
+	ret = gi2c->myron_wireless ? pm_runtime_resume_and_get(gi2c->se.dev) :
+		pm_runtime_get_sync(gi2c->se.dev);
 	if (ret < 0) {
 		dev_err(gi2c->se.dev, "error turning SE resources:%d\n", ret);
-		pm_runtime_put_noidle(gi2c->se.dev);
-		/* Set device in suspended since resume failed */
-		pm_runtime_set_suspended(gi2c->se.dev);
+		if (!gi2c->myron_wireless) {
+			pm_runtime_put_noidle(gi2c->se.dev);
+			pm_runtime_set_suspended(gi2c->se.dev);
+		}
 		return ret;
 	}
 
-	qcom_geni_i2c_conf(gi2c);
+	if (!gi2c->myron_wireless || !gi2c->gpi_mode)
+		qcom_geni_i2c_conf(gi2c);
 
-	if (gi2c->gpi_mode)
+	if (gi2c->myron_wireless && gi2c->gpi_mode)
+		ret = myron_wireless_gpi_xfer(gi2c, msgs, num);
+	else if (gi2c->gpi_mode)
 		ret = geni_i2c_gpi_xfer(gi2c, msgs, num);
 	else
 		ret = geni_i2c_fifo_xfer(gi2c, msgs, num);
 
-	pm_runtime_put_autosuspend(gi2c->se.dev);
+	if (!gi2c->wireless_dma_faulted)
+		pm_runtime_put_autosuspend(gi2c->se.dev);
 	gi2c->cur = NULL;
 	gi2c->err = 0;
 	return ret;
@@ -723,6 +916,10 @@ static int geni_i2c_xfer(struct i2c_adapter *adap,
 
 static u32 geni_i2c_func(struct i2c_adapter *adap)
 {
+	struct geni_i2c_dev *gi2c = i2c_get_adapdata(adap);
+
+	if (gi2c->myron_wireless)
+		return I2C_FUNC_I2C;
 	return I2C_FUNC_I2C | (I2C_FUNC_SMBUS_EMUL & ~I2C_FUNC_SMBUS_QUICK);
 }
 
@@ -777,6 +974,36 @@ err_tx:
 	return ret;
 }
 
+static int myron_wireless_board(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *child;
+	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	struct iommu_domain *domain;
+	u32 address;
+	unsigned int count = 0;
+
+	if (!IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C) ||
+	    (!of_machine_is_compatible("qcom,canoe") &&
+	     !of_machine_is_compatible("qcom,canoep")) ||
+	    !res || res->start != 0x1a8c000 || resource_size(res) != 0x4000 ||
+	    of_property_read_bool(dev->of_node, "qcom,shared") || !dev->parent)
+		return -ENODEV;
+	for_each_available_child_of_node(dev->of_node, child) {
+		if (++count != 1 || of_property_read_u32(child, "reg", &address) ||
+		    address != 0x33 || !of_device_is_compatible(child, "sc,sc96281-wireless-charger")) {
+			of_node_put(child);
+			return -ENODEV;
+		}
+	}
+	if (count != 1)
+		return -ENODEV;
+	domain = iommu_get_domain_for_dev(dev->parent);
+	if (!domain || !iommu_is_dma_domain(domain) || !dev_get_drvdata(dev->parent))
+		return -EPROBE_DEFER;
+	return 0;
+}
+
 static int geni_i2c_probe(struct platform_device *pdev)
 {
 	struct geni_i2c_dev *gi2c;
@@ -784,12 +1011,20 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	int ret;
 	struct device *dev = &pdev->dev;
 	const struct geni_i2c_desc *desc = NULL;
+	bool myron = of_device_is_compatible(dev->of_node, "qcom,i2c-geni");
+
+	if (myron) {
+		ret = myron_wireless_board(pdev);
+		if (ret)
+			return dev_err_probe(dev, ret, "SC96281 QUP4 prerequisites\n");
+	}
 
 	gi2c = devm_kzalloc(dev, sizeof(*gi2c), GFP_KERNEL);
 	if (!gi2c)
 		return -ENOMEM;
 
 	gi2c->se.dev = dev;
+	gi2c->myron_wireless = myron;
 	gi2c->se.wrapper = dev_get_drvdata(dev->parent);
 	gi2c->se.base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(gi2c->se.base))
@@ -803,15 +1038,15 @@ static int geni_i2c_probe(struct platform_device *pdev)
 			return PTR_ERR(gi2c->core_clk);
 	}
 
-	gi2c->se.clk = devm_clk_get(dev, "se");
+	gi2c->se.clk = devm_clk_get(dev, myron ? "se-clk" : "se");
 	if (IS_ERR(gi2c->se.clk) && !has_acpi_companion(dev))
 		return PTR_ERR(gi2c->se.clk);
 
-	ret = device_property_read_u32(dev, "clock-frequency",
+	ret = device_property_read_u32(dev, myron ? "qcom,clk-freq-out" : "clock-frequency",
 				       &gi2c->clk_freq_out);
 	if (ret) {
-		dev_info(dev, "Bus frequency not specified, default to 100kHz.\n");
-		gi2c->clk_freq_out = I2C_MAX_STANDARD_MODE_FREQ;
+		gi2c->clk_freq_out = myron ? I2C_MAX_FAST_MODE_FREQ : I2C_MAX_STANDARD_MODE_FREQ;
+		dev_info(dev, "Bus frequency not specified, default to %u Hz\n", gi2c->clk_freq_out);
 	}
 
 	if (has_acpi_companion(dev))
@@ -828,6 +1063,7 @@ static int geni_i2c_probe(struct platform_device *pdev)
 
 	gi2c->adap.algo = &geni_i2c_algo;
 	init_completion(&gi2c->done);
+	init_completion(&gi2c->wireless_rx_done);
 	spin_lock_init(&gi2c->lock);
 	platform_set_drvdata(pdev, gi2c);
 
@@ -871,6 +1107,10 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	}
 	proto = geni_se_read_proto(&gi2c->se);
 	if (proto == GENI_SE_INVALID_PROTO) {
+		if (myron) {
+			ret = -ENODEV;
+			goto err_resources;
+		}
 		ret = geni_load_se_firmware(&gi2c->se, GENI_SE_I2C);
 		if (ret) {
 			dev_err_probe(dev, ret, "i2c firmware load failed ret: %d\n", ret);
@@ -943,6 +1183,9 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	}
 
 	dev_dbg(dev, "Geni-I2C adaptor successfully added\n");
+	if (myron)
+		dev_info(dev, "MYRON45 SC96281 dedicated QUP4 I2C adapter, GPI=%d\n",
+			 gi2c->gpi_mode);
 
 	return ret;
 
@@ -964,6 +1207,15 @@ static void geni_i2c_remove(struct platform_device *pdev)
 	struct geni_i2c_dev *gi2c = platform_get_drvdata(pdev);
 
 	i2c_del_adapter(&gi2c->adap);
+	if (gi2c->wireless_dma_faulted) {
+		if (dmaengine_terminate_sync(gi2c->tx_c)) {
+			dev_err(gi2c->se.dev, "Retaining quarantined DMA resources\n");
+			return;
+		}
+		myron_wireless_release_mapping(gi2c, NULL);
+		pm_runtime_put_noidle(gi2c->se.dev);
+		module_put(THIS_MODULE);
+	}
 	release_gpi_dma(gi2c);
 	pm_runtime_disable(gi2c->se.dev);
 }
@@ -981,10 +1233,14 @@ static int __maybe_unused geni_i2c_runtime_suspend(struct device *dev)
 	int ret;
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
 
-	disable_irq(gi2c->irq);
+	if (gi2c->wireless_dma_faulted)
+		return -EBUSY;
+	if (!gi2c->myron_wireless || !gi2c->gpi_mode)
+		disable_irq(gi2c->irq);
 	ret = geni_se_resources_off(&gi2c->se);
 	if (ret) {
-		enable_irq(gi2c->irq);
+		if (!gi2c->myron_wireless || !gi2c->gpi_mode)
+			enable_irq(gi2c->irq);
 		return ret;
 
 	} else {
@@ -1013,7 +1269,8 @@ static int __maybe_unused geni_i2c_runtime_resume(struct device *dev)
 	if (ret)
 		goto out_clk_disable;
 
-	enable_irq(gi2c->irq);
+	if (!gi2c->myron_wireless || !gi2c->gpi_mode)
+		enable_irq(gi2c->irq);
 	gi2c->suspended = 0;
 
 	return 0;
@@ -1029,11 +1286,16 @@ out_icc_disable:
 static int __maybe_unused geni_i2c_suspend_noirq(struct device *dev)
 {
 	struct geni_i2c_dev *gi2c = dev_get_drvdata(dev);
+	int ret;
 
 	i2c_mark_adapter_suspended(&gi2c->adap);
 
 	if (!gi2c->suspended) {
-		geni_i2c_runtime_suspend(dev);
+		ret = geni_i2c_runtime_suspend(dev);
+		if (gi2c->myron_wireless && ret) {
+			i2c_mark_adapter_resumed(&gi2c->adap);
+			return ret;
+		}
 		pm_runtime_disable(dev);
 		pm_runtime_set_suspended(dev);
 		pm_runtime_enable(dev);
@@ -1065,6 +1327,9 @@ static const struct geni_i2c_desc i2c_master_hub = {
 static const struct of_device_id geni_i2c_dt_match[] = {
 	{ .compatible = "qcom,geni-i2c" },
 	{ .compatible = "qcom,geni-i2c-master-hub", .data = &i2c_master_hub },
+#if IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C)
+	{ .compatible = "qcom,i2c-geni" },
+#endif
 	{}
 };
 MODULE_DEVICE_TABLE(of, geni_i2c_dt_match);
@@ -1078,6 +1343,9 @@ static struct platform_driver geni_i2c_driver = {
 		.pm = &geni_i2c_pm_ops,
 		.of_match_table = geni_i2c_dt_match,
 		.acpi_match_table = ACPI_PTR(geni_i2c_acpi_match),
+#if IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C)
+		.suppress_bind_attrs = true,
+#endif
 	},
 };
 
@@ -1085,3 +1353,6 @@ module_platform_driver(geni_i2c_driver);
 
 MODULE_DESCRIPTION("I2C Controller Driver for GENI based QUP cores");
 MODULE_LICENSE("GPL v2");
+#if IS_ENABLED(CONFIG_MYRON_MCA_WIRELESS_I2C)
+MODULE_VERSION("myron-v45-qup4-native");
+#endif

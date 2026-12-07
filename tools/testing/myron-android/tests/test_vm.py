@@ -90,13 +90,24 @@ def main():
     p.add_argument("--modules", type=Path, required=True)
     p.add_argument("--fixtures", type=Path, help="Directory containing the built Myron guest test modules")
     p.add_argument("--signed-dir", type=Path, help="Extracted lib/modules from the candidate EROFS image")
+    p.add_argument("--candidate-graph", type=Path, help="Exercise an offline inventory with temporary local signatures; not a release or physical peripheral test")
+    p.add_argument("--allow-mixed-btf", action="store_true", help="Observe a retained-module graph despite BTF mismatch diagnostics (never for a release)")
     p.add_argument("--image", type=Path, help="Kernel extracted from the candidate Android boot image")
     p.add_argument("--boot-dtb", type=Path, help="Merged Myron DTB supplying the Android PCIe module option")
     p.add_argument("--fixture-soc", choices=("canoe", "canoep"), default="canoe")
     a = p.parse_args()
+    if a.allow_mixed_btf and not a.candidate_graph:
+        p.error("--allow-mixed-btf is only for the exploratory offline candidate")
     normalize = lambda name: name.replace("-", "_")
-    objects = {normalize(k.stem): k for directory in (a.out, a.ext) for k in directory.rglob("*.ko")}
     wanted = a.modules.read_text().split()
+    if a.candidate_graph:
+        if a.signed_dir or a.image:
+            p.error("--candidate-graph is a separate test, not a signed-image qualification")
+        objects = {normalize(k.stem): k for k in a.candidate_graph.glob("*.ko")}
+        if wanted != (a.candidate_graph / "modules.load").read_text().split() or set(wanted) != set(objects) or len(wanted) != len(objects):
+            raise ValueError("offline graph and its load order must match exactly")
+    else:
+        objects = {normalize(k.stem): k for directory in (a.out, a.ext) for k in directory.rglob("*.ko")}
     ordered, visiting = [], set()
     def visit(name):
         name = normalize(name)
@@ -111,9 +122,19 @@ def main():
     for name in wanted: visit(name)
     if a.signed_dir:
         check_signed_module_crcs(a.out / "Module.symvers", a.signed_dir, ordered)
+    if a.candidate_graph:
+        if ordered != wanted:
+            raise ValueError("offline graph must already be in dependency order")
+        check_signed_module_crcs(a.out / "Module.symvers", a.candidate_graph, ordered)
+        options = a.candidate_graph / "modules.options"
+        expected = ["options", "machine_dlkm", "myron_tfa_links=1"] if "machine_dlkm" in ordered else []
+        if "myron_mca_readonly" in ordered:
+            expected += ["options", "myron_mca_readonly", "enable_readonly=1", "enable_power_supply=1"]
+        if (options.read_text().split() if options.exists() else []) != expected:
+            raise ValueError("offline graph module options are not represented in the guest")
     check_pcie = bool(a.fixtures and "pci_msm_drv" in ordered)
     check_camera_routes = "camera" in ordered or "cambistmclkcc_canoe" in ordered
-    if "camera" in ordered and not a.fixtures:
+    if "camera" in ordered and not a.fixtures and not a.candidate_graph:
         raise ValueError("a camera release requires the compiled Canoe routing fixture")
     check_ipa_dump = bool(a.fixtures and "ipam" in ordered)
     with tempfile.TemporaryDirectory() as scratch:
@@ -134,6 +155,8 @@ def main():
             f = t / (name + ".ko")
             shutil.copyfile(objects[name], f)
             run(["llvm-strip","--strip-debug",f])
+            if a.candidate_graph and value(f, "signer"):
+                raise ValueError(f"strip did not remove the old signature from {name}")
             if name == ordered[0]:
                 unsigned = t / "unsigned"
                 shutil.copyfile(f, unsigned)
@@ -192,7 +215,7 @@ def main():
                    "-append", "console=ttyAMA0 earlycon=pl011,0x9000000 rdinit=/init module.sig_enforce=1 printk.devkmsg=on panic=-1 nokaslr"]
         pci_device = ["-device", "pcie-root-port,id=testport,bus=pcie.0,slot=1"] if check_pcie else []
         command += pci_device
-        if a.fixtures:
+        if a.fixtures or a.candidate_graph:
             run(["qemu-system-aarch64","-M",f"virt,gic-version=3,dumpdtb={t / 'base.dtb'}","-cpu","max",
                  "-m",guest_ram,"-smp","2","-nodefaults","-display","none", *pci_device])
             overlay = (Path(__file__).with_name("fixtures") / "touch.dtso").read_text()
@@ -211,6 +234,11 @@ def main():
             raise RuntimeError(f"incomplete guest boot ({len(loaded)}/{len(ordered)} modules); inspect {a.log}")
         if re.search(r"BUG:|Oops:|Kernel panic|WARNING: CPU:", output):
             raise RuntimeError("guest kernel reported a fault or warning")
+        btf_errors = re.findall(r"BPF:[^\r\n]*Invalid name_offset", output)
+        if btf_errors and not a.allow_mixed_btf:
+            raise RuntimeError("module BTF disagrees with the kernel base BTF; rebuild the entire module set")
+        if btf_errors:
+            print(f"NOT RELEASE-READY: {len(btf_errors)} BTF mismatch diagnostics from the mixed candidate; rebuild all final modules")
         if board_option and "MYRON_VM_PCIE_BOOT_OPTION " + option not in output:
             raise RuntimeError("guest did not apply the board's PCIe module option")
         if check_ipa_dump:
@@ -276,5 +304,7 @@ def main():
                 raise RuntimeError("missing fixture confirmation")
             print("PASS virtual SPI touch input and I2C fuel gauge with loss and recovery")
         print(f"PASS QEMU virt: signed module insertion for {len(loaded)} modules, unsigned negative control, QRTR and Android shared memory")
+        if a.candidate_graph:
+            print("PASS offline candidate load/registration only; release images and physical peripherals are unqualified")
 if __name__ == "__main__":
     main()

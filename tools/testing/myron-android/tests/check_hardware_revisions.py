@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 
 REVISIONS = {
+    "gpi": "myron-v45-touch",
+    "spi_geni_qcom": "myron-v45-touch",
     "msm_gpi": "myron-v44-qup2",
     "i2c_msm_geni": "myron-v44-qup2",
     "mhi": "myron-v44-mhi",
@@ -12,6 +14,13 @@ REVISIONS = {
     "pinctrl_lpi_dlkm": "myron-v44-lpass",
     "wcd_core_dlkm": "myron-v44-lpass",
     "wcd9xxx_dlkm": "myron-v44-lpass",
+    "machine_dlkm": "myron-v45-asoc",
+    "snd_event_dlkm": "myron-v45-asoc",
+    "lpass_bt_swr_dlkm": "myron-v45-asoc",
+    "swr_haptics_dlkm": "myron-v45-asoc",
+    "spf_core_dlkm": "myron-v45-asoc",
+    "gpr_dlkm": "myron-v45-asoc",
+    "camera": "myron-v45-camera",
 }
 REQUIRED = {"qrtr_mhi", "qca_cld3_peach_v2", "btpower", "btfmcodec",
             "bt_fm_swr", "camera", "leds_qcom_flash"}
