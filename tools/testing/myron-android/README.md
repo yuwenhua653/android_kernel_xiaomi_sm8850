@@ -63,9 +63,31 @@ Qualification performed for this source checkpoint:
   compile with Android Clang r584948c against the actual configuration.
 * The old v42 module set fails the new hardware preflight as intended; its
   original image bytes have not been modified.
+* The full ARM64 `Image` and modules build completed with the extracted
+  configuration. A final incremental build rebuilt MHI and ran modpost.
+  The external audio, display, SMEM mailbox, WLAN platform and Bluetooth
+  builds linked against the resulting kernel `Module.symvers`.
+* `qualify-hardware.sh` passed with 99 modules, 12 freshly built module
+  replacements/additions and 8,889 imported symbol CRCs. The graph uses
+  the retained v42 modules for unchanged providers; it checks module ABI,
+  revision markers and dependency order, not a load/signature test.
+* `qualify-charging.sh` also linked all 49 optional native MCA modules,
+  without enabling them in the desktop configuration. The independent
+  native graph in `check_charge_modules.py` resolved 144 modules and
+  10,745 import CRCs, with no duplicate exports or cycles. Its v41 base
+  omits the independent gauge and readonly clients and replaces MHI,
+  QRTR-MHI, CNSS, the three revised LPASS providers, btpower and PMIC GLink
+  with this build's modules. Neither candidate has been loaded on a phone.
 
-The object-level check is reproducible with `qualify-objects.sh`. Complete
-kernel/module linking and the alternative ABI graph are separate gates:
+The tested code inputs were kernel commit
+`e92cd56568708be7751dc1be4f8d92fbabf16a75` and modules commit
+`b3e0472d491fa160d62c73d7e31af565ac77a291`. For the native alternative,
+use the `restore-v41/vendor_dlkm.img` in the retained v42 archive as the
+base, not the desktop candidate's 99-module graph. The charging check
+remains a separate source/ABI qualification, not an enabled feature.
+
+The object-level check is reproducible with `qualify-objects.sh`. To
+reproduce the kernel/module linking and alternative ABI graph,
 run `bash qualify-hardware.sh` with the completed kernel, external modules
 tree, and extracted base module directory. It rebuilds the required
 providers, checks the new revisions, dependencies and imported symbol CRCs
