@@ -1,5 +1,48 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v41 power bring-up checkpoint (2026-12-07)
+
+The v40 handset capture established desktop boot, a real BQ27Z561 battery
+sample (6%, 3264 mV, 38.3 C) and discharging status. There was no USB power
+supply. The Canoe board uses the vendor `PMIC_RTR_SOCCP_APPS` RPMSG service,
+`qcom,qti-pmic-glink` and `mca,adsp_glink`; the mainline PMIC battery-charger
+messages are not a substitute for MCA's property protocol. The SOCCP
+attachment itself was recorded as successful. Its PMIC channel and successful
+GET replies must still be observed on the real board.
+
+The transport profile keeps the exact #40 Image, all 92 original signed
+module files and the original Android configuration. It adds only the vendor
+PMIC transport, the 6.18 UCSI adaptation (48/528-byte buffers, checked status,
+real link-loss handling) and the opt-in fixed-GET MCA USB reporting driver.
+The last driver publishes only coherent, fresh firmware measurements, while
+the existing independent battery driver continues to report actual gauge
+current. It does not issue MCA charging writes or claim charging success.
+The packaged modules load in both ordered and parallel ARM64 virtual boots
+with signature enforcement; all 8,699 symbol imports match their providers.
+The final EROFS image, metadata, AVB tree and FEC were verified. UCSI 1.2 and
+2.1 frame compatibility and remote error handling pass the host test.
+
+The MCA native-source adaptation is derived from this repository's
+`myron/native-kbuild` commit `23e07c3b630e3ebf252a55485d5eb49f6cb9fa66`.
+It compiles 49 native drivers with the 6.18 API, plus MIEV and PMIC transport.
+Both new Kconfig fragments survive `olddefconfig`; the native fuel gauge is
+mutually exclusive with independent BQ27Z561 telemetry. The native profile
+also keeps external IC firmware programming disabled. The MCA modules are
+**qualification-only, not loaded or shipped in the transport profile**.
+Native charge-pump/boost/gauge I2C transactions are not yet admitted by the
+shared-QUP1 telemetry driver. Board-correct ownership/transfer handling,
+the original thermal and charge-protection dependencies, and real firmware
+responses are required before activating the native controller. This is not
+a fast-charge or daily-use release. See `qualify-charging.sh` for the offline
+build. The existing Wi-Fi MHI startup timeout, Bluetooth audio provider,
+camera QUP2 suppliers, physical audio and SIM remain open.
+
+The corresponding complete A-slot checkpoint includes `boot` (#40),
+`vendor_boot` / `recovery` (the validated v12 support images), `dtbo` (v20
+panel overlay), and `vendor_dlkm` (95 modules). The original v40 vendor_dlkm
+is supplied as a matched rollback. It assumes the tested Evolution X ROM and
+OS4.0.0.15.XPMCNXM vendor base, not a different ROM converted by five images.
+
 ## v40 signed A-slot images
 
 The default image pairs the #40 kernel with the 92-entry v38 desktop load

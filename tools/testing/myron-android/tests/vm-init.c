@@ -341,6 +341,8 @@ void _start(void)
 
 		if (same_name(line + prefix, "machine_dlkm.ko"))
 			opts = "myron_tfa_links=1";
+		if (same_name(line + prefix, "myron_mca_readonly.ko"))
+			opts = "enable_readonly=1 enable_power_supply=1";
 		if (same_name(line + prefix, "pci_msm_drv.ko")) {
 			long config = op("/pcie.options", 0);
 

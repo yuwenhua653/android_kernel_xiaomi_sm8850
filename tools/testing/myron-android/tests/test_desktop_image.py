@@ -133,7 +133,8 @@ def parallel_plan(modules, order, pcie_option):
     sort = graphlib.TopologicalSorter(graph)
     sort.prepare()
     lines = ["set -eu", "/bin/busybox mount -t sysfs sysfs /sys"]
-    options = {"pci_msm_drv": pcie_option, "machine_dlkm": "myron_tfa_links=1"}
+    options = {"pci_msm_drv": pcie_option, "machine_dlkm": "myron_tfa_links=1",
+               "myron_mca_readonly": "enable_readonly=1 enable_power_supply=1"}
     while sort.is_active():
         ready = sorted(sort.get_ready(), key=order.index)
         for i in range(0, len(ready), 6):

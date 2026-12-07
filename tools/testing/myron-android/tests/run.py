@@ -63,6 +63,12 @@ if __name__ == "__main__":
     p.add_argument("modules", type=Path)
     p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
+    mca = a.kernel / "drivers/power/supply/myron_mca_readonly/myron_mca_readonly.c"
+    mca_text = mca.read_text()
+    types = "\n".join(re.search(pattern, mca_text, re.S)[0] for pattern in (
+        r"static const u32 mr_properties\[.*?\};", r"static const u32 mr_extra_properties\[.*?\};",
+        r"struct mr_response \{.*?\} __packed;"))
+    check("charge_telemetry", mca, ["mr_property_allowed", "mr_extra_property_allowed", "mr_status", "mr_receive"], types=types)
     check("display", a.modules / "qcom/opensource/display-drivers/msm/sde/sde_encoder.c", ["_sde_encoder_delay_kickoff_processing"])
     check("pas", a.kernel / "drivers/remoteproc/qcom_q6v5_pas.c",
           ["qcom_pas_handover", "qcom_pas_power_down", "qcom_pas_unprepare", "qcom_pas_prepare",

@@ -69,6 +69,13 @@ config UCSI_PMIC_GLINK
 	  To compile the driver as a module, choose M here: the module will be
 	  called ucsi_glink.
 
+config UCSI_QTI_GLINK
+	tristate "Qualcomm vendor PMIC GLINK (UCSI 1.x/2.x)"
+	depends on QTI_PMIC_GLINK
+	help
+	  Bind the vendor qcom,ucsi-glink child using the actual PMIC RPMSG
+	  service and the standard Linux UCSI Type-C core.
+
 config CROS_EC_UCSI
 	tristate "UCSI Driver for ChromeOS EC"
 	depends on MFD_CROS_EC_DEV

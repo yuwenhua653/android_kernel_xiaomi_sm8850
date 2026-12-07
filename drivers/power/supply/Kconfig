@@ -1097,4 +1097,14 @@ config FUEL_GAUGE_MM8013
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
 
+config MYRON_MCA_READONLY
+	tristate "Myron read-only SOCCP USB supply telemetry"
+	depends on TARGET_PRODUCT_MYRON && QTI_PMIC_GLINK && BATTERY_MYRON_BQ27Z561
+	depends on MYRON_MCA_SERVICES = n
+	help
+	  Explicitly selected, GET-only diagnostics and USB supply reporting.
+	  Does not control charging or replace the original MCA charge policy.
+
+source "drivers/power/supply/mca/Kconfig"
+
 endif # POWER_SUPPLY

@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Myron MCA charging drivers"
+	depends on TARGET_PRODUCT_MYRON
+
+config MYRON_MCA_BASE
+	tristate "MCA infrastructure"
+	depends on SYSFS && OF && MI_HARDWARE_ID
+
+config MCA_QCOM_PANEL
+	tristate "MCA panel notifications"
+	depends on MYRON_MCA_BASE && DRM_PANEL && QCOM_PANEL_EVENT_NOTIFIER
+
+config MYRON_MCA_INTERFACE
+	tristate "MCA charge interface"
+	depends on MYRON_MCA_BASE
+
+config MYRON_MCA_PLATFORM
+	tristate "MCA charger platform and protocol classes"
+	depends on MYRON_MCA_BASE && TREE_SRCU
+	select MIEV
+
+config MYRON_MCA_SERVICES
+	tristate "MCA PMIC, battery and protection services"
+	depends on MYRON_MCA_PLATFORM && MYRON_MCA_INTERFACE
+	depends on QTI_PMIC_GLINK && I2C && THERMAL && DRM_PANEL
+
+config MYRON_CHARGE_IC
+	tristate "MCA board charger and fuel gauge ICs"
+	depends on MYRON_MCA_PLATFORM && MYRON_MCA_BASE
+	depends on I2C && GPIOLIB && REGMAP_I2C
+	depends on BATTERY_MYRON_BQ27Z561 = n
+	help
+	  Use the native MCA fuel gauge and charge pump candidates. The
+	  independent fuel gauge and the MCA gauge must never claim the
+	  same I2C client simultaneously.
+
+config MYRON_MCA_COMPLETE_SERVICES
+	tristate "MCA complete charging strategies (qualification)"
+	depends on MYRON_MCA_SERVICES && SCSI && BLK_DEV_SD
+	help
+	  Compile the existing Xiaomi strategy, thermal and battery
+	  services. Runtime qualification requires the board's actual
+	  sensors, charging ICs, PMIC messages and protection paths.
+
+config MCA_EXTERNAL_BOOST_HL7603
+	tristate "MCA HL7603 boost converter"
+	depends on MYRON_MCA_BASE && I2C
+
+config MYRON_IC_FIRMWARE_PROGRAMMING
+	bool
+	default n
+
+source "drivers/power/supply/mca/mca_hardware_ic/wireless_ic/sc96281/Kconfig"
+
+endmenu

@@ -153,6 +153,15 @@ config QCOM_QMI_HELPERS
 	tristate
 	depends on NET
 
+config QTI_PMIC_GLINK
+	tristate "Qualcomm vendor PMIC GLINK transport"
+	depends on TARGET_PRODUCT_MYRON && OF && RPMSG && QCOM_RPROC_COMMON
+	depends on QCOM_PDR_HELPERS
+	help
+	  Bind the board's qcom,qti-pmic-glink platform device to its
+	  named SOCCP or ADSP RPMSG channel and register charger clients.
+	  The transport does not select a charging policy.
+
 config QCOM_RAMP_CTRL
 	tristate "Qualcomm Ramp Controller driver"
 	depends on ARCH_QCOM || COMPILE_TEST
