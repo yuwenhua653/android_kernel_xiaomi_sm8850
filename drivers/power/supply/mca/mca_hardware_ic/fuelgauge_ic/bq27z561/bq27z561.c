@@ -66,10 +66,10 @@
 #define BYTES_TO_U16(bytes) \
 	((u16)((bytes)[0] | ((bytes)[1] << 8)))
 
-static int fg_convert_bytes_to_volt(struct bq_fg_chip *fg, u8 *bytes);
-static int fg_convert_bytes_to_curr(struct bq_fg_chip *fg, u8 *bytes);
-static int fg_convert_bytes_to_temp(struct bq_fg_chip *fg, u8 *bytes);
-static int fg_convert_bytes_to_original_temp(struct bq_fg_chip *fg, u8 *bytes);
+static int fg_convert_bytes_to_volt(struct bq_fg_chip *fg, u8 *bytes, int *sample);
+static int fg_convert_bytes_to_curr(struct bq_fg_chip *fg, u8 *bytes, int *sample);
+static int fg_convert_bytes_to_temp(struct bq_fg_chip *fg, u8 *bytes, int *sample);
+static int fg_convert_bytes_to_original_temp(struct bq_fg_chip *fg, u8 *bytes, int *sample);
 static int fg_convert_bytes_to_rm(struct bq_fg_chip *fg, u8 *bytes);
 static int fg_convert_bytes_to_fcc(struct bq_fg_chip *fg, u8 *bytes);
 static int fg_convert_bytes_to_cycle_count(struct bq_fg_chip *fg, u8 *bytes);
@@ -631,13 +631,18 @@ static int fg_read_i2c_block_data(struct bq_fg_chip *info, u8 reg, unsigned shor
 static int fg_get_batt_info(struct bq_fg_chip *fg, void *pdata)
 {
 	int ret;
-	struct fg_batt_info *data = (struct fg_batt_info *)pdata;
+	struct fg_batt_info sample = { 0 };
+	struct fg_batt_info *data = &sample;
 	u8 buf[FG_BATT_INFO_LEN];
 	u8 reg;
 	unsigned short len;
 	int offset;
 	int i, retry_count;
 
+	if (!pdata)
+		return -EINVAL;
+	if (READ_ONCE(fg->fg_error))
+		return -EIO;
 	/* 5: wait resume */
 	for (retry_count = 0; retry_count < 5; retry_count++) {
 		if (atomic_read(&fg->pm_suspend)) {
@@ -666,21 +671,34 @@ static int fg_get_batt_info(struct bq_fg_chip *fg, void *pdata)
 	}
 
 	offset = bq27z561_regs[BQ_FG_REG_CN] - reg;
-	data->curr = fg_convert_bytes_to_curr(fg, buf + offset);
+	ret = fg_convert_bytes_to_curr(fg, buf + offset, &data->curr);
+	if (ret)
+		return ret;
 
 	offset = bq27z561_regs[BQ_FG_REG_VOLT] - reg;
-	data->volt = fg_convert_bytes_to_volt(fg, buf + offset);
+	ret = fg_convert_bytes_to_volt(fg, buf + offset, &data->volt);
+	if (ret)
+		return ret;
 
 	offset = bq27z561_regs[BQ_FG_REG_TEMP] - reg;
-	data->temp = fg_convert_bytes_to_temp(fg, buf + offset);
+	ret = fg_convert_bytes_to_temp(fg, buf + offset, &data->temp);
+	if (ret)
+		return ret;
 
 	offset = bq27z561_regs[BQ_FG_REG_RM] - reg;
 	data->rm = fg_convert_bytes_to_rm(fg, buf + offset);
 
 	offset = bq27z561_regs[BQ_FG_REG_FCC] - reg;
+	if (!BYTES_TO_U16(buf + offset) ||
+	    BYTES_TO_U16(buf + offset) > FG_RM_FCC_HIGH_TH)
+		return -ERANGE;
 	data->fcc = fg_convert_bytes_to_fcc(fg, buf + offset);
+	if (data->fcc < 1000)
+		return -ERANGE;
 
-	fg_read_max_cell_volt(fg, &data->vcell_max);
+	ret = fg_read_max_cell_volt(fg, &data->vcell_max);
+	if (ret)
+		return ret;
 
 	mutex_lock(&fg->i2c_rw_lock);
 	reg = bq27z561_regs[BQ_FG_REG_CC];
@@ -711,6 +729,7 @@ static int fg_get_batt_info(struct bq_fg_chip *fg, void *pdata)
 	mca_log_debug("curr: %d, volt: %d, temp: %d, rsoc: %d, rm: %d, fcc: %d, cycle_count: %d, soh: %d\n",
 		data->curr, data->volt, data->temp, data->rsoc,
 		data->rm, data->fcc, data->cycle_count, data->soh);
+	*(struct fg_batt_info *)pdata = sample;
 	return 0;
 }
 
@@ -956,15 +975,10 @@ static int fg_read_temperature(struct bq_fg_chip *bq, int *temp)
 	int ret;
 	u16 temp_now = 0;
 
-	if (bq->fake_temp != FG_FAKE_TEMP_NONE) {
-		*temp = bq->fake_temp;
-		return 0;
-	}
-
-	if (bq->fg_error) {
-		*temp = FG_ERROR_FAKE_TEMP;
-		return 0;
-	}
+	if (!temp)
+		return -EINVAL;
+	if (READ_ONCE(bq->fg_error))
+		return -EIO;
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_TEMP], &temp_now);
 	if (ret < 0) {
@@ -972,8 +986,7 @@ static int fg_read_temperature(struct bq_fg_chip *bq, int *temp)
 		return ret;
 	}
 
-	*temp = fg_convert_bytes_to_temp(bq, (u8 *)&temp_now);
-	return 0;
+	return fg_convert_bytes_to_temp(bq, (u8 *)&temp_now, temp);
 }
 
 static int fg_read_original_temperature(struct bq_fg_chip *bq, int *temp)
@@ -981,10 +994,10 @@ static int fg_read_original_temperature(struct bq_fg_chip *bq, int *temp)
 	int ret;
 	u16 temp_now = 0;
 
-	if (bq->fg_error) {
-		*temp = FG_ERROR_FAKE_TEMP;
-		return 0;
-	}
+	if (!temp)
+		return -EINVAL;
+	if (READ_ONCE(bq->fg_error))
+		return -EIO;
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_ORIGINAL_TEMP], &temp_now);
 	if (ret < 0) {
@@ -992,20 +1005,13 @@ static int fg_read_original_temperature(struct bq_fg_chip *bq, int *temp)
 		return ret;
 	}
 
-	*temp = fg_convert_bytes_to_original_temp(bq, (u8 *)&temp_now);
-	return 0;
+	return fg_convert_bytes_to_original_temp(bq, (u8 *)&temp_now, temp);
 }
 
 static int fg_set_temperature(void *data, int value)
 {
-	struct bq_fg_chip *bq = (struct bq_fg_chip *)data;
-
-	if (bq) {
-		bq->fake_temp = value;
-		mca_log_err("set fake_temp: %d\n", bq->fake_temp);
-	}
-
-	return 0;
+	/* The native charge policy must never consume an injected temperature. */
+	return value == FG_FAKE_TEMP_NONE ? 0 : -EOPNOTSUPP;
 }
 
 static int fg_read_volt(struct bq_fg_chip *bq, int *vbat)
@@ -1013,8 +1019,10 @@ static int fg_read_volt(struct bq_fg_chip *bq, int *vbat)
 	int ret;
 	u16 volt = 0;
 
-	if (bq->fg_error)
-		return 3700;
+	if (!vbat)
+		return -EINVAL;
+	if (READ_ONCE(bq->fg_error))
+		return -EIO;
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_VOLT], &volt);
 	if (ret < 0) {
@@ -1022,26 +1030,23 @@ static int fg_read_volt(struct bq_fg_chip *bq, int *vbat)
 		return ret;
 	}
 
-	*vbat = fg_convert_bytes_to_volt(bq, (u8 *)&volt);
-	return 0;
+	return fg_convert_bytes_to_volt(bq, (u8 *)&volt, vbat);
 }
 
-static int fg_convert_bytes_to_volt(struct bq_fg_chip *fg, u8 *bytes)
+static int fg_convert_bytes_to_volt(struct bq_fg_chip *fg, u8 *bytes, int *sample)
 {
 	u16 value = BYTES_TO_U16(bytes);
 	int volt = value;
 
-	if (volt < FG_VOLT_LOW_TH || volt > FG_VOLT_HIGH_TH) {
+	if (volt <= FG_VOLT_LOW_TH || volt > FG_VOLT_HIGH_TH) {
 		mca_log_err("volt out of range: %d\n", volt);
-		volt = fg->batt_volt;
+		return -ERANGE;
 	}
-
-	if (!volt && fg->batt_volt > FG_VOLT_LOW_TH)
-		volt = fg->batt_volt;
 
 	fg->batt_volt = volt;
 	mca_log_debug("volt: %d\n", fg->batt_volt);
-	return fg->batt_volt;
+	*sample = volt;
+	return 0;
 }
 
 #define FG_PACK_VOLT_HIGH_TH 5000
@@ -1069,58 +1074,52 @@ static void fg_read_packvolt(struct bq_fg_chip *bq, int *packvolt)
 	*packvolt = bq->batt_volt;
 }
 
-static int fg_convert_bytes_to_curr(struct bq_fg_chip *fg, u8 *bytes)
+static int fg_convert_bytes_to_curr(struct bq_fg_chip *fg, u8 *bytes, int *sample)
 {
 	u16 temp_curr = BYTES_TO_U16(bytes);
 	int curr;
 
-	if (temp_curr > 32768)
-		curr = -1 * (temp_curr - 65536);
-	else
-		curr = -1 * temp_curr;
+	curr = -(int)(s16)temp_curr;
 
 	if (curr < FG_CURR_LOW_TH || curr > FG_CURR_HIGH_TH) {
 		mca_log_err("current out of range: %d\n", curr);
-		curr = fg->batt_curr / 1000;
+		return -ERANGE;
 	}
 
 	fg->batt_curr = curr * 1000;
 	mca_log_debug("temp_curr: %d, curr: %d\n", temp_curr, fg->batt_curr);
-	return fg->batt_curr;
+	*sample = fg->batt_curr;
+	return 0;
 }
 
-static int fg_convert_bytes_to_temp(struct bq_fg_chip *fg, u8 *bytes)
+static int fg_convert_bytes_to_temp(struct bq_fg_chip *fg, u8 *bytes, int *sample)
 {
 	u16 value = BYTES_TO_U16(bytes);
 	int temp = value - 2730;
 
 	if (temp < FG_TEMP_LOW_TH || temp > FG_TEMP_HIGH_TH) {
 		mca_log_err("temperature out of range: %d\n", temp);
-		temp = fg->batt_temp;
+		return -ERANGE;
 	}
 
-	if (fg->fake_temp != FG_FAKE_TEMP_NONE)
-		temp = fg->fake_temp;
-
 	fg->batt_temp = temp;
-	return fg->batt_temp;
+	*sample = temp;
+	return 0;
 }
 
-static int fg_convert_bytes_to_original_temp(struct bq_fg_chip *fg, u8 *bytes)
+static int fg_convert_bytes_to_original_temp(struct bq_fg_chip *fg, u8 *bytes, int *sample)
 {
 	u16 value = BYTES_TO_U16(bytes);
 	int temp = value - 2730;
 
 	if (temp < FG_TEMP_LOW_TH || temp > FG_TEMP_HIGH_TH) {
 		mca_log_err("original temperature out of range: %d\n", temp);
-		temp = fg->original_temp;
+		return -ERANGE;
 	}
 
-	if (fg->fake_temp != FG_FAKE_TEMP_NONE)
-		temp = fg->fake_temp;
-
 	fg->original_temp = temp;
-	return fg->original_temp;
+	*sample = temp;
+	return 0;
 }
 
 static int fg_convert_bytes_to_rm(struct bq_fg_chip *fg, u8 *bytes)
@@ -1184,20 +1183,17 @@ static int fg_read_current(struct bq_fg_chip *bq, int *curr)
 	int ret;
 	u16 temp_curr = 0;
 
-	if (bq->fg_error) {
-		*curr = -500 * 1000;
-		return 0;
-	}
+	if (!curr)
+		return -EINVAL;
+	if (READ_ONCE(bq->fg_error))
+		return -EIO;
 
 	ret = fg_read_word(bq, bq->regs[BQ_FG_REG_CN], &temp_curr);
 	if (ret < 0) {
 		mca_log_err("could not read current, ret = %d\n", ret);
-		*curr = 0;
 		return ret;
 	}
-	*curr = fg_convert_bytes_to_curr(bq, (u8 *)&temp_curr);
-
-	return 0;
+	return fg_convert_bytes_to_curr(bq, (u8 *)&temp_curr, curr);
 }
 
 static int fg_read_max_cell_volt(struct bq_fg_chip *bq, int *max_volt)
@@ -5732,7 +5728,9 @@ static ssize_t fg_sysfs_show(struct device *dev,
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_VOL:
-		fg_read_volt(info, &val);
+		count = fg_read_volt(info, &val);
+		if (count)
+			return count;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_PACK_VOL:
@@ -5740,7 +5738,9 @@ static ssize_t fg_sysfs_show(struct device *dev,
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_CURRENT:
-		fg_read_current(info, &val);
+		count = fg_read_current(info, &val);
+		if (count)
+			return count;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_RSOC:
@@ -5748,7 +5748,9 @@ static ssize_t fg_sysfs_show(struct device *dev,
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_TEMP:
-		fg_read_temperature(info, &val);
+		count = fg_read_temperature(info, &val);
+		if (count)
+			return count;
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		break;
 	case FG_IC_PROP_CYCLE:
@@ -6265,15 +6267,17 @@ static void fg_sysfs_create_group(struct bq_fg_chip *info)
 	else
 		mca_log_info("invalid device");
 
-	if (info->sysfs_dev) {
+	if (!IS_ERR_OR_NULL(info->sysfs_dev)) {
 		dev_set_drvdata(info->sysfs_dev, info);
 		mca_log_err("create fg sysfs success\n");
-	}
+	} else
+		info->sysfs_dev = NULL;
 }
 
 static void fg_sysfs_remove_group(struct device *dev)
 {
-	mca_sysfs_remove_group("xm_power", dev, &fg_sysfs_attr_group);
+	if (!IS_ERR_OR_NULL(dev))
+		mca_sysfs_remove_group("xm_power", dev, &fg_sysfs_attr_group);
 }
 
 static const struct of_device_id bq_fg_match_table[] = {
@@ -6465,15 +6469,12 @@ static int bq27z561_dump_log_context(void *data, char *buf, int size)
 	if (!data)
 		return 0;
 
-	fg_read_rsoc(bq, &rsoc);
-	fg_read_soh(bq, &soh);
-	fg_read_volt(bq, &volt);
-	fg_read_current(bq, &curr);
-	fg_read_rm(bq, &rm);
-	fg_read_fcc(bq, &fcc);
-	fg_read_qmax(bq, &qmax);
-	fg_read_temperature(bq, &temp);
-	fg_get_soa_alert_level(bq, &soa);
+	if (fg_read_rsoc(bq, &rsoc) || fg_read_soh(bq, &soh) ||
+	    fg_read_volt(bq, &volt) || fg_read_current(bq, &curr) ||
+	    fg_read_rm(bq, &rm) || fg_read_fcc(bq, &fcc) ||
+	    fg_read_qmax(bq, &qmax) || fg_read_temperature(bq, &temp) ||
+	    fg_get_soa_alert_level(bq, &soa))
+		return -EIO;
 
 	if (bq->dev_role == 0)
 		return snprintf(buf, size, "%-8d%-10s%-5d%-4d%-5d%-8d%-6d%-6d%-6d%-5d%-4d",
@@ -6705,7 +6706,7 @@ static int bq_fg_probe(struct i2c_client *client, const struct i2c_device_id *id
 
 	fg_force_sim_soh_if_needed(bq);
 	fg_sysfs_create_group(bq);
-	if (bq->dev_role)
+	if (bq->dev_role == FG_MASTER)
 		mca_log_charge_log_register(MCA_CHARGE_LOG_ID_FG_MASTER_IC,
 			&g_bq27z516_log_ops, bq);
 	else
@@ -6766,9 +6767,15 @@ static void bq_fg_remove(struct i2c_client *client)
 		return;
 	}
 
+	platform_fg_ic_ops_unregister(bq->dev_role, bq, &g_bq_fg_ops);
+	mca_log_charge_log_unregister(bq->dev_role == FG_MASTER ?
+		MCA_CHARGE_LOG_ID_FG_MASTER_IC : MCA_CHARGE_LOG_ID_FG_SLAVE_IC,
+		&g_bq27z516_log_ops, bq);
+	fg_sysfs_remove_group(bq->sysfs_dev);
+	device_init_wakeup(bq->dev, false);
+	i2c_set_clientdata(client, NULL);
 	mutex_destroy(&bq->data_lock);
 	mutex_destroy(&bq->i2c_rw_lock);
-	fg_sysfs_remove_group(bq->sysfs_dev);
 }
 
 static void bq_fg_shutdown(struct i2c_client *client)
@@ -6789,6 +6796,7 @@ static struct i2c_driver bq_fg_driver = {
 		.owner  = THIS_MODULE,
 		.of_match_table = bq_fg_match_table,
 		.pm	 = &bq_fg_pm_ops,
+		.suppress_bind_attrs = true,
 	},
 	.id_table	   = bq_fg_id,
 

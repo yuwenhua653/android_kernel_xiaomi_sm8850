@@ -116,6 +116,9 @@ struct mca_buckchg_jeita_dev {
 	struct mca_buckchg_jeita_para flip_jeita_para;
 	struct mca_buck_jeita_smartchg_data smartchg_data;
 	bool baacfg_update;
+	bool jeita_hot_blocked;
+	bool stopping;
+	struct mca_smartchg_if_ops smartchg_ops;
 	int vterm;
 	int jeita_hot_termination_hyst;
 	int cold_zone;

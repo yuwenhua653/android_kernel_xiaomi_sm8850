@@ -139,6 +139,10 @@ struct sc8581_device {
 	int cp_role;
 
 	struct delayed_work irq_handle_work;
+	struct mutex control_lock;
+	unsigned long ovp_blockers;
+	bool stopping;
+	bool last_usb_present;
 	int irq_gpio;
 	int irq;
 	int nlpm_gpio;

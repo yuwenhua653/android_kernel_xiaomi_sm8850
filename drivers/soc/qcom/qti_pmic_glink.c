@@ -452,6 +452,12 @@ struct pmic_glink_client *pmic_glink_register_client(struct device *dev,
 	mutex_lock(&pgdev->client_lock);
 	rc = idr_alloc(&pgdev->client_idr, client, client->id, client->id + 1,
 			GFP_KERNEL);
+	/* A link-down notifier may have run between the initial state check
+	 * and insertion. Either reject here or be visible to its client walk. */
+	if (rc >= 0 && !atomic_read(&pgdev->state)) {
+		idr_remove(&pgdev->client_idr, client->id);
+		rc = -EPROBE_DEFER;
+	}
 	if (rc < 0) {
 		pr_err("Error in allocating idr for client %s, rc=%d\n",
 			client->name, rc);

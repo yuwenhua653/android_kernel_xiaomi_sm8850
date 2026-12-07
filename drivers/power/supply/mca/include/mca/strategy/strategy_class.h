@@ -95,10 +95,13 @@ int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove);
 int mca_set_wls_charger_thermal_remove(bool wls_thermal_remove);
 
 int mca_strategy_func_get_status(int type, int status, void *value);
+void mca_strategy_jeita_publish(bool valid, unsigned long deadline);
+bool mca_strategy_jeita_ready(void);
 int mca_strategy_func_process(unsigned int type, int event, int value);
 int mca_strategy_func_set_config(int type, int config, int value);
 int mca_strategy_ops_register(unsigned int type, mca_strategy_func func,
 			      mca_strategy_get_status get_func,
 			      mca_strategy_set_config set_config, void *data);
+int mca_strategy_ops_unregister(unsigned int type, void *data);
 
 #endif /* _MCA_STRATEGY_STRATEGY_CLASS_H_ */

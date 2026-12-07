@@ -55,6 +55,8 @@ struct mca_votable {
 			int effective_result, const char *effective_client);
 	char *client_strs[NUM_MAX_CLIENTS];
 	bool voted_on;
+	bool callback_failed;
+	bool detached;
 	struct dentry *root;
 	struct dentry *status_ent;
 	u32 force_val;
@@ -500,6 +502,10 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
 
 	mca_lock_votable(votable);
 
+	if (votable->detached) {
+		rc = -ENODEV;
+		goto out;
+	}
 	client_id = mca_get_client_id(votable, client_str);
 	if (client_id < 0) {
 		rc = client_id;
@@ -518,7 +524,7 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
 	votable->votes[client_id].enabled = enabled;
 	votable->votes[client_id].value = val;
 
-	if (similar_vote && votable->voted_on) {
+	if (similar_vote && votable->voted_on && !votable->callback_failed) {
 		mca_log_debug("%s: %s,%d Ignoring similar vote %s of val=%d\n",
 			      votable->name, client_str, client_id,
 			      enabled ? "on" : "off", val);
@@ -545,14 +551,15 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
 			     &effective_id);
 		break;
 	default:
-		return -EINVAL;
+		rc = -EINVAL;
+		goto out;
 	}
 
 	/*
 	 * Note that the callback is called with a NULL string and -EINVAL
 	 * result when there are no enabled votes
 	 */
-	if (!votable->voted_on ||
+	if (!votable->voted_on || votable->callback_failed ||
 	    (effective_result != votable->effective_result) ||
 	    (effective_id != votable->effective_client_id)) {
 		votable->effective_client_id = effective_id;
@@ -562,10 +569,14 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
 			     mca_get_client_str(votable, effective_id),
 			     effective_id);
 		if (votable->callback && !votable->force_active &&
-		    (votable->override_result == -EINVAL))
+		    (votable->override_result == -EINVAL)) {
 			rc = votable->callback(
 				votable, votable->data, effective_result,
 				mca_get_client_str(votable, effective_id));
+			/* Keep the desired vote, but retry the unacknowledged
+			 * hardware operation on the next election. */
+			votable->callback_failed = rc != 0;
+		}
 	}
 
 #ifdef VOTER_DEBUG
@@ -634,6 +645,10 @@ int mca_vote_override(struct mca_votable *votable, const char *override_client,
 		return -EINVAL;
 
 	mca_lock_votable(votable);
+	if (!votable->callback || votable->detached) {
+		rc = -ENODEV;
+		goto out;
+	}
 	if (votable->force_active) {
 		votable->override_result = enabled ? val : -EINVAL;
 		goto out;
@@ -674,17 +689,63 @@ int mca_rerun_election(struct mca_votable *votable)
 		return -EINVAL;
 
 	mca_lock_votable(votable);
+	if (votable->detached) {
+		mca_unlock_votable(votable);
+		return -ENODEV;
+	}
 	effective_result = mca_get_effective_result_locked(votable);
-	if (votable->callback)
+	if (votable->callback) {
 		rc = votable->callback(
 			votable, votable->data, effective_result,
 			mca_get_client_str(votable,
 					   votable->effective_client_id));
+		votable->callback_failed = rc != 0;
+	}
 	mca_unlock_votable(votable);
 	return rc;
 }
 
 EXPORT_SYMBOL(mca_rerun_election);
+
+/* Some legacy consumers cache the votable pointer. Withdraw its dispatch
+ * target, not its storage, until a replacement provider is registered. */
+int mca_votable_detach_callback(struct mca_votable *votable, void *data)
+{
+	if (!votable)
+		return -EINVAL;
+	mca_lock_votable(votable);
+	if (votable->detached || votable->data != data) {
+		mca_unlock_votable(votable);
+		return -ENOENT;
+	}
+	votable->detached = true;
+	votable->callback = NULL;
+	votable->data = NULL;
+	votable->callback_failed = true;
+	mca_unlock_votable(votable);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_votable_detach_callback);
+
+int mca_votable_attach_callback(struct mca_votable *votable,
+	int (*callback)(struct mca_votable *, void *, int, const char *), void *data)
+{
+	if (!votable || !callback || !data)
+		return -EINVAL;
+	mca_lock_votable(votable);
+	if (!votable->detached) {
+		mca_unlock_votable(votable);
+		return -EBUSY;
+	}
+	votable->data = data;
+	votable->callback = callback;
+	votable->detached = false;
+	votable->callback_failed = true;
+	mca_unlock_votable(votable);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_votable_attach_callback);
+
 struct mca_votable *mca_find_votable(const char *name)
 {
 	unsigned long flags;
@@ -731,6 +792,10 @@ static int mca_force_active_set(void *data, u64 val)
 	const char *client;
 
 	mca_lock_votable(votable);
+	if (votable->detached) {
+		rc = -ENODEV;
+		goto out;
+	}
 	votable->force_active = !!val;
 
 	if (!votable->callback)

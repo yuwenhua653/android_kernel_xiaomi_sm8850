@@ -97,6 +97,7 @@ static DEFINE_SPINLOCK(g_mca_log_lock);
 
 static struct mca_charge_log_ops_data
 	g_mca_charge_log_data[MCA_CHARGE_LOG_ID_MAX];
+static DEFINE_MUTEX(mca_charge_log_lock);
 
 static void mca_log_get_cur_time(struct mca_cur_time *tm)
 {
@@ -280,13 +281,34 @@ EXPORT_SYMBOL(__mca_log_debug);
 void mca_log_charge_log_register(enum mca_charge_log_id_ele type,
 				 struct mca_log_charge_log_ops *ops, void *data)
 {
-	if (type >= MCA_CHARGE_LOG_ID_MAX)
+	if ((unsigned int)type >= MCA_CHARGE_LOG_ID_MAX)
 		return;
 
+	mutex_lock(&mca_charge_log_lock);
 	g_mca_charge_log_data[type].ops = ops;
 	g_mca_charge_log_data[type].data = data;
+	mutex_unlock(&mca_charge_log_lock);
 }
 EXPORT_SYMBOL(mca_log_charge_log_register);
+
+/* Dump callbacks run in sleepable sysfs context. Do not unregister from one. */
+int mca_log_charge_log_unregister(enum mca_charge_log_id_ele type,
+				 struct mca_log_charge_log_ops *ops, void *data)
+{
+	if ((unsigned int)type >= MCA_CHARGE_LOG_ID_MAX)
+		return -EINVAL;
+	mutex_lock(&mca_charge_log_lock);
+	if (g_mca_charge_log_data[type].ops != ops ||
+	    g_mca_charge_log_data[type].data != data) {
+		mutex_unlock(&mca_charge_log_lock);
+		return -ENOENT;
+	}
+	g_mca_charge_log_data[type].ops = NULL;
+	g_mca_charge_log_data[type].data = NULL;
+	mutex_unlock(&mca_charge_log_lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_log_charge_log_unregister);
 
 #ifdef CONFIG_SYSFS
 static ssize_t mca_log_sysfs_show(struct device *dev,
@@ -335,46 +357,44 @@ mca_log_get_charge_log_ops(unsigned int type)
 static int mca_log_charge_log_dump_log_head(char *buf)
 {
 	int i;
-	int len = 0;
+	int len = 0, ret;
 	struct mca_charge_log_ops_data *ops_data;
 
-	for (i = 0; i < MCA_CHARGE_LOG_ID_MAX; i++) {
+	mutex_lock(&mca_charge_log_lock);
+	for (i = 0; i < MCA_CHARGE_LOG_ID_MAX && len < PAGE_SIZE - 1; i++) {
 		ops_data = mca_log_get_charge_log_ops(i);
 		if (!ops_data->ops || !ops_data->ops->dump_log_head)
 			continue;
 
-		len += ops_data->ops->dump_log_head(ops_data->data, buf + len,
+		ret = ops_data->ops->dump_log_head(ops_data->data, buf + len,
 						    PAGE_SIZE - len);
+		if (ret > 0)
+			len += min_t(int, ret, PAGE_SIZE - len - 1);
 	}
-
-	if (len < PAGE_SIZE - 1)
-		buf[len] = '\n';
-	else
-		buf[PAGE_SIZE - 1] = '\n';
-
+	mutex_unlock(&mca_charge_log_lock);
+	buf[len++] = '\n';
 	return len;
 }
 
 static int mca_log_charge_log_dump_log_context(char *buf)
 {
 	int i;
-	int len = 0;
+	int len = 0, ret;
 	struct mca_charge_log_ops_data *ops_data;
 
-	for (i = 0; i < MCA_CHARGE_LOG_ID_MAX; i++) {
+	mutex_lock(&mca_charge_log_lock);
+	for (i = 0; i < MCA_CHARGE_LOG_ID_MAX && len < PAGE_SIZE - 1; i++) {
 		ops_data = mca_log_get_charge_log_ops(i);
-		if (!ops_data->ops || !ops_data->ops->dump_log_head)
+		if (!ops_data->ops || !ops_data->ops->dump_log_context)
 			continue;
 
-		len += ops_data->ops->dump_log_context(
+		ret = ops_data->ops->dump_log_context(
 			ops_data->data, buf + len, PAGE_SIZE - len);
+		if (ret > 0)
+			len += min_t(int, ret, PAGE_SIZE - len - 1);
 	}
-
-	if (len < PAGE_SIZE - 1)
-		buf[len] = '\n';
-	else
-		buf[PAGE_SIZE - 1] = '\n';
-
+	mutex_unlock(&mca_charge_log_lock);
+	buf[len++] = '\n';
 	return len;
 }
 

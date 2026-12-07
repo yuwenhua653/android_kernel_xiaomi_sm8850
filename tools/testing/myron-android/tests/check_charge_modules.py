@@ -21,6 +21,8 @@ def main():
     p.add_argument("native_i2c", type=Path)
     p.add_argument("miev", type=Path)
     p.add_argument("native_mca", type=Path)
+    p.add_argument("--replace", type=Path, action="append", default=[],
+                   help="Verify a rebuilt existing provider in the alternative graph")
     a = p.parse_args()
     omitted = {"myron_bq27z561", "myron_mca_readonly", "i2c_msm_geni", "msm_gpi"}
     order = (a.v41_modules / "modules.load").read_text().split()
@@ -33,6 +35,12 @@ def main():
         name = normalize(info("modinfo", "-F", "name", f))
         assert name not in modules, name
         modules[name] = f
+    replaced = set()
+    for f in a.replace:
+        name = normalize(info("modinfo", "-F", "name", f))
+        assert name in modules and name not in replaced, name
+        modules[name] = f
+        replaced.add(name)
     assert len(modules) == 144
     assert not {"myron_bq27z561", "myron_mca_readonly"} & modules.keys()
     assert {"i2c_msm_geni", "msm_gpi", "bq27z561", "myron_adc5_gen4",
@@ -71,7 +79,9 @@ def main():
         visited.update(ready)
     print(f"PASS native qualification: {len(modules)} modules, {imports} import CRCs, "
           f"49 MCA modules, no duplicate exports or dependency cycle; "
-          "independent gauge/readonly clients omitted. No load or charging test.")
+          "independent gauge/readonly clients omitted. "
+          f"Rebuilt providers: {', '.join(sorted(replaced)) or 'none'}. "
+          "No load or charging test.")
 
 
 if __name__ == "__main__":

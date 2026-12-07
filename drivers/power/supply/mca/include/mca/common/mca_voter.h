@@ -33,6 +33,9 @@ int mca_vote(struct mca_votable *votable, const char *client_str, bool enabled,
 int mca_vote_override(struct mca_votable *votable, const char *override_client,
 		      bool enabled, int val);
 int mca_rerun_election(struct mca_votable *votable);
+int mca_votable_detach_callback(struct mca_votable *votable, void *data);
+int mca_votable_attach_callback(struct mca_votable *votable,
+	int (*callback)(struct mca_votable *, void *, int, const char *), void *data);
 struct mca_votable *mca_find_votable(const char *name);
 struct mca_votable *mca_create_votable(
 	const char *name, int votable_type,

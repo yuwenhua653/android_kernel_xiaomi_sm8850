@@ -25,6 +25,10 @@
 #include <linux/kernel.h>
 #include <linux/device.h>
 #include <linux/platform_device.h>
+#include <linux/jiffies.h>
+#include <linux/spinlock.h>
+#include <linux/srcu.h>
+#include <linux/mutex.h>
 #include <mca/strategy/strategy_class.h>
 
 struct mca_strategy_func_data {
@@ -34,18 +38,48 @@ struct mca_strategy_func_data {
 	void *data;
 };
 
-static struct mca_strategy_func_data g_mca_stg_func[STRATEGY_FUNC_TYPE_MAX];
+static DEFINE_SPINLOCK(jeita_ready_lock);
+static bool jeita_ready;
+static unsigned long jeita_deadline;
+
+void mca_strategy_jeita_publish(bool valid, unsigned long deadline)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&jeita_ready_lock, flags);
+	jeita_ready = valid;
+	jeita_deadline = deadline;
+	spin_unlock_irqrestore(&jeita_ready_lock, flags);
+}
+EXPORT_SYMBOL_GPL(mca_strategy_jeita_publish);
+
+bool mca_strategy_jeita_ready(void)
+{
+	unsigned long flags;
+	bool result;
+
+	spin_lock_irqsave(&jeita_ready_lock, flags);
+	result = jeita_ready && time_before(jiffies, jeita_deadline);
+	spin_unlock_irqrestore(&jeita_ready_lock, flags);
+	return result;
+}
+EXPORT_SYMBOL_GPL(mca_strategy_jeita_ready);
+
+static struct mca_strategy_func_data __rcu *g_mca_stg_func[STRATEGY_FUNC_TYPE_MAX];
+static DEFINE_MUTEX(strategy_ops_lock);
+DEFINE_STATIC_SRCU(strategy_ops_srcu);
 
 static struct mca_strategy_func_data *mca_strategy_get_func_data(unsigned int type)
 {
 	if (type >= STRATEGY_FUNC_TYPE_MAX)
 		return NULL;
 
-	return &g_mca_stg_func[type];
+	return srcu_dereference(g_mca_stg_func[type], &strategy_ops_srcu);
 }
 
 int mca_strategy_func_get_status(int type, int status, void *value)
 {
+	guard(srcu)(&strategy_ops_srcu);
 	struct mca_strategy_func_data *temp_data = mca_strategy_get_func_data(type);
 
 	if (!temp_data || !temp_data->get_func)
@@ -57,6 +91,7 @@ EXPORT_SYMBOL(mca_strategy_func_get_status);
 
 int mca_strategy_func_process(unsigned int type, int event, int value)
 {
+	guard(srcu)(&strategy_ops_srcu);
 	struct mca_strategy_func_data *temp_data = mca_strategy_get_func_data(type);
 
 	if (!temp_data || !temp_data->func)
@@ -68,6 +103,7 @@ EXPORT_SYMBOL(mca_strategy_func_process);
 
 int mca_strategy_func_set_config(int type, int conifg, int value)
 {
+	guard(srcu)(&strategy_ops_srcu);
 	struct mca_strategy_func_data *temp_data = mca_strategy_get_func_data(type);
 
 	if (!temp_data || !temp_data->set_config)
@@ -80,16 +116,55 @@ EXPORT_SYMBOL(mca_strategy_func_set_config);
 int mca_strategy_ops_register(unsigned int type, mca_strategy_func func,
 	mca_strategy_get_status get_func, mca_strategy_set_config set_config, void *data)
 {
-	if (type >= STRATEGY_FUNC_TYPE_MAX)
-		return -1;
+	struct mca_strategy_func_data *entry, *old;
 
-	g_mca_stg_func[type].func = func;
-	g_mca_stg_func[type].get_func = get_func;
-	g_mca_stg_func[type].set_config = set_config;
-	g_mca_stg_func[type].data = data;
+	if (type >= STRATEGY_FUNC_TYPE_MAX || (!func && !get_func && !set_config))
+		return -EINVAL;
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+	entry->func = func;
+	entry->get_func = get_func;
+	entry->set_config = set_config;
+	entry->data = data;
+	mutex_lock(&strategy_ops_lock);
+	if (type == STRATEGY_FUNC_TYPE_JEITA &&
+	    rcu_access_pointer(g_mca_stg_func[type])) {
+		mutex_unlock(&strategy_ops_lock);
+		kfree(entry);
+		return -EBUSY;
+	}
+	old = rcu_replace_pointer(g_mca_stg_func[type], entry,
+				  lockdep_is_held(&strategy_ops_lock));
+	mutex_unlock(&strategy_ops_lock);
+	if (old) {
+		synchronize_srcu(&strategy_ops_srcu);
+		kfree(old);
+	}
 	return 0;
 }
 EXPORT_SYMBOL(mca_strategy_ops_register);
+
+int mca_strategy_ops_unregister(unsigned int type, void *data)
+{
+	struct mca_strategy_func_data *old;
+
+	if (type >= STRATEGY_FUNC_TYPE_MAX)
+		return -EINVAL;
+	mutex_lock(&strategy_ops_lock);
+	old = rcu_dereference_protected(g_mca_stg_func[type],
+				      lockdep_is_held(&strategy_ops_lock));
+	if (!old || old->data != data) {
+		mutex_unlock(&strategy_ops_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(g_mca_stg_func[type], NULL);
+	mutex_unlock(&strategy_ops_lock);
+	synchronize_srcu(&strategy_ops_srcu);
+	kfree(old);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_strategy_ops_unregister);
 
 static struct platform_driver mca_strategy_class_driver = {
 	.driver	= {

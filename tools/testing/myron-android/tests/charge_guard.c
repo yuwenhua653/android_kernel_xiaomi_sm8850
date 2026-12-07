@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 #include <assert.h>
+#include <stdbool.h>
 #include <errno.h>
 #include <stdio.h>
 
 struct myron_charge_temps { int battery, connector, connector2, charger; };
 static int adc_status, protection_triggered, protection_checks;
+static bool link_up = true, policy_ready = true;
+static bool mca_adsp_glink_is_up(void) { return link_up; }
+static bool mca_strategy_jeita_ready(void) { return policy_ready; }
 static int myron_adc5_get_protection_temps(struct myron_charge_temps *sample)
 {
 	if (!adc_status)
@@ -22,6 +26,12 @@ static int connector_antiburn_check_sample(const struct myron_charge_temps *samp
 int main(void)
 {
 	assert(!mca_charge_require_thermal());
+	policy_ready = false;
+	assert(mca_charge_allow_enable() == -EAGAIN);
+	policy_ready = true;
+	link_up = false;
+	assert(mca_charge_allow_enable() == -ENOTCONN);
+	link_up = true;
 	adc_status = -ETIMEDOUT;
 	assert(mca_charge_allow_enable() == -ETIMEDOUT);
 	adc_status = -ENODEV;

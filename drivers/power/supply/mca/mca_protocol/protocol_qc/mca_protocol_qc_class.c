@@ -26,6 +26,7 @@
 #include <linux/kernel.h>
 #include <linux/device.h>
 #include <linux/mutex.h>
+#include <linux/srcu.h>
 #include <linux/notifier.h>
 #include <mca/common/mca_event.h>
 #include <mca/common/mca_log.h>
@@ -43,18 +44,21 @@ struct protocol_class_qc_ops_data {
 };
 
 static unsigned int g_cur_port;
-static struct protocol_class_qc_ops_data g_protocol_qc_data[TYPEC_PORT_MAX];
+static struct protocol_class_qc_ops_data __rcu *g_protocol_qc_data[TYPEC_PORT_MAX];
+static DEFINE_MUTEX(qc_ops_lock);
+DEFINE_STATIC_SRCU(qc_ops_srcu);
 
 static struct protocol_class_qc_ops_data *protocol_class_qc_get_ops_data(unsigned int port_num)
 {
-	if (port_num >= TYPEC_PORT_MAX || !g_protocol_qc_data[port_num].ops)
+	if (port_num >= TYPEC_PORT_MAX)
 		return NULL;
 
-	return &g_protocol_qc_data[port_num];
+	return srcu_dereference(g_protocol_qc_data[port_num], &qc_ops_srcu);
 }
 
 int protocol_class_qc3_check_class_type(unsigned int port_num, int *type)
 {
+	guard(srcu)(&qc_ops_srcu);
 	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
 
 	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc3_check_class_type))
@@ -66,6 +70,7 @@ EXPORT_SYMBOL(protocol_class_qc3_check_class_type);
 
 int protocol_class_qc_get_qc_type(unsigned int port_num, int *type)
 {
+	guard(srcu)(&qc_ops_srcu);
 	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
 
 	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc_get_qc_type))
@@ -77,6 +82,7 @@ EXPORT_SYMBOL(protocol_class_qc_get_qc_type);
 
 int protocol_class_qc_set_volt(unsigned int port_num, int volt)
 {
+	guard(srcu)(&qc_ops_srcu);
 	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
 
 	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc_set_volt))
@@ -88,6 +94,7 @@ EXPORT_SYMBOL(protocol_class_qc_set_volt);
 
 int protocol_class_qc_set_volt_cmd(unsigned int port_num, int hvdcp_cmd)
 {
+	guard(srcu)(&qc_ops_srcu);
 	struct protocol_class_qc_ops_data *temp_data = protocol_class_qc_get_ops_data(port_num);
 
 	if (protocol_class_qc_invalid_ops(temp_data, protocol_qc_set_volt_cmd))
@@ -107,17 +114,51 @@ static int protocol_class_qc_set_volt_and_curr(void *data, int volt, int curr)
 	return protocol_class_qc_set_volt(g_cur_port, volt);
 }
 
-int protocol_class_qc_register_ops(unsigned int port_num, struct protocol_class_qc_ops *ops, void *data)
+int protocol_class_qc_register_ops(unsigned int port_num,
+		struct protocol_class_qc_ops *ops, void *data)
 {
-	if (port_num >= TYPEC_PORT_MAX || !ops)
-		return -1;
+	struct protocol_class_qc_ops_data *entry;
 
-	g_protocol_qc_data[port_num].ops = ops;
-	g_protocol_qc_data[port_num].data = data;
-
+	if (port_num >= TYPEC_PORT_MAX || !ops || !data)
+		return -EINVAL;
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+	entry->ops = ops;
+	entry->data = data;
+	mutex_lock(&qc_ops_lock);
+	if (rcu_access_pointer(g_protocol_qc_data[port_num])) {
+		mutex_unlock(&qc_ops_lock);
+		kfree(entry);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(g_protocol_qc_data[port_num], entry);
+	mutex_unlock(&qc_ops_lock);
 	return 0;
 }
 EXPORT_SYMBOL(protocol_class_qc_register_ops);
+
+int protocol_class_qc_unregister_ops(unsigned int port_num,
+		struct protocol_class_qc_ops *ops, void *data)
+{
+	struct protocol_class_qc_ops_data *entry;
+
+	if (port_num >= TYPEC_PORT_MAX)
+		return -EINVAL;
+	mutex_lock(&qc_ops_lock);
+	entry = rcu_dereference_protected(g_protocol_qc_data[port_num],
+					lockdep_is_held(&qc_ops_lock));
+	if (!entry || entry->ops != ops || entry->data != data) {
+		mutex_unlock(&qc_ops_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(g_protocol_qc_data[port_num], NULL);
+	mutex_unlock(&qc_ops_lock);
+	synchronize_srcu(&qc_ops_srcu);
+	kfree(entry);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(protocol_class_qc_unregister_ops);
 
 struct adapter_protocol_class_ops g_protocol_qc_ops = {
 	.get_adapter_type = protocol_class_qc_get_adapter_type,

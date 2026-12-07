@@ -1,5 +1,70 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v43 native-provider qualification (2026-12-07)
+
+This is a source qualification checkpoint, not a new flash package.
+The v42 image set and configuration have not been replaced; the hashes in
+its `SHA256SUMS` still match. Desktop and battery observations on the handset
+are from v40, not a handset test of v41, v42 or this candidate.
+
+The native MCA transport now registers the original PMIC and QBG owners
+separately, checks response lengths, ownership, opcodes and transaction
+sequences, invalidates in-flight requests on a link loss and drains its
+callbacks and work before teardown. Native operations no longer report
+success solely because a cached USB status or a stale reply exists.
+The sub-PMIC client requires a current cable-status reply and coherent
+measurements in the current transport session. A failed charge enable
+attempts rollback, and failures of sensor/JEITA prerequisites do not block
+stop requests. No new firmware programming or charging-limit overrides are
+introduced.
+
+The single-pack JEITA path selects the OEM policy from valid temperature
+and voltage samples, preserves current hysteresis, applies current and
+voltage votes before enabling, and expires readiness when no new qualified
+sample arrives. The charge-pump and fuel-gauge changes propagate hardware
+errors instead of manufacturing successful samples, unregister their
+callbacks and drain work at teardown. Failed voter callbacks remain
+retryable. The CP, QC, smart-charging, logger and strategy registries have
+matched lifetime handling for these clients. This does not yet qualify all
+other native MCA policy providers, multi-pack or wireless charging.
+
+The paired modules tree also changes the LPASS pin controller: declared
+clock suppliers must exist before probe completes; runtime-PM errors are
+propagated before register access; failed mux changes are not cached; the
+configuration loop no longer overwrites its iteration index when setting
+the slew register. Existing GPIO register definitions and board clock
+bindings are retained. The new unit test covers missing suppliers, an
+unsuccessful runtime-PM get and write, and unsigned slew-register values.
+
+Offline results against the #40 kernel:
+
+* 49 native MCA policy/IC modules and the selected transport, ADC/I2C and
+  LPASS pin-controller sources build and link.
+* 144 modules, 10,727 imported symbol CRCs, no duplicate exports, missing
+  declared providers or dependency cycle. This graph includes the rebuilt
+  `qti_pmic_glink` and `pinctrl_lpi_dlkm` providers using
+  `tests/check_charge_modules.py --replace`.
+* 49 host-test groups pass, including native transport, gauge conversion,
+  JEITA selection/expiry, the charge-enable gate and LPASS pin control.
+* The previously packaged images are unchanged, and no native controller
+  has been loaded. These source and ABI checks cannot establish successful
+  physical probe or safe charging on the handset.
+
+Remaining integration gates, based on the v40 handset evidence:
+
+| Subsystem | Remaining issue |
+| --- | --- |
+| Wired charging | Real SOCCP PMIC/QBG replies, fresh thermal and gauge measurements, original stop/protection paths and all active policy-provider lifetimes; then real USB and charging behavior. |
+| Wireless charging | Separate native charger/receiver lifecycle and protection validation. |
+| Wi-Fi | PCI enumeration and firmware lookup occur, but MHI waits for SBL/Mission mode and times out; verify the OEM firmware transition and transport prerequisites. |
+| Bluetooth/audio | LPASS pin-state lookup and actual clock-provider/ADSP/SoundWire binding; physical headset or speaker audio is unverified. |
+| Camera | CRM still defers because `qcom,eeprom2` is absent; check the QUP2 bus and EEPROM supplier chain. |
+| SIM/data | Actual modem/rpmsg/QRTR services and radio HAL registration. |
+
+Keep the known desktop baseline and original charging ROM available. Do
+not activate native MCA or add these unqualified providers to the normal
+boot load list merely because the offline compile succeeded.
+
 ## v42 charging sensor and native-source qualification (2026-12-07)
 
 The PMK8850 Gen4 ADC port is isolated in `drivers/iio/adc/myron-adc5`.

@@ -81,7 +81,28 @@ if __name__ == "__main__":
         "qcom_vadc7_scale_hw_calib_therm", "adc_tm_scale_therm_voltage_100k_gen3"],
         types=adc_types)
     check("charge_guard", a.kernel / "drivers/power/supply/mca/include/mca/common/mca_charge_guard.h",
-          ["mca_charge_require_thermal", "mca_charge_allow_enable"])
+          ["mca_charge_require_thermal", "mca_charge_allow_power_path", "mca_charge_allow_enable"])
+    native = a.kernel / "drivers/power/supply/mca"
+    glink = native / "mca_common/mca_adsp_glink.c"
+    wire = glink.read_text()
+    wire = wire[wire.index("#define MCA_ADSP_GLINK_OWNER"):wire.index("struct mca_adsp_notify_event")]
+    check("native_glink", glink, ["mca_adsp_glink_begin_request",
+          "mca_adsp_glink_finish_request", "mca_adsp_glink_state_cb",
+          "mca_adsp_glink_handle_message", "mca_adsp_glink_transfer"], types=wire)
+    fg = native / "mca_hardware_ic/fuelgauge_ic/bq27z561/bq27z561.c"
+    fg_constants = "\n".join(re.findall(r"^#define FG_(?:TEMP|VOLT|CURR)_(?:LOW|HIGH)_TH[^\n]+", fg.read_text(), re.M))
+    fg_constants += "\n" + re.search(r"^#define BYTES_TO_U16\(bytes\)[^\n]+\n[^\n]+", fg.read_text(), re.M)[0]
+    check("fg_samples", fg, ["fg_convert_bytes_to_volt", "fg_convert_bytes_to_curr",
+          "fg_convert_bytes_to_temp", "fg_convert_bytes_to_original_temp"], types=fg_constants)
+    strategy = native / "mca_strategy/mca_strategy_class.c"
+    check("jeita_policy", native / "mca_strategy/strategy_charger/mca_buckchg_jeita.c",
+          ["mca_buckchg_jeita_get_curr"], types=definitions(strategy,
+          ["mca_strategy_jeita_publish", "mca_strategy_jeita_ready"]))
+    pmic = native / "mca_qcom_subpmic_proxy/mca_qcom_subpmic_proxy.c"
+    pmic_constants = "\n".join("#define " + name + " " + value for name, value in
+        re.findall(r"(SUBPMIC_PROP_(?:USB_ONLINE|ENABLE_CHARGING))\s*=\s*(0x[0-9a-fA-F]+)", pmic.read_text()))
+    check("subpmic_gate", pmic, ["qcom_subpmic_read_usb_online", "qcom_subpmic_session_valid",
+          "qcom_subpmic_enable_charging"], types=pmic_constants)
     connector = a.kernel / "drivers/power/supply/mca/mca_hardware_monitor/mca_connector_antiburn.c"
     connector_constants = "\n".join(re.findall(
         r"^#define (?:CONNECTOR_ANTIBURN_WORK_INTERVAL_(?:NORMAL|FAST)|NTC_SCALE_TEMP)\s+\d+[^\n]*",
@@ -104,6 +125,13 @@ if __name__ == "__main__":
           ["llcc_configure_staling_mode", "llcc_notif_staling_inc_counter"])
     check("audio", a.modules / "qcom/opensource/audio-kernel/dsp/msm_audio_ion.c",
           ["msm_audio_sg_phys_range", "msm_audio_set_ownership", "msm_audio_release_entry"])
+    lpi = a.modules / "qcom/opensource/audio-kernel/soc/pinctrl-lpi.c"
+    lpi_constants = lpi.read_text()
+    lpi_constants = lpi_constants[lpi_constants.index("#define LPI_GPIO_REG_VAL_CTL"):
+                                  lpi_constants.index("static bool lpi_dev_up;")]
+    check("lpi_pins", lpi, ["lpi_gpio_read", "lpi_gpio_write",
+          "lpi_gpio_set_mux", "lpi_drive_to_regval", "lpi_config_set"],
+          types=lpi_constants)
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
     check("wlan_iova", a.modules / "qcom/opensource/wlan/platform/cnss2/pci_qcom.c", ["cnss_parse_iova_window"])
     check("mhi_firmware", a.kernel / "drivers/bus/mhi/host/boot.c",

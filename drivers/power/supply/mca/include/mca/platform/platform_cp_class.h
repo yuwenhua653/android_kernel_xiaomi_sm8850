@@ -132,6 +132,9 @@ int platform_class_cp_register_ops_v2(unsigned int role,
 int platform_class_cp_register_ops(unsigned int role,
 				   struct platform_class_cp_ops *ops,
 				   void *data);
+/* Keep ops/data alive until unregister returns, outside a dispatched call. */
+int platform_class_cp_unregister_ops(unsigned int role,
+		struct platform_class_cp_ops *ops, void *data);
 int platform_class_cp_set_charging_enable(unsigned int role, bool en);
 int platform_class_cp_get_charging_enabled(unsigned int role, bool *en);
 int platform_class_cp_set_present(unsigned int role, bool present);

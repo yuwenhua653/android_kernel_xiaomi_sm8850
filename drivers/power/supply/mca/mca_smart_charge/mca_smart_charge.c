@@ -26,6 +26,8 @@
 #include <linux/of_device.h>
 #include <linux/workqueue.h>
 #include <linux/jiffies.h>
+#include <linux/srcu.h>
+#include <linux/mutex.h>
 #include <linux/err.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
@@ -78,14 +80,18 @@ enum mca_smart_charge_ioctrl_cmd {
 	     MCA_SMARTCHG_CMD_DATA, PAGE_SIZE)
 
 static struct smart_charge_info *global_smartchg_info;
-static struct mca_smartchg_if_ops
+static struct mca_smartchg_if_ops __rcu
 	*g_mca_smartchg_if_ops[MCA_SMARTCHG_IF_CHG_TYPE_END];
+static DEFINE_MUTEX(smartchg_ops_lock);
+DEFINE_STATIC_SRCU(smartchg_ops_srcu);
 static void smart_charge_report_scene(struct smart_charge_info *info,
 				      int scene);
 
 static struct mca_smartchg_if_ops *mca_smartchg_if_get_ops(unsigned int type)
 {
-	return g_mca_smartchg_if_ops[type];
+	if (type >= MCA_SMARTCHG_IF_CHG_TYPE_END)
+		return NULL;
+	return srcu_dereference(g_mca_smartchg_if_ops[type], &smartchg_ops_srcu);
 }
 
 int mca_smartchg_if_ops_register(struct mca_smartchg_if_ops *ops)
@@ -100,10 +106,32 @@ int mca_smartchg_if_ops_register(struct mca_smartchg_if_ops *ops)
 		return -1;
 	}
 
-	g_mca_smartchg_if_ops[ops->type] = ops;
+	mutex_lock(&smartchg_ops_lock);
+	if (rcu_access_pointer(g_mca_smartchg_if_ops[ops->type])) {
+		mutex_unlock(&smartchg_ops_lock);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(g_mca_smartchg_if_ops[ops->type], ops);
+	mutex_unlock(&smartchg_ops_lock);
 	return 0;
 }
 EXPORT_SYMBOL(mca_smartchg_if_ops_register);
+
+int mca_smartchg_if_ops_unregister(struct mca_smartchg_if_ops *ops)
+{
+	if (!ops || ops->type < 0 || ops->type >= MCA_SMARTCHG_IF_CHG_TYPE_END)
+		return -EINVAL;
+	mutex_lock(&smartchg_ops_lock);
+	if (rcu_access_pointer(g_mca_smartchg_if_ops[ops->type]) != ops) {
+		mutex_unlock(&smartchg_ops_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(g_mca_smartchg_if_ops[ops->type], NULL);
+	mutex_unlock(&smartchg_ops_lock);
+	synchronize_srcu(&smartchg_ops_srcu);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_smartchg_if_ops_unregister);
 
 static ssize_t smart_charge_sysfs_show(struct device *dev,
 				       struct device_attribute *attr,
@@ -392,7 +420,8 @@ static void smart_charge_handle_sense_chg(struct smart_charge_info *info)
 
 static void smart_charge_set_soc_limit(bool enable)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -512,7 +541,8 @@ smartcharging_handle_algorithm_conflict(struct smart_charge_info *info)
 
 static void smartcharging_handle_wls_super(struct smart_charge_info *info)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -528,7 +558,8 @@ static void smartcharging_handle_wls_super(struct smart_charge_info *info)
 static void smartcharging_handle_power_boost(struct smart_charge_info *info,
 					     int type)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -551,7 +582,8 @@ static void smartcharging_handle_power_boost(struct smart_charge_info *info,
 
 static void smartcharging_handle_wls_quiet(struct smart_charge_info *info)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	for (int i = 0; i < MCA_SMARTCHG_IF_CHG_TYPE_END; i++) {
 		if_ops = mca_smartchg_if_get_ops(i);
@@ -1116,7 +1148,8 @@ static int smart_charge_fv_control(struct mca_votable *votable, void *data,
 				   const char *effective_client)
 {
 	struct smart_charge_info *info = data;
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	if (!data)
 		return -1;
@@ -1140,7 +1173,8 @@ static int smart_charge_ichg_control(struct mca_votable *votable, void *data,
 				     const char *effective_client)
 {
 	struct smart_charge_info *info = data;
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	if (!data)
 		return -1;
@@ -1165,7 +1199,8 @@ static int smart_charge_set_fcc_control(struct mca_votable *votable, void *data,
 					int effective_result,
 					const char *effective_client)
 {
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 
 	if (!data)
 		return -1;
@@ -1358,7 +1393,8 @@ static int smart_charge_handle_baa_data(struct smart_charge_info *info)
 	struct smart_basp_header *basp_header =
 		(struct smart_basp_header *)info->mmap_addr;
 	struct smart_batt_spec *pbatt_spec = NULL;
-	static struct mca_smartchg_if_ops *if_ops;
+	guard(srcu)(&smartchg_ops_srcu);
+	struct mca_smartchg_if_ops *if_ops;
 	int offset = 0;
 
 	if (!basp_header) {
