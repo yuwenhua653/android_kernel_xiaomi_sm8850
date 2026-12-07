@@ -18,6 +18,30 @@ The mainline myron port documents tested WCN7860 Wi-Fi, b3e Bluetooth NVM, modem
 
 The default v37 image uses the [desktop audio profile](profiles/desktop-audio/vendor_dlkm/etc/build.prop). It pairs the v30 audio policy with the original sensor configuration. The alternate native-audio image uses the same 94 drivers and load options with the original vendor audio policy. Test the primary audio route after ALSA registers a card. The QEMU SoundWire test binds the physical endpoint driver to an emulated bus, registers a test card with four matching DAIs, removes it, and repeats.
 
+## Desktop startup on the release images
+
+On the phone, v37 stopped showing new console text before a visible Android boot animation and ADB was unavailable. The last printed driver does not identify the cause. In a previous v36 boot the display driver began taking over the console at 1.106 seconds and registered the SDE display at 2.714 seconds.
+
+The v38 startup image keeps the original v37 boot image and uses all 92 signed modules, loading metadata and options from the v36 image that reached the animation. Within the v36 EROFS tree, the only changed file is `etc/build.prop`, copied from the desktop audio profile. This enables the desktop audio policy and retains the stock sensor configuration. The image temporarily omits the v37 camera I²C changes and the two Bluetooth audio modules. It cannot validate the physical speaker route.
+
+To exercise the desktop configuration, use a static arm64 BusyBox, erofs-utils, dtc, QEMU for AArch64, Python 3.9 or newer and the matching vendor audio XML and sensor configuration. Run from the kernel checkout. Logs are written separately for each boot.
+
+```sh
+d=tools/testing/myron-android/tests
+cc -O2 usr/gen_init_cpio.c -o /tmp/myron-gen-init-cpio
+aarch64-linux-gnu-gcc -Os -static -nostdlib -fno-builtin -fno-stack-protector \
+    -Wl,-e,_start "$d/vm-init.c" -o /tmp/myron-vm-init
+python3 "$d/test_desktop_image.py" \
+    --boot /path/to/v37/boot.img --vendor-dlkm /path/to/v38/vendor_dlkm.img \
+    --baseline-vendor-dlkm /path/to/v36/vendor_dlkm.img \
+    --stock-audio /path/to/vendor/etc/audio/sku_canoe/audio_policy_configuration.xml \
+    --stock-sensors /path/to/vendor/etc/sensors/hals.conf --busybox /path/to/arm64/busybox \
+    --vm-init /tmp/myron-vm-init --cpio-generator /tmp/myron-gen-init-cpio \
+    --pcie-option pcie_sm_regs=0x1D07000,0x1040,0x1048,0x3000,0x1 --log-dir /tmp/myron-guest-logs
+```
+
+The guest runs the release kernel, mounts the release vendor_dlkm and a small vendor fixture read-only, and executes the PID 1 transition to `/system/bin/init`. It checks the actual file seen after the bind and verifies that the sensor configuration stays unchanged. The first boot inserts the signed modules in image order. A separate boot inserts independent modules concurrently and checks their live state. The final boot alters the original audio XML and checks that the kernel rejects the bind. The virtual machine has no physical Canoe peripherals and does not run Android's init or framework. For comparison, the v37 desktop image also passes all three guest boots when tested without the baseline comparison option, although it failed to reach the desktop on the phone.
+
 ## Rebuild and run
 
 Use Android Clang r584948c (22.0.1), Android Rust 1.93.1 with library sources, bindgen, pahole, QEMU AArch64, dtc/fdtoverlay, kmod and a host C compiler. The build used pahole 1.30 and bindgen 0.71.1. Set `LIBCLANG_PATH` and `RUST_LIB_SRC` for these toolchains. From the kernel checkout, point `MODULES_DIR` at the matching external modules and `OUT_DIR` at a separate build directory.
