@@ -1,5 +1,23 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## Myron hardware status after v39
+
+The v38 combination reached the Android desktop on the P11U handset. The v39
+combination stopped at the kernel console during an observed boot. Its virtual
+boot results cover module loading and software interfaces. The physical halt
+is still unlocalized. The paired v38 images in the v39 archive's `restore/`
+directory have the following SHA-256 digests.
+
+| A-slot partition | v38 image SHA-256 |
+| --- | --- |
+| `boot_a` | `0e6384d1b3618d2dc55e501a7a53de824df29e857bcd4c54ffb2e6f2a7f5a9a0` |
+| `vendor_dlkm_a` | `47affd969d5e80d580847b5ace2a29090343bb8687eeee55d6a20f67c9897224` |
+
+Wi-Fi firmware startup, Bluetooth discovery, camera preview, SIM registration
+and physical audio still need successful handset results. The camera host
+tests in `tests/run.py` exercise QUP transfers with and without a client power
+vote, clock deferral, V4L2 subdevice registration, and component bind rollback.
+
 The two companion repositories use the `myron-6.18` branch. The hardware profile targets the AOSP vendor stack for SM8850/Canoe. The v30 desktop baseline paired the v29 `#29` kernel with the [v30 profile](profiles/v30/vendor_dlkm). It displayed the desktop and battery level, stayed on for two minutes, and woke after about 40 seconds with the display off.
 
 On the K90 Pro Max, the v32 package stayed on the text console and ADB did not appear. The last active driver on the handset is unknown. The PCIe changes after v32 have been tested offline. The v34 handset capture showed Wi-Fi disabled before and after toggling it. The v36 handset reached the sensor service, then repeatedly waited for Android audio policy. Its audio HAL process was running and its three amps probed, while ALSA exposed only the timer. The v36 PCIe controller enumerated 17cb:110e, but CNSS timed out on MHI POWER_ON and WLAN did not expose a station interface. Its camera request manager deferred for qcom,eeprom2. The v37 package includes the matched v30 rollback images in `restore/`.

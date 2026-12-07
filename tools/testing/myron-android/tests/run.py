@@ -90,6 +90,15 @@ if __name__ == "__main__":
     i2c = a.kernel / "drivers/i2c/busses/myron/i2c-msm-geni.c"
     buses = re.search(r"enum myron_i2c_bus \{[^}]+\};", i2c.read_text())[0]
     check("i2c", i2c, ["myron_i2c_messages_allowed"], types=buses)
+    check("i2c_xfer_power", i2c, ["geni_i2c_xfer"])
+    camera = a.modules / "qcom/opensource/camera-kernel/drivers/cam_sensor_module"
+    check("camera_resources", camera / "cam_sensor_utils/cam_sensor_util.c",
+          ["cam_sensor_utils_parse_pm_ctrl_flag", "cam_sensor_util_parse_and_request_resources"])
+    check("camera_io_power", camera / "cam_sensor_io/cam_sensor_io.c",
+          ["camera_io_init", "camera_io_release"])
+    crm = camera.parent / "cam_req_mgr/cam_req_mgr_dev.c"
+    check("camera_components", crm, ["cam_req_mgr_component_master_bind", "cam_req_mgr_component_master_unbind"])
+    check("camera_subdev", crm, ["cam_register_subdev", "cam_unregister_subdev"])
     check("rmtfs", a.kernel / "drivers/uio/uio_qcom_rmtfs.c", ["rmtfs_phys_range", "rmtfs_share", "rmtfs_reclaim"])
     check("pcie_wake", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_cesta_enable_drv", "msm_pcie_cesta_disable_drv"])

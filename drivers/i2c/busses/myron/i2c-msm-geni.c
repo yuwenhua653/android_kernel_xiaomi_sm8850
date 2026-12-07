@@ -3019,8 +3019,14 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 		return -EACCES;
 	}
 
-	/* Do Not vote if is_le_vm: LA votes and pm_ctrl_client: client votes */
-	if (!gi2c->is_le_vm && !gi2c->pm_ctrl_client) {
+	/* The camera owns the power sequence. Pin its vote before any MMIO. */
+	if (!gi2c->is_le_vm && gi2c->pm_ctrl_client) {
+		ret = pm_runtime_get_if_in_use(gi2c->dev);
+		if (ret <= 0) {
+			atomic_set(&gi2c->is_xfer_in_progress, 0);
+			return ret < 0 ? ret : -EHOSTDOWN;
+		}
+	} else if (!gi2c->is_le_vm) {
 		ret = pm_runtime_get_sync(gi2c->dev);
 		if (ret < 0) {
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
@@ -3036,28 +3042,16 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 	// WAR : Complete previous pending cancel cmd
 	if (gi2c->prev_cancel_pending) {
 		ret = do_pending_cancel(gi2c);
-		if (ret) {
-			/* for levm and PM control clients, skip auto suspend timer */
-			if (!gi2c->is_le_vm && !gi2c->pm_ctrl_client) {
-				pm_runtime_mark_last_busy(gi2c->dev);
-				pm_runtime_put_autosuspend(gi2c->dev);
-			}
-			atomic_set(&gi2c->is_xfer_in_progress, 0);
-			return ret; //Don't perform xfer is cancel failed
-		}
+		if (ret)
+			goto out;
 	}
 
 	geni_ios = geni_read_reg(gi2c->base, SE_GENI_IOS);
 	if (!gi2c->is_shared && ((geni_ios & 0x3) != 0x3)) { //SCL:b'1, SDA:b'0
 		I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 			    "IO lines in bad state, Power the slave\n");
-		/* for levm and PM control clients, skip auto suspend timer */
-		if (!gi2c->is_le_vm && !gi2c->pm_ctrl_client) {
-			pm_runtime_mark_last_busy(gi2c->dev);
-			pm_runtime_put_autosuspend(gi2c->dev);
-		}
-		atomic_set(&gi2c->is_xfer_in_progress, 0);
-		return -ENXIO;
+		ret = -ENXIO;
+		goto out;
 	}
 
 	if (gi2c->is_le_vm && (!gi2c->first_xfer_done)) {
@@ -3074,16 +3068,14 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 		if (ret) {
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 				"%s I2C prepare failed: %d\n", __func__, ret);
-			atomic_set(&gi2c->is_xfer_in_progress, 0);
-			return ret;
+			goto out;
 		}
 
 		ret = geni_i2c_lock_bus(gi2c);
 		if (ret) {
 			I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
 				"%s lock failed: %d\n", __func__, ret);
-			atomic_set(&gi2c->is_xfer_in_progress, 0);
-			return ret;
+			goto out;
 		}
 		I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
 			"LE-VM first xfer\n");
@@ -3109,7 +3101,8 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 				I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 					    "%s: I2C msg[%d] length is NULL\n",
 					    __func__, i);
-				return -EINVAL;
+				ret = -EINVAL;
+				goto out;
 			}
 		}
 
@@ -3125,18 +3118,18 @@ geni_i2c_txn_ret:
 	if (ret == 0)
 		ret = num;
 
-	/* Don't unvote if is_le_vm:LA voted and pm_ctrl_client:client voted
-	 * Meaning autosuspend timer is only for regular usecase, not for the
-	 * cases with is_le_vm and pm_ctrl_client flags.
-	 */
-	if (!gi2c->is_le_vm && !gi2c->pm_ctrl_client) {
-		pm_runtime_mark_last_busy(gi2c->dev);
-		pm_runtime_put_autosuspend(gi2c->dev);
-	}
-
-	atomic_set(&gi2c->is_xfer_in_progress, 0);
+out:
 	gi2c->cur = NULL;
 	gi2c->err = 0;
+	atomic_set(&gi2c->is_xfer_in_progress, 0);
+	if (!gi2c->is_le_vm) {
+		if (gi2c->pm_ctrl_client) {
+			pm_runtime_put(gi2c->dev);
+		} else {
+			pm_runtime_mark_last_busy(gi2c->dev);
+			pm_runtime_put_autosuspend(gi2c->dev);
+		}
+	}
 	I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
 			"i2c txn ret:%d freq=%dHz\n", ret, gi2c->clk_freq_out);
 	geni_capture_stop_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
@@ -3489,15 +3482,18 @@ static int geni_i2c_probe(struct platform_device *pdev)
 		pm_runtime_set_autosuspend_delay(gi2c->dev, I2C_AUTO_SUSPEND_DELAY);
 		pm_runtime_use_autosuspend(gi2c->dev);
 	}
+	atomic_set(&gi2c->is_xfer_in_progress, 0);
 	pm_runtime_enable(gi2c->dev);
 	ret = i2c_add_adapter(&gi2c->adap);
 	if (ret) {
+		pm_runtime_disable(gi2c->dev);
+		if (!gi2c->is_le_vm && !gi2c->pm_ctrl_client)
+			pm_runtime_dont_use_autosuspend(gi2c->dev);
 		dev_err(gi2c->dev, "Add adapter failed, ret=%d\n", ret);
 		return ret;
 	}
 
 	device_create_file(gi2c->dev, &dev_attr_capture_kpi);
-	atomic_set(&gi2c->is_xfer_in_progress, 0);
 	if (gi2c->i2c_test_dev) {
 		/* configure Test bus to dump test bus later, only once */
 		test_bus_enable_per_qupv3(gi2c->wrapper_dev, gi2c->ipcl);
