@@ -497,6 +497,7 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
 	const char *fw_name;
 	const u8 *fw_data;
 	size_t size, fw_sz;
+	bool edl;
 	int ret;
 
 	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
@@ -514,18 +515,18 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
 	if (!MHI_FW_LOAD_CAPABLE(mhi_cntrl->ee))
 		goto fw_load_ready_state;
 
-	fw_name = (mhi_cntrl->ee == MHI_EE_EDL) ?
-		mhi_cntrl->edl_image : mhi_cntrl->fw_image;
+	edl = mhi_cntrl->ee == MHI_EE_EDL;
+	fw_name = edl ? mhi_cntrl->edl_image : mhi_cntrl->fw_image;
 
 	/* check if the driver has already provided the firmware data */
 	if (!fw_name && mhi_cntrl->fbc_download &&
 	    mhi_cntrl->fw_data && mhi_cntrl->fw_sz) {
-		if (!mhi_cntrl->sbl_size) {
-			dev_err(dev, "fw_data provided but no sbl_size\n");
+		if (!mhi_cntrl->sbl_size || !mhi_cntrl->seg_len) {
+			dev_err(dev, "fw_data provided without SBL or segment size\n");
 			goto error_fw_load;
 		}
 
-		size = mhi_cntrl->sbl_size;
+		size = min(mhi_cntrl->sbl_size, mhi_cntrl->fw_sz);
 		fw_data = mhi_cntrl->fw_data;
 		fw_sz = mhi_cntrl->fw_sz;
 		goto skip_req_fw;
@@ -555,6 +556,12 @@ void mhi_fw_load_handler(struct mhi_controller *mhi_cntrl)
 
 skip_req_fw:
 	fw_load_type = mhi_fw_load_type_get(mhi_cntrl);
+	if (fw_load_type == MHI_FW_LOAD_FBC && mhi_cntrl->tme_supported_image &&
+	    !edl && fw_sz <= mhi_cntrl->sbl_size) {
+		dev_err(dev, "No AMSS payload after the SBL prefix\n");
+		release_firmware(firmware);
+		goto error_fw_load;
+	}
 	if (fw_load_type == MHI_FW_LOAD_BHIE)
 		ret = mhi_load_image_bhie(mhi_cntrl, fw_data, size);
 	else
@@ -570,7 +577,7 @@ skip_req_fw:
 	}
 
 	/* Wait for ready since EDL image was loaded */
-	if (fw_name && fw_name == mhi_cntrl->edl_image) {
+	if (edl) {
 		release_firmware(firmware);
 		goto fw_load_ready_state;
 	}
@@ -584,6 +591,12 @@ skip_req_fw:
 	 * device transitioning into MHI READY state
 	 */
 	if (fw_load_type == MHI_FW_LOAD_FBC) {
+		/* TME boots the SBL via BHI. BHIE consumes only the following AMSS. */
+		if (mhi_cntrl->tme_supported_image) {
+			fw_data += mhi_cntrl->sbl_size;
+			fw_sz -= mhi_cntrl->sbl_size;
+		}
+
 		ret = mhi_alloc_bhie_table(mhi_cntrl, &mhi_cntrl->fbc_image, fw_sz);
 		if (ret) {
 			release_firmware(firmware);

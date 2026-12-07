@@ -88,4 +88,5 @@ synx-driver
 camcc_canoe
 msm_mmrm
 smmu_proxy_dlkm
+leds-qcom-flash
 camera

@@ -359,6 +359,7 @@ struct mhi_controller_config {
  * @index: Index of the MHI controller instance
  * @bounce_buf: Use of bounce buffer
  * @fbc_download: MHI host needs to do complete image transfer (optional)
+ * @tme_supported_image: FBC image contains a BHI-only SBL prefix before AMSS
  * @wake_set: Device wakeup set flag
  * @irq_flags: irq flags passed to request_irq (optional)
  * @mru: the default MRU for the MHI device
@@ -445,6 +446,7 @@ struct mhi_controller {
 	bool bounce_buf;
 	bool fbc_download;
 	bool wake_set;
+	bool tme_supported_image;
 	unsigned long irq_flags;
 	u32 mru;
 };

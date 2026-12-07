@@ -219,6 +219,13 @@ def board(blob):
         for compatible, addr in (("qcom,cam-i2c-sensor", sensor), ("qcom,cam-i2c-eeprom", calibration)):
             child, = [p for n, p in with_compat(compatible) if n.rsplit("/", 1)[0] == path]
             assert cells(child["reg"]) == (addr,) and strings(child["status"]) in (["ok"], ["okay"])
+    pmic, _ = one("qcom,pmh0101-flash-led")
+    flash = tree[pmic + "/led-0"]
+    assert cells(flash["led-sources"]) == (1,)
+    assert cells(flash["flash-max-microamp"]) == (500000,)
+    clients = [p for _, p in with_compat("qcom,camera-flash")
+               if p.get("leds") == flash["phandle"]]
+    assert sorted(cells(p["cell-index"])[0] for p in clients) == [1, 2, 3]
     assert strings(one("qcom,canoe-asoc-snd")[1]["qcom,model"]) == ["canoe-mtp-snd-card"]
     return {name: (cells(refs[x][1]["reg"])[1], cells(refs[x][1]["reg"])[3])
             for p in (adsp,modem,cdsp) for name,x in zip(strings(p["firmware-name"]),cells(p["memory-region"]))}
@@ -299,7 +306,7 @@ def main():
     assert len(resources) == 8
     print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
     print("PASS sensor ADSP/GLINK, root and sensor SMMU CBs, protected display CMA, EVA bank and camera-display proxy on eight P11U trees")
-    print("PASS WCN SoundWire master and slave, QUP2 DMA streams, both camera I2C controllers and their four clients on all eight boards")
+    print("PASS WCN SoundWire master and slave, QUP2 DMA streams, both camera I2C controllers and their four clients, and three camera flash handles to PMH0101 channel 1 (500 mA) on all eight boards")
     if a.bluetooth:
         bluetooth_firmware(a.bluetooth)
     if a.firmware:

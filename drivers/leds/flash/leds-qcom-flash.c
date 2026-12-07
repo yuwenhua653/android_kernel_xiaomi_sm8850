@@ -8,7 +8,11 @@
 #include <linux/leds.h>
 #include <linux/led-class-flash.h>
 #include <linux/module.h>
+#include <linux/math64.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/power_supply.h>
+#include <linux/soc/qcom/leds-qcom-flash.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <media/v4l2-flash-led-class.h>
@@ -166,6 +170,7 @@ static const struct reg_field mvflash_4ch_regs[REG_MAX_COUNT] = {
 };
 
 struct qcom_flash_data {
+	bool			myron_pmh0101;
 	struct v4l2_flash	**v4l2_flash;
 	struct regmap_field     *r_fields[REG_MAX_COUNT];
 	struct mutex		lock;
@@ -216,11 +221,64 @@ static int set_flash_module_en(struct qcom_flash_led *led, bool en)
 	return rc;
 }
 
-static int update_allowed_flash_current(struct qcom_flash_led *led, u32 *current_ma, bool strobe)
+/* The stock Myron MCA supply models 100 mOhm and returns the same
+ * gauge voltage for VOLTAGE_OCV and VOLTAGE_NOW. Current is positive
+ * while charging. Use the 400 mV worst-case converter headroom.
+ */
+static int myron_flash_budget_ma(int voltage_uv, int current_ua)
+{
+	const int dip_uv = 2850000, ocp_ua = 4500000, resistance_uohm = 100000;
+	s64 safe_ua, rail_uv, available_ua;
+
+	if (voltage_uv < 1500000 || voltage_uv > 6000000 ||
+	    current_ua < -30000000 || current_ua > 30000000)
+		return -ERANGE;
+	if (voltage_uv <= dip_uv)
+		return 0;
+	safe_ua = min_t(s64, div_s64((s64)(voltage_uv - dip_uv) * 1000000,
+				    resistance_uohm), ocp_ua);
+	rail_uv = voltage_uv - div_s64(safe_ua * resistance_uohm, 1000000);
+	available_ua = safe_ua + current_ua;
+	if (available_ua <= 0)
+		return 0;
+
+	/* 90% efficiency, 3.5 V LED + 0.4 V headroom, output in mA. */
+	return min_t(s64, div64_s64(rail_uv * available_ua * 9, 3900000LL * 10000),
+		     FLASH_TOTAL_CURRENT_MAX_UA / UA_PER_MA);
+}
+
+static int myron_battery_limit_ma(void)
+{
+#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
+	union power_supply_propval voltage, amps;
+	struct power_supply *battery;
+	int rc = -ENODEV;
+
+	battery = power_supply_get_by_name("battery");
+	if (!battery)
+		return rc;
+	if (battery->dev.parent &&
+	    of_device_is_compatible(battery->dev.parent->of_node, "mca,business_battery")) {
+		rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_VOLTAGE_NOW, &voltage);
+		if (!rc)
+			rc = power_supply_get_property(battery, POWER_SUPPLY_PROP_CURRENT_NOW, &amps);
+		if (!rc)
+			rc = myron_flash_budget_ma(voltage.intval, amps.intval);
+	}
+	power_supply_put(battery);
+	return rc;
+#else
+	return -ENODEV;
+#endif
+}
+
+static int update_allowed_flash_current(struct qcom_flash_led *led, u32 *current_ma, bool strobe,
+				      enum led_mode mode)
 {
 	struct qcom_flash_data *flash_data = led->flash_data;
 	u32 therm_ma, avail_ma, thrsh[3], min_thrsh, sts;
-	int rc = 0;
+	int rc = 0, restore_rc;
+	int limit_ma = FLASH_TOTAL_CURRENT_MAX_UA / UA_PER_MA;
 
 	mutex_lock(&flash_data->lock);
 	/*
@@ -237,6 +295,14 @@ static int update_allowed_flash_current(struct qcom_flash_led *led, u32 *current
 		led->current_in_use_ma = 0;
 		if (!strobe)
 			goto unlock;
+	}
+
+	if (flash_data->myron_pmh0101) {
+		limit_ma = myron_battery_limit_ma();
+		if (limit_ma < 0) {
+			rc = limit_ma;
+			goto unlock;
+		}
 	}
 
 	/*
@@ -306,31 +372,29 @@ static int update_allowed_flash_current(struct qcom_flash_led *led, u32 *current
 			therm_ma = OTST1_MAX_CURRENT_MA;
 	}
 
-	/* Calculate the allowed flash current for the request */
-	if (therm_ma <= flash_data->total_ma)
-		avail_ma = 0;
-	else
-		avail_ma = therm_ma - flash_data->total_ma;
-
-	*current_ma = min_t(u32, *current_ma, avail_ma);
-	led->current_in_use_ma = *current_ma;
-	flash_data->total_ma += led->current_in_use_ma;
-
-	dev_dbg(led->flash.led_cdev.dev, "allowed flash current: %dmA, total current: %dmA\n",
-					led->current_in_use_ma, flash_data->total_ma);
+	avail_ma = min_t(u32, limit_ma, therm_ma);
+	avail_ma -= min(avail_ma, flash_data->total_ma);
+	*current_ma = min(*current_ma, avail_ma);
+	if (flash_data->myron_pmh0101 && *current_ma * UA_PER_MA <
+	    led->chan_count * (mode == FLASH_MODE ? FLASH_IRES_UA : TORCH_IRES_UA))
+		rc = -EAGAIN;
 
 restore:
-	/* Restore to default thermal threshold settings */
-	rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1], thrsh[0]);
-	if (rc < 0)
-		goto unlock;
-
-	rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH2], thrsh[1]);
-	if (rc < 0)
-		goto unlock;
-
-	if (flash_data->hw_type == QCOM_MVFLASH_3CH)
-		rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH3], thrsh[2]);
+	restore_rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH1], thrsh[0]);
+	if (!rc)
+		rc = restore_rc;
+	restore_rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH2], thrsh[1]);
+	if (!rc)
+		rc = restore_rc;
+	if (flash_data->hw_type == QCOM_MVFLASH_3CH) {
+		restore_rc = regmap_field_write(flash_data->r_fields[REG_THERM_THRSH3], thrsh[2]);
+		if (!rc)
+			rc = restore_rc;
+	}
+	if (!rc) {
+		led->current_in_use_ma = *current_ma;
+		flash_data->total_ma += *current_ma;
+	}
 
 unlock:
 	mutex_unlock(&flash_data->lock);
@@ -469,20 +533,22 @@ static int qcom_flash_timeout_set(struct led_classdev_flash *fled_cdev, u32 time
 	return 0;
 }
 
-static int qcom_flash_strobe_set(struct led_classdev_flash *fled_cdev, bool state)
+static int qcom_flash_strobe(struct led_classdev_flash *fled_cdev, bool state,
+			     enum led_strobe strobe)
 {
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
+	u32 current_ma = led->flash_current_ma;
 	int rc;
 
 	rc = set_flash_strobe(led, SW_STROBE, false);
 	if (rc)
 		return rc;
 
-	rc = update_allowed_flash_current(led, &led->flash_current_ma, state);
+	rc = update_allowed_flash_current(led, &current_ma, state, FLASH_MODE);
 	if (rc < 0)
 		return rc;
 
-	rc = set_flash_current(led, led->flash_current_ma, FLASH_MODE);
+	rc = set_flash_current(led, current_ma, FLASH_MODE);
 	if (rc)
 		return rc;
 
@@ -494,7 +560,12 @@ static int qcom_flash_strobe_set(struct led_classdev_flash *fled_cdev, bool stat
 	if (rc)
 		return rc;
 
-	return set_flash_strobe(led, SW_STROBE, state);
+	return set_flash_strobe(led, strobe, state);
+}
+
+static int qcom_flash_strobe_set(struct led_classdev_flash *fled_cdev, bool state)
+{
+	return qcom_flash_strobe(fled_cdev, state, SW_STROBE);
 }
 
 static int qcom_flash_strobe_get(struct led_classdev_flash *fled_cdev, bool *state)
@@ -598,7 +669,7 @@ static int qcom_flash_led_brightness_set(struct led_classdev *led_cdev,
 	if (rc)
 		return rc;
 
-	rc = update_allowed_flash_current(led, &current_ma, enable);
+	rc = update_allowed_flash_current(led, &current_ma, enable, TORCH_MODE);
 	if (rc < 0)
 		return rc;
 
@@ -618,6 +689,24 @@ static int qcom_flash_led_brightness_set(struct led_classdev *led_cdev,
 	return set_flash_strobe(led, SW_STROBE, enable);
 }
 
+int qcom_flash_led_get_max_avail_current(struct led_classdev *cdev, int *max_ma)
+{
+	struct qcom_flash_led *led;
+	int limit;
+
+	if (!max_ma || !cdev || cdev->brightness_set_blocking != qcom_flash_led_brightness_set)
+		return -EINVAL;
+	led = flcdev_to_qcom_fled(lcdev_to_flcdev(cdev));
+	if (!led->flash_data->myron_pmh0101)
+		return -EOPNOTSUPP;
+	limit = myron_battery_limit_ma();
+	if (limit < 0)
+		return limit;
+	*max_ma = min_t(u32, limit, led->max_flash_current_ma);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(qcom_flash_led_get_max_avail_current);
+
 static const struct led_flash_ops qcom_flash_ops = {
 	.flash_brightness_set = qcom_flash_brightness_set,
 	.strobe_set = qcom_flash_strobe_set,
@@ -632,6 +721,9 @@ static int qcom_flash_external_strobe_set(struct v4l2_flash *v4l2_flash, bool en
 	struct led_classdev_flash *fled_cdev = v4l2_flash->fled_cdev;
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
 	int rc;
+
+	if (led->flash_data->myron_pmh0101)
+		return qcom_flash_strobe(fled_cdev, enable, enable ? HW_STROBE : SW_STROBE);
 
 	rc = set_flash_module_en(led, enable);
 	if (rc)
@@ -922,6 +1014,8 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 	}
 	devm_kfree(dev, regs); /* devm_regmap_field_bulk_alloc() makes copies */
 
+	flash_data->myron_pmh0101 = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+		of_device_is_compatible(dev->of_node, "qcom,pmh0101-flash-led");
 	platform_set_drvdata(pdev, flash_data);
 	mutex_init(&flash_data->lock);
 
@@ -951,10 +1045,12 @@ static int qcom_flash_led_probe(struct platform_device *pdev)
 		flash_data->leds_count++;
 	}
 
-	return regmap_field_write(flash_data->r_fields[REG_TORCH_CLAMP], flash_data->torch_clamp);
+	rc = regmap_field_write(flash_data->r_fields[REG_TORCH_CLAMP], flash_data->torch_clamp);
+	if (!rc)
+		return 0;
 release:
-	while (flash_data->v4l2_flash[flash_data->leds_count] && flash_data->leds_count)
-		v4l2_flash_release(flash_data->v4l2_flash[flash_data->leds_count--]);
+	while (flash_data->leds_count)
+		v4l2_flash_release(flash_data->v4l2_flash[--flash_data->leds_count]);
 	return rc;
 }
 
@@ -962,8 +1058,8 @@ static void qcom_flash_led_remove(struct platform_device *pdev)
 {
 	struct qcom_flash_data *flash_data = platform_get_drvdata(pdev);
 
-	while (flash_data->v4l2_flash[flash_data->leds_count] && flash_data->leds_count)
-		v4l2_flash_release(flash_data->v4l2_flash[flash_data->leds_count--]);
+	while (flash_data->leds_count)
+		v4l2_flash_release(flash_data->v4l2_flash[--flash_data->leds_count]);
 
 	mutex_destroy(&flash_data->lock);
 }

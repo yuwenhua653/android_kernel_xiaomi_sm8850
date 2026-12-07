@@ -106,3 +106,20 @@ For the desktop image, add `--audio-profile desktop` to check its audio policy a
 with the eight board and firmware checks and signed guest tests above. QEMU
 exercises module loading and driver registration. Real RF, the secure DSPs,
 audio playback and camera streaming require the phone.
+
+The Bluetooth desktop profile adds the AIDL provider factory required by the
+stock Bluetooth process. Check the configured entry points against the target
+vendor libraries before assembling an image.
+
+```sh
+python3 "$d/check_audio_interfaces.py" \
+    "$d/../profiles/bluetooth-audio/vendor_dlkm/etc/myron_audio_interfaces.xml" /path/to/vendor/lib64
+```
+
+Use `--audio-profile bluetooth` with `check_hardware_release.py`. For this
+profile, pass the stock `vendor_audio_interfaces.xml` to
+`test_desktop_image.py --bluetooth-interfaces`, along with `--original-effects`
+and `--stub-effects` from the stock audio SKU directory. The mounted-image
+test also boots with an altered audio policy, changed interface file,
+higher-priority SKU interface file, changed effects and changed stub effects.
+Each case checks the property selection seen by second-stage init.

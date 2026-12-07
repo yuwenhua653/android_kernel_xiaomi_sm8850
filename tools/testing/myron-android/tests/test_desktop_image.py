@@ -26,6 +26,18 @@ set -eu
 /bin/busybox cmp /vendor/etc/sensors/hals.conf /sensors.conf
 echo MYRON_STOCK_SENSORS_UNCHANGED
 audio=/vendor/etc/audio/sku_canoe/audio_policy_configuration.xml
+if [ -f /bluetooth ]; then
+    if [ -f /fallback ]; then
+        /bin/busybox grep -qx 'vendor.audio.hal.stubmode=1' /vendor_dlkm/etc/build.prop
+        echo MYRON_BLUETOOTH_FALLBACK
+    else
+        /bin/busybox cmp /vendor_dlkm/etc/build.prop /vendor_dlkm/etc/myron_audio_services.prop
+        /bin/busybox grep -qx 'vendor.audio.hal.stubmode=0' /vendor_dlkm/etc/build.prop
+        /bin/busybox cmp /vendor/etc/vendor_audio_interfaces.xml /vendor_dlkm/etc/myron_audio_interfaces.xml
+        /bin/busybox cmp /vendor/etc/audio/sku_canoe/audio_effects_config.xml /vendor/etc/audio/sku_canoe/audio_effects_config_stub.xml
+        echo MYRON_BLUETOOTH_PROFILE_BOUND
+    fi
+fi
 if [ -f /negative ]; then
     /bin/busybox cmp "$audio" /original.xml
     echo MYRON_ALTERED_POLICY_REJECTED
@@ -34,6 +46,10 @@ if [ -f /negative ]; then
 fi
 /bin/busybox cmp "$audio" /vendor_dlkm/etc/myron25_audio.xml
 echo MYRON_DESKTOP_POLICY_BOUND
+if [ -f /fallback ]; then
+    /bin/busybox poweroff -f
+    exit 1
+fi
 if [ -f /parallel ]; then
     exec /bin/busybox sh /parallel
 fi
@@ -44,6 +60,9 @@ exec /vm-init
 
 AUDIO = Path("etc/audio/sku_canoe/audio_policy_configuration.xml")
 SENSORS = Path("etc/sensors/hals.conf")
+INTERFACES = Path("etc/vendor_audio_interfaces.xml")
+EFFECTS = AUDIO.with_name("audio_effects_config.xml")
+STUB_EFFECTS = AUDIO.with_name("audio_effects_config_stub.xml")
 QEMU = ["qemu-system-aarch64", "-cpu", "max", "-m", "1024", "-smp", "2",
         "-nographic", "-nic", "none", "-no-reboot"]
 
@@ -138,6 +157,16 @@ def build_ramdisk(args, tmp, mode):
     vendor = tmp / "vendor"
     target = vendor / AUDIO
     target.write_bytes(args.stock_audio.read_bytes() + (b"\n" if altered else b""))
+    if args.bluetooth_interfaces:
+        for src, dest, change in ((args.bluetooth_interfaces, INTERFACES, "altered-interfaces"),
+                                  (args.original_effects, EFFECTS, "altered-effects"),
+                                  (args.stub_effects, STUB_EFFECTS, "altered-stub-effects")):
+            (vendor / dest).write_bytes(src.read_bytes() + (b"\n" if mode == change else b""))
+        shadow = vendor / AUDIO.with_name(INTERFACES.name)
+        if mode == "shadowed-interfaces":
+            shutil.copyfile(args.bluetooth_interfaces, shadow)
+        else:
+            shadow.unlink(missing_ok=True)
     subprocess.run(["mkfs.erofs", "--all-root", str(tmp / "stock.img"), str(vendor)],
                    check=True, stdout=subprocess.DEVNULL)
     lines = ["dir /" + name + " 0755 0 0" for name in
@@ -157,6 +186,10 @@ def build_ramdisk(args, tmp, mode):
         lines.append("file /negative first 0444 0 0")
     elif mode == "concurrent":
         lines.append("file /parallel parallel.sh 0444 0 0")
+    if args.bluetooth_interfaces:
+        lines.append("file /bluetooth first 0444 0 0")
+        if mode not in ("desktop", "concurrent"):
+            lines.append("file /fallback first 0444 0 0")
     (tmp / "manifest").write_text("\n".join(lines) + "\n")
     raw = subprocess.check_output([args.cpio_generator.resolve(), "manifest"], cwd=tmp)
     (tmp / "initramfs.gz").write_bytes(gzip.compress(raw, compresslevel=1, mtime=0))
@@ -170,7 +203,12 @@ def main():
     parser.add_argument("--pcie-option", required=True)
     parser.add_argument("--baseline-vendor-dlkm", type=Path,
                         help="Check that the image changes only etc/build.prop from this baseline")
+    for name in ("bluetooth-interfaces", "original-effects", "stub-effects"):
+        parser.add_argument("--" + name, type=Path)
     args = parser.parse_args()
+    bt_inputs = (args.bluetooth_interfaces, args.original_effects, args.stub_effects)
+    if any(bt_inputs) and not all(bt_inputs):
+        parser.error("Bluetooth testing requires the original interface list and both effects files")
     args.log_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as temp:
         tmp = Path(temp)
@@ -180,8 +218,12 @@ def main():
         subprocess.run(["fsck.erofs", "--extract=" + str(tree), args.vendor_dlkm], check=True)
         if args.baseline_vendor_dlkm:
             check_baseline(args.baseline_vendor_dlkm, tree, tmp)
-        for path in (args.stock_audio, args.stock_sensors, tree / "etc/build.prop",
-                     tree / "etc/myron25_audio.xml"):
+        checked = [args.stock_audio, args.stock_sensors, tree / "etc/build.prop",
+                   tree / "etc/myron25_audio.xml"]
+        if args.bluetooth_interfaces:
+            checked.extend((*bt_inputs, tree / "etc/myron_audio_services.prop",
+                            tree / "etc/myron_audio_interfaces.xml"))
+        for path in checked:
             if hashlib.sha256(path.read_bytes()).hexdigest().encode() not in kernel:
                 raise ValueError("Input hash not recognized by kernel: " + str(path))
         if (tree / "etc/myron25_audio.xml").read_bytes() == args.stock_audio.read_bytes():
@@ -218,7 +260,10 @@ def main():
         subprocess.run(["dtc", "-q", "-@", "-I", "dts", "-O", "dtb",
                         "-o", overlay, fixture], check=True)
         subprocess.run(["fdtoverlay", "-i", base, "-o", dtb, overlay], check=True)
-        for mode in ("desktop", "concurrent", "altered-vendor"):
+        modes = ["desktop", "concurrent", "altered-vendor"]
+        if args.bluetooth_interfaces:
+            modes.extend(("altered-interfaces", "shadowed-interfaces", "altered-effects", "altered-stub-effects"))
+        for mode in modes:
             build_ramdisk(args, tmp, mode)
             log = args.log_dir / f"{mode}.log"
             with log.open("wb") as f:
@@ -231,13 +276,23 @@ def main():
             if re.search(r"MYRON_TEST_FAILED|BUG:|Oops:|Kernel panic|WARNING: CPU:", text):
                 raise ValueError(f"Guest failure in {log}")
             expected = ["MYRON_STOCK_SENSORS_UNCHANGED"]
-            if mode == "altered-vendor":
-                expected += ["MYRON_ALTERED_POLICY_REJECTED", "desktop audio policy bind=-74"]
-            elif mode == "concurrent":
-                expected += ["MYRON_DESKTOP_POLICY_BOUND", "desktop audio policy bind=0",
-                             f"MYRON_CONCURRENT_MODULES_LIVE_{len(order)}"]
+            if args.bluetooth_interfaces:
+                fallback = mode not in ("desktop", "concurrent")
+                audio_rc = -74 if mode == "altered-vendor" else 0
+                bt_rc = (-17 if mode == "shadowed-interfaces" else -74) if fallback else 0
+                expected.extend([f"desktop policy={audio_rc} Bluetooth interface profile={bt_rc}",
+                                 "MYRON_BLUETOOTH_FALLBACK" if fallback else "MYRON_BLUETOOTH_PROFILE_BOUND"])
             else:
-                expected += ["MYRON_DESKTOP_POLICY_BOUND", "desktop audio policy bind=0",
+                expected.append("desktop audio policy bind=" + ("-74" if mode == "altered-vendor" else "0"))
+            if mode == "altered-vendor":
+                expected.append("MYRON_ALTERED_POLICY_REJECTED")
+            elif mode == "concurrent":
+                expected += ["MYRON_DESKTOP_POLICY_BOUND",
+                             f"MYRON_CONCURRENT_MODULES_LIVE_{len(order)}"]
+            elif mode != "desktop":
+                expected.append("MYRON_DESKTOP_POLICY_BOUND")
+            else:
+                expected += ["MYRON_DESKTOP_POLICY_BOUND",
                              "PASS unsigned module rejected", "MYRON_618_OFFLINE_PASS",
                              "MYRON_VM_PCIE_BOOT_OPTION " + args.pcie_option]
                 if re.findall(r"PASS module ([\w-]+)\.ko", text) != order:
@@ -249,6 +304,8 @@ def main():
                 print("PASS changed original audio XML rejected at PID 1 exec, sensors unchanged")
             elif mode == "concurrent":
                 print(f"PASS {len(order)} signed modules live after concurrent, dependency-ordered insertion")
+            elif mode != "desktop":
+                print(f"PASS {mode}: original stub service selection and desktop policy retained")
             else:
                 print("PASS desktop policy bound at PID 1 exec, original sensors unchanged")
                 print(f"PASS {len(order)} signed modules inserted from mounted release EROFS in order")

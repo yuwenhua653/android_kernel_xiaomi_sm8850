@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: BSD-3-Clause-Clear -->
+<libraries>
+    <library name="audiohal-default" libraryName="libaudiocorehal.default.so"
+             method="registerServices" mandatory="true"/>
+    <library name="bluetooth-provider" libraryName="android.hardware.bluetooth.audio-impl-qti.so"
+             method="_Z36createIBluetoothAudioProviderFactoryv" mandatory="false"/>
+    <library name="btaudio_sw" libraryName="android.hardware.bluetooth.audio_sw.so"
+             method="registerIModuleBluetoothSWQti" mandatory="false"/>
+    <library name="audioeffecthal" libraryName="libaudioeffecthal.qti.so"
+             method="registerService" mandatory="true"/>
+    <library name="sthal" libraryName="libsoundtriggerhal.qti.so"
+             method="createISoundTriggerFactory" mandatory="true"/>
+</libraries>

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Opt-in Android bring-up build. Temporarily bind two read-only data files
+ * Opt-in Android bring-up build. Select read-only data files
  * from the matching vendor_dlkm. Run once in init's mount namespace after
  * first-stage mounting, with normal VFS and security checks. No retry,
  * policy/credential changes, executable overlays or writes to a partition.
@@ -32,6 +32,12 @@
 #define SHA_NATIVE_PROP "bd4b8e4e9202534e90820f4c14cd00897fbed7b342832a3e7d24d3f8295e8fa2"
 #define SHA_HARDWARE_PROP "6caf23155a01fb1c7a6eeafd1e548a9123bf9eccd06dd8950f8ba5882ba12ed0"
 #define SHA_DESKTOP_AUDIO_PROP "39eaf14bfc9476d09e7db2784bd6da701806c619d2d334a4f6aa3d4eabd0d5a3"
+#define SHA_BLUETOOTH_PROP "8f2217fbe6980f90975ebb3c873ad3cc07e85ea3c02fcbbf5275ec9d462a0ed8"
+#define SHA_AUDIO_SERVICES_PROP "78f9fae7d685cba75889606347f4234fea38785920f6c4eeed1be1218c9af9ac"
+#define SHA_AUDIO_INTERFACES "d0ba9046323ea0c082c2ff5b922a7c05b16259b4323f8dc8defaf3ae4793264f"
+#define SHA_ORIGINAL_INTERFACES "00cba6e0ded32079971f295572ec1aa8f52d0ff364439267f2078928b622c744"
+#define SHA_STUB_EFFECTS "38bde6b4786586d4b4146a0fc8891072eb00bb200a53225ff788fcf08b392350"
+#define SHA_ORIGINAL_EFFECTS "d7259b8136659b06ce325b08a95efe1ede475ab64fb59bb536e99fc468303ac9"
 #define SHA_AUDIO_XML \
 	"6f48e7d7648c130b6049e8593f6329893e832a7bcb782d054bb5cc3145fbf6e5"
 #define SHA_SENSORS_CONF \
@@ -118,7 +124,7 @@ static int bind_data(const char *src, const char *src_hash,
 	struct path upper, lower;
 	int ret;
 
-	ret = checked_data(src, src_hash, &upper, true);
+	ret = checked_data(src, src_hash, &upper, str_has_prefix(src, "/vendor_dlkm/"));
 	if (ret)
 		return ret;
 	ret = checked_data(dst, dst_hash, &lower, false);
@@ -133,6 +139,30 @@ static int bind_data(const char *src, const char *src_hash,
 static void myron_exec(void *unused, struct task_struct *task,
 		       pid_t old_pid, struct linux_binprm *bprm);
 
+/* An ODM or SKU-specific interface list would shadow /vendor/etc.
+ * Keep the previous bootable stub selection if any earlier lookup succeeds
+ * or its absence cannot be determined.
+ */
+static bool bluetooth_uses_vendor_interfaces(void)
+{
+	static const char * const alternatives[] = {
+		"/odm/etc/audio/sku_canoe/vendor_audio_interfaces.xml",
+		"/vendor/etc/audio/sku_canoe/vendor_audio_interfaces.xml",
+		"/odm/etc/vendor_audio_interfaces.xml",
+	};
+	struct path path;
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(alternatives); i++) {
+		ret = kern_path(alternatives[i], LOOKUP_FOLLOW, &path);
+		if (!ret)
+			path_put(&path);
+		if (ret != -ENOENT && ret != -ENOTDIR)
+			return false;
+	}
+	return true;
+}
+
 static void bind_test_configs(struct callback_head *unused)
 {
 	struct path prop;
@@ -146,6 +176,36 @@ static void bind_test_configs(struct callback_head *unused)
 		path_put(&prop);
 		pr_notice("using vendor audio and sensor HAL configurations\n");
 		return;
+	}
+	if (ret == -EBADMSG) {
+		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_BLUETOOTH_PROP, &prop, true);
+		if (!ret) {
+			path_put(&prop);
+			audio = bind_data("/vendor_dlkm/etc/myron25_audio.xml", SHA_AUDIO_XML,
+					  myron_audio, SHA_ORIGINAL_XML);
+			ret = audio;
+			if (!ret && !bluetooth_uses_vendor_interfaces())
+				ret = -EEXIST;
+			if (!ret)
+				ret = bind_data("/vendor_dlkm/etc/myron_audio_interfaces.xml",
+						SHA_AUDIO_INTERFACES,
+						"/vendor/etc/vendor_audio_interfaces.xml",
+						SHA_ORIGINAL_INTERFACES);
+			if (!ret)
+				ret = bind_data("/vendor/etc/audio/sku_canoe/audio_effects_config_stub.xml",
+						SHA_STUB_EFFECTS,
+						"/vendor/etc/audio/sku_canoe/audio_effects_config.xml",
+						SHA_ORIGINAL_EFFECTS);
+			/* The physical property file keeps stub mode selected until all
+			 * data binds have succeeded. Init reads properties after this hook.
+			 */
+			if (!ret)
+				ret = bind_data("/vendor_dlkm/etc/myron_audio_services.prop",
+						SHA_AUDIO_SERVICES_PROP, "/vendor_dlkm/etc/build.prop",
+						SHA_BLUETOOTH_PROP);
+			pr_notice("desktop policy=%d Bluetooth interface profile=%d\n", audio, ret);
+			return;
+		}
 	}
 	if (ret == -EBADMSG) {
 		ret = checked_data("/vendor_dlkm/etc/build.prop", SHA_DESKTOP_AUDIO_PROP, &prop, true);

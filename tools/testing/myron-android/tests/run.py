@@ -80,9 +80,13 @@ if __name__ == "__main__":
           ["msm_audio_sg_phys_range", "msm_audio_set_ownership", "msm_audio_release_entry"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
     check("wlan_iova", a.modules / "qcom/opensource/wlan/platform/cnss2/pci_qcom.c", ["cnss_parse_iova_window"])
+    check("mhi_firmware", a.kernel / "drivers/bus/mhi/host/boot.c",
+          ["mhi_fw_load_type_get", "mhi_fw_load_handler"])
+    check("flash_budget", a.kernel / "drivers/leds/flash/leds-qcom-flash.c",
+          ["myron_flash_budget_ma", "myron_battery_limit_ma"])
     desktop = a.kernel / "fs/myron-desktop-test.c"
     hashes = desktop.read_text().split("/* SHA-256", 1)[1].split("static const char", 1)[0]
-    check("desktop_policy", desktop, ["bind_test_configs"], types=hashes[hashes.index("#define"):])
+    check("desktop_policy", desktop, ["bluetooth_uses_vendor_interfaces", "bind_test_configs"], types=hashes[hashes.index("#define"):])
     i2c = a.kernel / "drivers/i2c/busses/myron/i2c-msm-geni.c"
     buses = re.search(r"enum myron_i2c_bus \{[^}]+\};", i2c.read_text())[0]
     check("i2c", i2c, ["myron_i2c_messages_allowed"], types=buses)

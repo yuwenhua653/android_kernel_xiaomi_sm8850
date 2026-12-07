@@ -15,7 +15,7 @@ REQUIRED = {
     "Bluetooth": ("msm_geni_serial", "btpower", "btfmcodec", "bt_fm_swr"),
     "Modem": ("qcom_q6v5_pas", "rmnet_core", "ipam", "smem_mailbox"),
     "Audio": ("qcom_q6v5_pas", "gpr_dlkm", "machine_dlkm", "tfa98xx_dlkm", "btfmcodec", "bt_fm_swr", "swr_ctrl_dlkm", "lpass_bt_swr_dlkm"),
-    "Camera": ("camera", "camcc_canoe", "frpc_adsprpc", "qcom_q6v5_pas", "synx_driver",
+    "Camera": ("leds_qcom_flash", "camera", "camcc_canoe", "frpc_adsprpc", "qcom_q6v5_pas", "synx_driver",
                "msm_hw_fence", "msm_mmrm", "smmu_proxy_dlkm"),
 }
 ALIASES = {
@@ -25,7 +25,7 @@ ALIASES = {
                   "of:N*T*Cqcom,msm-geni-serial-hs", "of:N*T*Cqcom,btfmswr_slave"),
     "Modem": ("of:N*T*Cqcom,canoe-modem-pas", "of:N*T*Cqcom,rmnet-ipa3"),
     "Audio": ("of:N*T*Cqcom,canoe-adsp-pas", "of:N*T*Cqcom,canoe-asoc-snd", "i2c:tfa98xx"),
-    "Camera": ("of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
+    "Camera": ("of:N*T*Cqcom,spmi-flash-led", "of:N*T*Cqcom,canoe-cdsp-pas", "of:N*T*Cqcom,canoe-cambistmclkcc",
                "of:N*T*Cqcom,canoe-camcc", "of:N*T*Cqcom,canoe-llcc",
                "of:N*T*Cqcom,msm-hw-fence", "platform:ipclite-synx", "of:N*T*Csmmu-proxy-sender"),
 }
@@ -34,6 +34,7 @@ ALIASES = {
 # The stock CPAS and MMRM objects call these provider APIs directly. A copy of
 # the function name in diagnostics or an undefined ELF symbol is insufficient.
 CAMERA_EXPORTS = {
+    "qcom_flash_led_get_max_avail_current",
     "qcom_qtee_camera_client_env", "rpmh_get_device", "rpmh_drv_start",
     "rpmh_drv_stop", "rpmh_write_sleep_and_wake_no_child", "qcom_clk_crm_set_rate",
     "qcom_clk_get_voltage", "smmu_proxy_get_csf_version", "smmu_proxy_switch_sid",
@@ -78,7 +79,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("out", "image", "signed-dir", "properties"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--audio-profile", choices=("native", "desktop"), default="native")
+    parser.add_argument("--audio-profile", choices=("native", "desktop", "bluetooth"), default="native")
     args = parser.parse_args()
     out, modules = args.out, args.signed_dir
     errors = []
@@ -139,12 +140,12 @@ def main():
         gaps = sorted(set(required) - loaded) + sorted(set(ALIASES[group]) - aliases)
         if group == "Sensors":
             # Only this paired digest selects the stock sensor HAL list in init.
-            variant = "desktop-audio" if args.audio_profile == "desktop" else "hardware"
+            variant = {"native": "hardware", "desktop": "desktop-audio", "bluetooth": "bluetooth-audio"}[args.audio_profile]
             profile = baseline.parents[4] / variant / "vendor_dlkm/etc/build.prop"
             if digest(args.properties) != digest(profile) or digest(profile).hex().encode() not in args.image.read_bytes():
                 gaps.append("Image and EROFS do not select the physical sensor profile")
         if group == "Audio":
-            if props.get("vendor.audio.hal.stubmode") != ("1" if args.audio_profile == "desktop" else "0"):
+            if props.get("vendor.audio.hal.stubmode") != ("0" if args.audio_profile == "native" else "1"):
                 gaps.append("unexpected audio profile")
             if {"machine_dlkm", "btfmcodec", "bt_fm_swr"} <= loaded:
                 if order.index("bt_fm_swr") > order.index("machine_dlkm"):
@@ -153,15 +154,24 @@ def main():
                     dai = name.encode() + b"\0"
                     if any(dai not in paths[key].read_bytes() for key in ("machine_dlkm", "bt_fm_swr")):
                         gaps.append("unmatched WCN audio DAI " + name)
-            if args.audio_profile == "desktop":
+            if args.audio_profile in ("desktop", "bluetooth"):
                 audio_xml = args.properties.with_name("myron25_audio.xml")
                 if not audio_xml.is_file() or digest(audio_xml).hex().encode() not in args.image.read_bytes():
                     gaps.append("desktop audio policy absent or unmatched")
             if not any(o[:2] == ["options", "machine_dlkm"] and "myron_tfa_links=1" in o[2:] for o in links):
                 gaps.append("missing TFA links option")
+        if group == "Bluetooth" and args.audio_profile == "bluetooth":
+            profile = Path(__file__).resolve().parents[1] / "profiles/bluetooth-audio/vendor_dlkm/etc"
+            for name in ("build.prop", "myron_audio_services.prop", "myron_audio_interfaces.xml"):
+                actual = args.properties.with_name(name)
+                if not actual.is_file() or digest(actual) != digest(profile / name) or digest(actual).hex().encode() not in args.image.read_bytes():
+                    gaps.append("unmatched Bluetooth audio config " + name)
         if group == "Camera":
             gaps.extend("export " + symbol for symbol in sorted(missing_exports))
         if group == "Camera" and "camera" in loaded:
+            undefined = subprocess.check_output(["nm", "-u", paths["camera"]], text=True).split()
+            if "qcom_flash_led_get_max_avail_current" not in undefined:
+                gaps.append("camera.ko does not use the PMIC current limit")
             if b"qcom,cam-req-mgr\0" not in paths["camera"].read_bytes():
                 gaps.append("no request-manager driver in camera.ko")
         if gaps:

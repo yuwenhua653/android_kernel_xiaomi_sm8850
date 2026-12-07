@@ -96,7 +96,6 @@
 
 #define I2C_TIMEOUT_MIN_USEC	500000
 
-#define MAX_SE	20
 
 #define I2C_LOG_DBG(log_ctx, print, dev, x...) do { \
 GENI_SE_DBG(log_ctx, print, dev, x); \
@@ -261,8 +260,6 @@ struct geni_i2c_dev {
 	bool is_deep_sleep; /* For deep sleep restore the config similar to the probe. */
 };
 
-static struct geni_i2c_dev *gi2c_dev_dbg[MAX_SE];
-static int arr_idx;
 static int geni_i2c_runtime_suspend(struct device *dev);
 
 struct geni_i2c_err_log {
@@ -3371,10 +3368,6 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	if (!gi2c)
 		return -ENOMEM;
 
-	if (arr_idx < MAX_SE)
-		/* Debug purpose */
-		gi2c_dev_dbg[arr_idx++] = gi2c;
-
 	gi2c->dev = dev;
 	gi2c->bus = bus;
 
@@ -3518,7 +3511,6 @@ static int geni_i2c_probe(struct platform_device *pdev)
 static void geni_i2c_remove(struct platform_device *pdev)
 {
 	struct geni_i2c_dev *gi2c = platform_get_drvdata(pdev);
-	int i;
 
 	if (atomic_read(&gi2c->is_xfer_in_progress)) {
 		I2C_LOG_ERR(gi2c->ipcl, true, gi2c->dev,
@@ -3549,10 +3541,6 @@ static void geni_i2c_remove(struct platform_device *pdev)
 	pm_runtime_set_suspended(gi2c->dev);
 	pm_runtime_disable(gi2c->dev);
 	i2c_del_adapter(&gi2c->adap);
-
-	for (i = 0; i < arr_idx; i++)
-		gi2c_dev_dbg[i] = NULL;
-	arr_idx = 0;
 
 	device_remove_file(gi2c->dev, &dev_attr_capture_kpi);
 
