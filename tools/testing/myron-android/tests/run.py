@@ -69,6 +69,26 @@ if __name__ == "__main__":
         r"static const u32 mr_properties\[.*?\};", r"static const u32 mr_extra_properties\[.*?\};",
         r"struct mr_response \{.*?\} __packed;"))
     check("charge_telemetry", mca, ["mr_property_allowed", "mr_extra_property_allowed", "mr_status", "mr_receive"], types=types)
+    adc = a.kernel / "drivers/iio/adc/myron-adc5"
+    scale = adc / "vadc.c"
+    adc_constants = re.search(r"^#define ADC5_GEN3_EOC_CHAN_0[^\n]+", (adc / "adc5.c").read_text(), re.M)[0]
+    table = re.search(r"static const struct vadc_map_pt adcmap7_100k\[\].*?\};", scale.read_text(), re.S)[0]
+    adc_types = "\n".join((adc_constants, table,
+        definitions(a.kernel / "include/linux/fixp-arith.h", ["fixp_linear_interpolate"]),
+        definitions(adc / "adc5.c", ["adc5_immediate_status"])))
+    check("adc5_thermal", scale, ["qcom_vadc_map_voltage_temp",
+        "qcom_vadc_map_temp_voltage", "adc_code_to_resistance",
+        "qcom_vadc7_scale_hw_calib_therm", "adc_tm_scale_therm_voltage_100k_gen3"],
+        types=adc_types)
+    check("charge_guard", a.kernel / "drivers/power/supply/mca/include/mca/common/mca_charge_guard.h",
+          ["mca_charge_require_thermal", "mca_charge_allow_enable"])
+    connector = a.kernel / "drivers/power/supply/mca/mca_hardware_monitor/mca_connector_antiburn.c"
+    connector_constants = "\n".join(re.findall(
+        r"^#define (?:CONNECTOR_ANTIBURN_WORK_INTERVAL_(?:NORMAL|FAST)|NTC_SCALE_TEMP)\s+\d+[^\n]*",
+        connector.read_text(), re.M))
+    check("connector_guard", connector, ["connector_antiburn_blocked_locked",
+        "connector_antiburn_is_triggered", "connector_antiburn_check_sample"],
+        types=connector_constants)
     check("display", a.modules / "qcom/opensource/display-drivers/msm/sde/sde_encoder.c", ["_sde_encoder_delay_kickoff_processing"])
     check("pas", a.kernel / "drivers/remoteproc/qcom_q6v5_pas.c",
           ["qcom_pas_handover", "qcom_pas_power_down", "qcom_pas_unprepare", "qcom_pas_prepare",

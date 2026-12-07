@@ -8,6 +8,7 @@
 
 typedef unsigned int u32;
 enum { GSI_ONLY = 1 };
+enum { MYRON_I2C_MCA_NATIVE = 4 };
 struct i2c_msg { unsigned int addr, len; };
 struct dbg_buf_ctxt { int unused; };
 struct power {
@@ -17,6 +18,7 @@ struct power {
 struct geni_i2c_dev {
 	struct power *dev, *base;
 	bool is_le_vm, pm_ctrl_client, prev_cancel_pending, first_xfer_done, is_shared;
+	bool shared_lock_uncertain;
 	int bus, is_xfer_in_progress, err, dbg_num, se_mode;
 	void *cur, *dbg_buf_ptr;
 };

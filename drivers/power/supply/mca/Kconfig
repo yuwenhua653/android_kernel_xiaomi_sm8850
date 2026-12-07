@@ -23,12 +23,14 @@ config MYRON_MCA_SERVICES
 	tristate "MCA PMIC, battery and protection services"
 	depends on MYRON_MCA_PLATFORM && MYRON_MCA_INTERFACE
 	depends on QTI_PMIC_GLINK && I2C && THERMAL && DRM_PANEL
+	depends on MYRON_PMIC_ADC5_GEN4
 
 config MYRON_CHARGE_IC
 	tristate "MCA board charger and fuel gauge ICs"
-	depends on MYRON_MCA_PLATFORM && MYRON_MCA_BASE
+	depends on MYRON_MCA_SERVICES && MYRON_MCA_PLATFORM && MYRON_MCA_BASE
 	depends on I2C && GPIOLIB && REGMAP_I2C
 	depends on BATTERY_MYRON_BQ27Z561 = n
+	depends on MYRON_PMIC_ADC5_GEN4
 	help
 	  Use the native MCA fuel gauge and charge pump candidates. The
 	  independent fuel gauge and the MCA gauge must never claim the
@@ -45,6 +47,7 @@ config MYRON_MCA_COMPLETE_SERVICES
 config MCA_EXTERNAL_BOOST_HL7603
 	tristate "MCA HL7603 boost converter"
 	depends on MYRON_MCA_BASE && I2C
+	depends on MYRON_PMIC_ADC5_GEN4
 
 config MYRON_IC_FIRMWARE_PROGRAMMING
 	bool

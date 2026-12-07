@@ -25,6 +25,7 @@
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/i2c.h>
+#include <mca/common/mca_charge_guard.h>
 #include "inc/hl7603.h"
 
 #ifndef MCA_LOG_TAG
@@ -105,6 +106,9 @@ static int hl7603_probe(struct i2c_client *client)
 {
 	int ret;
 	struct boost_bypass_dev *info;
+
+	if (mca_charge_require_thermal())
+		return -EPROBE_DEFER;
 
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_SMBUS_BYTE_DATA))
 		return -EOPNOTSUPP;

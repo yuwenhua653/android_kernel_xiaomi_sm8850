@@ -52,5 +52,24 @@ int main(void)
         msg[0].addr = sensor; msg[0].flags = 0x10;
         assert(!myron_i2c_messages_allowed(bus, msg, 1));
     }
-    puts("PASS shared gauge, three amplifiers and two isolated QUP2 sensor/calibration buses");
+    unsigned char data[256] = {0};
+    msg[0] = (struct i2c_msg){0x55, 0, 1, &reg};
+    msg[1] = (struct i2c_msg){0x55, I2C_M_RD, 32, data};
+    assert(myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 2));
+    assert(!myron_i2c_messages_allowed(MYRON_I2C_GAUGE, msg, 2));
+    msg[0].len = 3;
+    assert(myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 1));
+    assert(!myron_i2c_messages_allowed(MYRON_I2C_GAUGE, msg, 1));
+    msg[0].addr = 0x6e; msg[0].len = 3;
+    assert(myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 1));
+    msg[0].addr = 0x77; msg[0].len = 2;
+    assert(myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 1));
+    msg[0].addr = 0x6f;
+    assert(!myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 1));
+    msg[0].addr = 0x55; msg[0].len = 1;
+    msg[1].addr = 0x6e;
+    assert(!myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 2));
+    msg[1].addr = 0x55; msg[1].len = 0;
+    assert(!myron_i2c_messages_allowed(MYRON_I2C_MCA_NATIVE, msg, 2));
+    puts("PASS shared gauge, isolated camera/amplifier buses, native board charger transaction shapes");
 }

@@ -25,11 +25,14 @@ make "${args[@]}" M="$out/transport" modules
 make "${args[@]}" M="$out/ucsi" KBUILD_EXTRA_SYMBOLS="$out/transport/Module.symvers" modules
 make "${args[@]}" M="$out/readonly" KBUILD_EXTRA_SYMBOLS="$out/transport/Module.symvers" modules
 make "${args[@]}" M="$kernel/drivers/misc/miev" MO="$out/miev" CONFIG_MIEV=m modules
+make "${args[@]}" M="$kernel/drivers/iio/adc/myron-adc5" MO="$out/adc" CONFIG_MYRON_PMIC_ADC5_GEN4=m modules
+make "${args[@]}" M="$kernel/drivers/i2c/busses/myron" MO="$out/i2c-native" CONFIG_I2C_MYRON_QUP1=m \
+    CONFIG_BATTERY_MYRON_BQ27Z561=n KCFLAGS="-DCONFIG_MYRON_MCA_NATIVE_I2C=1" modules
 make "${args[@]}" M="$kernel/drivers/power/supply/mca" MO="$out/mca" \
     CONFIG_MYRON_MCA_BASE=m CONFIG_MYRON_MCA_INTERFACE=m CONFIG_MYRON_MCA_PLATFORM=m \
     CONFIG_MYRON_MCA_SERVICES=m CONFIG_MYRON_CHARGE_IC=m CONFIG_MYRON_MCA_COMPLETE_SERVICES=m \
     CONFIG_MCA_QCOM_PANEL=m CONFIG_MCA_EXTERNAL_BOOST_HL7603=m CONFIG_MCA_EXTERNAL_WIRELESS_SC96281=m \
-    KBUILD_EXTRA_SYMBOLS="$out/transport/Module.symvers $out/miev/Module.symvers" \
+    KBUILD_EXTRA_SYMBOLS="$out/transport/Module.symvers $out/miev/Module.symvers $out/adc/Module.symvers" \
     KCFLAGS="-DCONFIG_QTI_PMIC_GLINK_MODULE=1" modules
 test "$(find "$out/mca" -type f -name '*.ko' | wc -l)" -eq 49
 "${HOSTCC:-cc}" -std=c11 -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all \

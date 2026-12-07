@@ -1,5 +1,56 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v42 charging sensor and native-source qualification (2026-12-07)
+
+The PMK8850 Gen4 ADC port is isolated in `drivers/iio/adc/myron-adc5`.
+It is based on Qualcomm's downstream ADC/TM implementation in
+[`peiyuesheng666/android_kernel_xiaomi_sheng` at
+`cc34f856021fe857c2fd7568fec7291e51e3c7f3`](https://github.com/peiyuesheng666/android_kernel_xiaomi_sheng/tree/cc34f856021fe857c2fd7568fec7291e51e3c7f3/sources/k618/soc/drivers/iio/adc).
+The vendor channel selectors, thermistor table and trip semantics are retained.
+Gen4 ratio handling uses its own full-scale code. Immediate conversion
+completion is separated from SDAM1's threshold-monitor channel zero, ambiguous
+timeouts cannot be reported as a new sample, and invalid thermistor values
+return errors. The independent provider exposes fresh battery, both connector
+and charger temperatures, or an error, never synthetic temperatures.
+
+`tests/check_charge_boards.py` verifies the SHA-256 identities of the actual
+v41 vendor_boot/DTBO support images and merges all eight bases. Every merge
+has 39 ADC channels, 15 hardware thermal monitors on two SDAMs, the four
+original protection-zone mappings and exactly the three shared-QUP1 clients.
+Four v1 bases omit a wrapper IOMMU property present on the v2 bases; that
+existing variation is recorded, not overwritten with an assumed mapping.
+
+The native qualification profile now admits the OEM gauge/charge-pump/boost
+kernel transactions on the matching shared controller only. It retains the
+existing GSI lock/unlock transfers, rejects other device/address/transfer
+shapes, and stops native use if bus ownership is uncertain. The independent
+gauge and read-only MCA module remain mutually exclusive with this native
+profile. No userspace raw I2C interface or IC firmware programming is enabled.
+The native MCA probes require native sensor availability, the PMIC proxy
+requires a real USB-online reply, and enables require live connector readings
+and the original protection state. Disable paths are not blocked by sensor
+failure. Failed temperature reads stop the active charging paths; user/debug
+temperature substitutions and direct protection override are not supported.
+
+Both the separate sensor profile and the compile-only native profile pass
+`olddefconfig`. The 49 native MCA modules, native I2C/GPI and ADC build
+successfully. `tests/check_charge_modules.py` checks their full alternative
+symbol/dependency graph against the #40 kernel without loading native MCA.
+The existing signed #40 kernel and all 95 v41 module bytes, arguments and
+Android configuration remain intact in the independent sensor checkpoint.
+Only `myron_adc5_gen4.ko` is added. The final EROFS/AVB/FEC image passes
+ordered and parallel ARM64 module loading with enforcement (96 of 96).
+This is an offline recovery/development checkpoint, not a handset-tested
+charging release. The guest does not emulate PMK8850 or the real SoCCP path.
+
+Still required before shipping native charging: real PMIC reply and cable
+status, thermal/gauge measurements, native provider and workqueue teardown,
+JEITA and disconnect/stop-path validation, safe charge-current observation,
+and separate wireless charge path qualification. Preserve the desktop,
+touchscreen, display, suspend and existing battery reporting until these
+gates pass. Wi-Fi, Bluetooth, camera, radio and audio are not claimed fixed
+by the charging changes.
+
 ## v41 power bring-up checkpoint (2026-12-07)
 
 The v40 handset capture established desktop boot, a real BQ27Z561 battery

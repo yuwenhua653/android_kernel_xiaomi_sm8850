@@ -18,6 +18,7 @@
  */
 
 #include <mca/platform/platform_cp_class.h>
+#include <mca/common/mca_charge_guard.h>
 #include "inc/sc8581_reg.h"
 #include "inc/sc8581.h"
 #include <linux/mutex.h>
@@ -1919,6 +1920,11 @@ static int ops_cp_enable_charge(bool enable, void *chg_dev)
 {
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
+	if (enable) {
+		ret = mca_charge_allow_enable();
+		if (ret)
+			return ret;
+	}
 
 	ret = sc8581_enable_charge(bq, enable);
 
@@ -2680,6 +2686,9 @@ static int sc8581_probe(struct i2c_client *client,
 	struct device *dev = &client->dev;
 	struct sc8581_device *bq;
 	int ret;
+
+	if (mca_charge_require_thermal())
+		return -EPROBE_DEFER;
 
 	bq = devm_kzalloc(dev, sizeof(*bq), GFP_KERNEL);
 	if (!bq)

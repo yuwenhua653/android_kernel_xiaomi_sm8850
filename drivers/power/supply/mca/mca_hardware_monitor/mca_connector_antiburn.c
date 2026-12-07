@@ -37,8 +37,10 @@
 #include <mca/common/mca_sysfs.h>
 #include <mca/common/mca_hwid.h>
 #include <mca/common/mca_charge_mievent.h>
+#include <mca/common/mca_charge_guard.h>
 #include <mca/common/mca_workqueue.h>
 #include <mca/platform/platform_buckchg_class.h>
+#include <mca/platform/platform_cp_class.h>
 #include <mca/protocol/protocol_class.h>
 #include <mca/protocol/protocol_pd_class.h>
 #include <mca/strategy/strategy_class.h>
@@ -66,16 +68,50 @@
 #define VBUS_SENSE_MAX_COUNT 5
 
 static struct connector_antiburn *g_conn;
+static DEFINE_MUTEX(connector_state_lock);
 static int flag_restore;
+
+static int connector_antiburn_blocked_locked(void)
+{
+	int blocked = 1;
+
+	if (g_conn && !READ_ONCE(g_conn->sensor_fault) &&
+	    !time_after(jiffies, READ_ONCE(g_conn->last_valid) +
+		msecs_to_jiffies(CONNECTOR_ANTIBURN_WORK_INTERVAL_NORMAL +
+				  CONNECTOR_ANTIBURN_WORK_INTERVAL_FAST))) {
+		blocked = READ_ONCE(g_conn->triggered) ||
+			max(READ_ONCE(g_conn->temperature[0]),
+			    READ_ONCE(g_conn->temperature[1])) >= (int)g_conn->trigger_temp;
+	}
+	return blocked;
+}
 
 int connector_antiburn_is_triggered(void)
 {
-	if (!g_conn)
-		return 0;
+	int blocked;
 
-	return g_conn->triggered;
+	mutex_lock(&connector_state_lock);
+	blocked = connector_antiburn_blocked_locked();
+	mutex_unlock(&connector_state_lock);
+	return blocked;
 }
 EXPORT_SYMBOL(connector_antiburn_is_triggered);
+
+int connector_antiburn_check_sample(const struct myron_charge_temps *sample)
+{
+	int blocked;
+
+	if (!sample)
+		return -EINVAL;
+	mutex_lock(&connector_state_lock);
+	blocked = connector_antiburn_blocked_locked();
+	if (!blocked)
+		blocked = max(sample->connector, sample->connector2) /
+			NTC_SCALE_TEMP >= (int)g_conn->trigger_temp;
+	mutex_unlock(&connector_state_lock);
+	return blocked ? -EAGAIN : 0;
+}
+EXPORT_SYMBOL_GPL(connector_antiburn_check_sample);
 
 static void connector_temp_uevent(int temp)
 {
@@ -124,38 +160,23 @@ static void connector_ntc_alarm_uevent(int ntc_alarm)
 }
 
 static int connector_antiburn_get_temperature(struct connector_antiburn *conn,
-					      int index)
+					      int index, int *temp)
 {
-	static bool adc_err_flag;
 	struct thermal_zone_device *tzd;
-	int connector_temp = 25;
-	int ret;
+	int mc, ret;
 
-	if (index < CONNECTOR_PROP_TEMP_1 || index >= CONNECTOR_PROP_TEMP_MAX) {
-		mca_log_err("invaid ntc\n");
-		return connector_temp;
-	}
-
-	if (conn->fake_connector_temp[index])
-		return conn->fake_connector_temp[index];
-
-	tzd = (index == CONNECTOR_PROP_TEMP_1) ? conn->tzd_conn :
-						 conn->tzd_conn2;
-	ret = thermal_zone_get_temp(tzd, &connector_temp);
-	if (ret) {
-		mca_log_err(
-			"iio get temp error, index is %d, connector_temp is %d, ret is %d\n",
-			index, connector_temp, ret);
-		adc_err_flag = true;
-		return conn->temperature[index];
-	}
-
-	if (adc_err_flag) {
-		adc_err_flag = false;
-		flag_restore = 1;
-	}
-
-	return connector_temp / NTC_SCALE_TEMP;
+	if (index < CONNECTOR_PROP_TEMP_1 || index >= CONNECTOR_PROP_TEMP_MAX || !temp)
+		return -EINVAL;
+	if (index == CONNECTOR_PROP_TEMP_2 && !conn->use_double_ntc)
+		return -ENODEV;
+	tzd = index == CONNECTOR_PROP_TEMP_1 ? conn->tzd_conn : conn->tzd_conn2;
+	if (IS_ERR_OR_NULL(tzd))
+		return -ENODEV;
+	ret = thermal_zone_get_temp(tzd, &mc);
+	if (ret)
+		return ret;
+	*temp = mc / NTC_SCALE_TEMP;
+	return 0;
 }
 
 static int
@@ -263,8 +284,6 @@ static void connector_antiburn_check_status(struct connector_antiburn *conn)
 	unsigned int data;
 
 	connector_temp = max(conn->temperature[0], conn->temperature[1]);
-	if (connector_temp < 26)
-		connector_temp = 25;
 	/* rate of whichever sensor is currently the hotter one */
 	temp_increase_rate = (conn->temperature[0] < conn->temperature[1]) ?
 				     conn->temp_increase_rate[1] :
@@ -393,16 +412,37 @@ static void connector_antiburn_monitor_workfunc(struct work_struct *work)
 {
 	struct connector_antiburn *conn = container_of(
 		work, struct connector_antiburn, monitor_work.work);
-	int interval = conn->monitor_interval;
-	int i;
+	struct myron_charge_temps sample;
+	int ret;
+	bool was_fault = READ_ONCE(conn->sensor_fault);
 
-	for (i = 0; i < CONNECTOR_PROP_TEMP_MAX; i++)
-		conn->temperature[i] =
-			connector_antiburn_get_temperature(conn, i);
+	ret = myron_adc5_get_protection_temps(&sample);
+	if (ret) {
+		WRITE_ONCE(conn->sensor_fault, true);
+		/* Sensor loss is a protection fault, never a cached normal value. */
+		platform_class_buckchg_ops_set_chg(MAIN_BUCK_CHARGER, false);
+		platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
+		if (!was_fault)
+			mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+				MCA_EVENT_CONN_ANTIBURN_CHANGE, NULL);
+		goto again;
+	}
+	WRITE_ONCE(conn->temperature[0], sample.connector / NTC_SCALE_TEMP);
+	WRITE_ONCE(conn->temperature[1], sample.connector2 / NTC_SCALE_TEMP);
+	if (was_fault)
+		flag_restore = 1;
 	connector_antiburn_get_temp_increase_rate(conn);
 	connector_antiburn_check_status(conn);
+	WRITE_ONCE(conn->last_valid, jiffies);
+	WRITE_ONCE(conn->sensor_fault, false);
+	if (was_fault)
+		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+			MCA_EVENT_CONN_ANTIBURN_CHANGE, NULL);
 
-	mca_queue_delayed_work(&conn->monitor_work, msecs_to_jiffies(interval));
+again:
+	if (!READ_ONCE(conn->stopping))
+		mca_queue_delayed_work(&conn->monitor_work,
+				       msecs_to_jiffies(conn->monitor_interval));
 }
 
 static int
@@ -412,20 +452,17 @@ connector_antiburn_mos_ctrl_gpio_init(struct connector_antiburn *conn)
 
 	conn->mos_ctrl_gpio =
 		of_get_named_gpio(conn->dev->of_node, "mos-ctrl-gpio", 0);
-	if (conn->mos_ctrl_gpio < 0)
+	if (conn->mos_ctrl_gpio < 0) {
 		mca_log_err("failed to parse mos ctrl gpio\n");
+		return conn->mos_ctrl_gpio;
+	}
 
-	ret = gpio_request(conn->mos_ctrl_gpio, "mos-ctrl-gpio");
+	ret = devm_gpio_request_one(conn->dev, conn->mos_ctrl_gpio,
+				    GPIOF_OUT_INIT_LOW, "mos-ctrl-gpio");
 	if (ret) {
 		mca_log_err(
 			"unable to request antiburn mos ctrl gpio ret is %d\n",
 			ret);
-		return ret;
-	}
-
-	ret = gpiod_direction_output_raw(gpio_to_desc(conn->mos_ctrl_gpio), 0);
-	if (ret) {
-		mca_log_err("unable to set direction for pmic gpio\n");
 		return ret;
 	}
 
@@ -438,7 +475,7 @@ static int connector_antiburn_gpio_init(struct connector_antiburn *conn)
 
 	if (!conn->support_hw_antiburn) {
 		mca_log_info("No gpio config\n");
-		return -1;
+		return 0;
 	}
 
 	return connector_antiburn_mos_ctrl_gpio_init(conn);
@@ -531,10 +568,10 @@ static ssize_t antiburn_sysfs_show(struct device *dev,
 	switch (attr_info->sysfs_attr_name) {
 	case CONNECTOR_PROP_TEMP_1:
 	case CONNECTOR_PROP_TEMP_2:
-		temp = connector_antiburn_get_temperature(
-			       conn, attr_info->sysfs_attr_name) *
-		       10;
-		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp);
+		count = connector_antiburn_get_temperature(conn, attr_info->sysfs_attr_name, &temp);
+		if (count < 0)
+			return count;
+		count = scnprintf(buf, PAGE_SIZE, "%d\n", temp * 10);
 		break;
 	case CONNECTOR_PROP_RESET_VSAFE0V:
 		temp = conn->is_reset_vsafe0V;
@@ -563,49 +600,9 @@ static ssize_t antiburn_sysfs_store(struct device *dev,
 				    struct device_attribute *attr,
 				    const char *buf, size_t count)
 {
-	struct mca_sysfs_attr_info *attr_info;
-	struct connector_antiburn *conn = dev_get_drvdata(dev);
-	int val;
-
-	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
-					  antiburn_sysfs_field_tbl,
-					  ANTIBURN_SYSFS_ATTRS_SIZE);
-	if (!attr_info)
-		return -1;
-
-	if (!conn) {
-		mca_log_err("%s dev_driverdata is null\n", __func__);
-		return -1;
-	}
-
-	if (kstrtoint(buf, 10, &val))
-		return -EINVAL;
-
-	switch (attr_info->sysfs_attr_name) {
-	case CONNECTOR_PROP_TEMP_1:
-	case CONNECTOR_PROP_TEMP_2:
-		conn->fake_connector_temp[attr_info->sysfs_attr_name] =
-			val / 10;
-		mca_log_err("set the %d ntc = %d\n", attr_info->sysfs_attr_name,
-			    val);
-		cancel_delayed_work_sync(&conn->monitor_work);
-		mca_queue_delayed_work(&conn->monitor_work, 0);
-		break;
-	case CONNECTOR_PROP_MOS_CTRL:
-		if (!conn->support_hw_antiburn) {
-			mca_log_err("not support_hw_antiburn\n");
-			break;
-		}
-		if (val < 2)
-			gpiod_direction_output_raw(
-				gpio_to_desc(conn->mos_ctrl_gpio), val);
-		mca_log_err("set mos_ctrl:%d\n", val);
-		break;
-	default:
-		break;
-	}
-
-	return count;
+	/* Sensor substitution and direct protection GPIO control are not
+	 * part of the native charging qualification interface. */
+	return -EOPNOTSUPP;
 }
 
 static int antiburn_sysfs_create_group(struct device *dev)
@@ -642,16 +639,11 @@ static int connector_antiburn_debug_notifier_cb(struct notifier_block *nb,
 						unsigned long chg_event,
 						void *val)
 {
-	struct connector_antiburn *conn =
-		container_of(nb, struct connector_antiburn, debug_nb);
-
 	switch (chg_event) {
 	case MCA_EVENT_DEBUG_CTRL_DOUBLE85:
 	case MCA_EVENT_DEBUG_CTRL_REMOVE_TEMP_LIMIT:
 	case MCA_EVENT_DEBUG_CTRL_MEMORY_TEST:
-		conn->disable_antiburn = *(int *)val;
-		mca_log_info("debug[%lu] disable_antiburn: %d\n", chg_event,
-			     conn->disable_antiburn);
+		mca_log_info("ignoring debug temperature-limit override %lu\n", chg_event);
 		break;
 	default:
 		break;
@@ -673,16 +665,17 @@ static int connector_antiburn_dump_log_context(void *data, char *buf, int size)
 	if (!data)
 		return snprintf(buf, size, "%-10d%-11d%-11d", -1, -1, -1);
 
-	temp1 = connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_1);
+	if (connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_1, &temp1))
+		temp1 = -1;
 	if (conn->use_double_ntc)
-		temp2 = connector_antiburn_get_temperature(
-			conn, CONNECTOR_PROP_TEMP_2);
+		if (connector_antiburn_get_temperature(conn, CONNECTOR_PROP_TEMP_2, &temp2))
+			temp2 = -1;
 
 	return snprintf(buf, size, "%-10d%-11d%-11d", temp1, temp2,
 			conn->thermal_board_temp);
 }
 
-static struct mca_log_charge_log_ops g_connector_antiburn_log_ops = {
+static struct mca_log_charge_log_ops __maybe_unused g_connector_antiburn_log_ops = {
 	.dump_log_head = connector_antiburn_dump_log_head,
 	.dump_log_context = connector_antiburn_dump_log_context,
 };
@@ -707,28 +700,31 @@ static int connector_antiburn_probe(struct platform_device *pdev)
 		return 0;
 	}
 
+	if (mca_charge_require_thermal())
+		return -EPROBE_DEFER;
+
 	conn = devm_kzalloc(&pdev->dev, sizeof(*conn), GFP_KERNEL);
 	if (!conn) {
 		mca_log_err("out of memory\n");
 		return -ENOMEM;
 	}
 	conn->dev = &pdev->dev;
+	conn->mos_ctrl_gpio = -EINVAL;
+	conn->sensor_fault = true;
 	platform_set_drvdata(pdev, conn);
 
 	connector_antiburn_parse_dt(conn);
+	if (!conn->use_double_ntc || !conn->thermal_zone_name ||
+	    !conn->thermal_zone_name2 ||
+	    strcmp(conn->thermal_zone_name, "conn_therm") ||
+	    strcmp(conn->thermal_zone_name2, "conn_therm2"))
+		goto err;
 
 	if (hwid->platform_version == 1 &&
 	    (hwid->major_version == 0 ||
 	     (hwid->major_version == 1 && hwid->minor_version == 0))) {
 		conn->otg_boost_src = EXTERNAL_BOOST;
 		mca_log_err("start to use external boost in O2\n");
-	}
-
-	ret = connector_antiburn_gpio_init(conn);
-	if (ret) {
-		mca_log_err("connector_antiburn_gpio_init failed, err is %d\n",
-			    ret);
-		goto err;
 	}
 
 	conn->tzd_conn = thermal_zone_get_zone_by_name(conn->thermal_zone_name);
@@ -744,33 +740,43 @@ static int connector_antiburn_probe(struct platform_device *pdev)
 			goto err;
 		}
 	}
+	ret = connector_antiburn_gpio_init(conn);
+	if (ret) {
+		mca_log_err("connector_antiburn_gpio_init failed, err is %d\n",
+			    ret);
+		goto err;
+	}
 
 	conn->thermal_board_nb.notifier_call =
 		connector_antiburn_thermal_notifier_event;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_THERMAL_TEMP,
 					&conn->thermal_board_nb);
+	if (ret)
+		goto err;
 	conn->debug_nb.notifier_call = connector_antiburn_debug_notifier_cb;
-	mca_event_block_notify_register(MCA_EVENT_TYPE_SUBPMIC_INFO,
+	ret = mca_event_block_notify_register(MCA_EVENT_TYPE_SUBPMIC_INFO,
 					&conn->debug_nb);
+	if (ret) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_THERMAL_TEMP,
+						 &conn->thermal_board_nb);
+		goto err;
+	}
 
 	INIT_DELAYED_WORK(&conn->monitor_work,
 			  connector_antiburn_monitor_workfunc);
+	conn->triggered = 0;
+	mutex_lock(&connector_state_lock);
+	g_conn = conn;
+	mutex_unlock(&connector_state_lock);
+	conn->disable_antiburn = 0;
+	/* The legacy log registry has no draining unregister contract. */
+	conn->sysfs_created = !antiburn_sysfs_create_group(conn->dev);
 	mca_queue_delayed_work(&conn->monitor_work,
 			       msecs_to_jiffies(conn->monitor_interval));
-
-	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_USCP,
-				    &g_connector_antiburn_log_ops, conn);
-	antiburn_sysfs_create_group(conn->dev);
-
-	conn->triggered = 0;
-	g_conn = conn;
-	conn->disable_antiburn = 0;
 	mca_log_err("probe OK\n");
 	return 0;
 err:
-	if (gpio_is_valid(conn->mos_ctrl_gpio))
-		gpio_free(conn->mos_ctrl_gpio);
-	devm_kfree(&pdev->dev, conn);
+	platform_set_drvdata(pdev, NULL);
 	return -EPROBE_DEFER;
 }
 
@@ -783,16 +789,22 @@ static void connector_antiburn_remove(struct platform_device *pdev)
 {
 	struct connector_antiburn *conn = platform_get_drvdata(pdev);
 
-	cancel_delayed_work(&conn->monitor_work);
-
-	if (conn->mos_ctrl_gpio >= 0) {
-		gpio_free(conn->mos_ctrl_gpio);
-		mca_log_info("remove mos ctrl gpio success\n");
-	}
+	if (!conn)
+		return;
+	mutex_lock(&connector_state_lock);
+	if (g_conn == conn)
+		g_conn = NULL;
+	WRITE_ONCE(conn->stopping, true);
+	mutex_unlock(&connector_state_lock);
+	cancel_delayed_work_sync(&conn->monitor_work);
+	if (conn->sysfs_created)
+		mca_sysfs_remove_link_group(SYSFS_DEV_5, "connector", conn->dev,
+					   &antiburn_sysfs_attr_group);
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_SUBPMIC_INFO, &conn->debug_nb);
 
 	mca_event_block_notify_unregister(MCA_EVENT_TYPE_THERMAL_TEMP,
 					  &conn->thermal_board_nb);
-	devm_kfree(&pdev->dev, conn);
+	platform_set_drvdata(pdev, NULL);
 	return;
 }
 
@@ -805,6 +817,7 @@ static struct platform_driver connector_antiburn_driver = {
 		.owner = THIS_MODULE,
 		.name = "connector_antiburn",
 		.of_match_table = match_table,
+		.suppress_bind_attrs = true,
 	},
 	.probe = connector_antiburn_probe,
 	.remove = connector_antiburn_remove,

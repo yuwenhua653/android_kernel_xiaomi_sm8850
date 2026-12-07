@@ -1319,6 +1319,15 @@ config QCOM_SPMI_ADC5
 	  To compile this driver as a module, choose M here: the module will
 	  be called qcom-spmi-adc5.
 
+config MYRON_PMIC_ADC5_GEN4
+	tristate "Myron PMK8850 ADC5 Gen4 and thermal monitor"
+	depends on TARGET_PRODUCT_MYRON && OF && SPMI && REGMAP_SPMI
+	depends on MFD_SPMI_PMIC && THERMAL_OF
+	help
+	  Provide the original board's integrated Gen4 ADC and ADC-TM
+	  channels. The scaling implementation is private to this module
+	  so the existing mainline ADC drivers and ABI remain unchanged.
+
 config RCAR_GYRO_ADC
 	tristate "Renesas R-Car GyroADC driver"
 	depends on ARCH_RCAR_GEN2 || COMPILE_TEST

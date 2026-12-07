@@ -28,6 +28,7 @@
 #include <linux/version.h>
 #include <mca/platform/platform_fg_ic_ops.h>
 #include <mca/common/mca_log.h>
+#include <mca/common/mca_charge_guard.h>
 #include <mca/common/mca_parse_dts.h>
 #include <linux/unistd.h>
 #include <mca/common/mca_sysfs.h>
@@ -6640,6 +6641,8 @@ static int bq_fg_probe(struct i2c_client *client, const struct i2c_device_id *id
 
 	if (myron_readonly_diag)
 		return bq_myron_diag_probe(client);
+	if (mca_charge_require_thermal())
+		return -EPROBE_DEFER;
 
 	bq = devm_kzalloc(&client->dev, sizeof(*bq), GFP_KERNEL);
 	if (!bq)

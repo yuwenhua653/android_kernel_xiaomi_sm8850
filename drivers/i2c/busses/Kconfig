@@ -1063,6 +1063,17 @@ config BATTERY_MYRON_BQ27Z561
 	help
 	  Register the fuel gauge with the Android MCA battery parent.
 
+config MYRON_MCA_NATIVE_I2C
+	bool "Native MCA transactions on Myron QUP1 (qualification only)"
+	depends on I2C_MYRON_QUP1 && MYRON_CHARGE_IC
+	depends on MYRON_MCA_COMPLETE_SERVICES && MYRON_PMIC_ADC5_GEN4
+	depends on BATTERY_MYRON_BQ27Z561 = n && I2C_CHARDEV = n
+	help
+	  Select the original shared GPI/GENI transaction path for the board's
+	  three native charging ICs. The telemetry configuration keeps its
+	  fixed read-only gauge operations. No userspace I2C device is exposed.
+	  This is an offline qualification option, not a production default.
+
 config I2C_QCOM_GENI
 	tristate "Qualcomm Technologies Inc.'s GENI based I2C controller"
 	depends on ARCH_QCOM || COMPILE_TEST

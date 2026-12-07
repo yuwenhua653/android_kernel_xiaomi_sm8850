@@ -178,6 +178,7 @@ enum myron_i2c_bus {
 	MYRON_I2C_SPEAKERS,
 	MYRON_I2C_CAMERA_SE0,
 	MYRON_I2C_CAMERA_SE1,
+	MYRON_I2C_MCA_NATIVE,
 };
 
 struct geni_i2c_dev {
@@ -232,6 +233,7 @@ struct geni_i2c_dev {
 	enum i2c_se_mode se_mode;
 	bool cmd_done;
 	bool is_shared;
+	bool shared_lock_uncertain;
 	bool is_high_perf; /* To increase the performance voting for higher BW valuest */
 	u32 dbg_num;
 	struct dbg_buf_ctxt *dbg_buf_ptr;
@@ -1699,12 +1701,15 @@ geni_i2c_err_lock_bus:
 	return gi2c->err;
 }
 
-static void geni_i2c_unlock_bus(struct geni_i2c_dev *gi2c)
+static int geni_i2c_unlock_bus(struct geni_i2c_dev *gi2c)
 {
 	struct msm_gpi_tre *unlock_t = NULL;
 	int timeout = 0;
 	dma_cookie_t tx_cookie;
 	bool err = false;
+	int prior_err = gi2c->err;
+	bool prior_gsi_err = gi2c->gsi_err;
+	bool native = gi2c->bus == MYRON_I2C_MCA_NATIVE;
 	unsigned long long start_time;
 
 	start_time = geni_capture_start_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
@@ -1714,7 +1719,12 @@ static void geni_i2c_unlock_bus(struct geni_i2c_dev *gi2c)
 	if (gi2c->is_le_vm && gi2c->le_gpi_reset_done) {
 		I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev,
 			    "%s:gpi reset happened for levm, no need to do unlock\n", __func__);
-		return;
+		return 0;
+	}
+	/* Distinguish the unlock result from the transfer that failed. */
+	if (native) {
+		gi2c->err = 0;
+		gi2c->gsi_err = false;
 	}
 
 	unlock_t = setup_unlock_tre(gi2c);
@@ -1748,6 +1758,11 @@ static void geni_i2c_unlock_bus(struct geni_i2c_dev *gi2c)
 	}
 
 geni_i2c_err_unlock_bus:
+	if (native) {
+		err |= gi2c->err || gi2c->gsi_err;
+		gi2c->err = prior_err ? prior_err : (err ? -EIO : 0);
+		gi2c->gsi_err = prior_gsi_err;
+	}
 	if (err) {
 		dmaengine_terminate_all(gi2c->tx_c);
 		gi2c->cfg_sent = 0;
@@ -1755,6 +1770,7 @@ geni_i2c_err_unlock_bus:
 	gi2c->is_gsi_cmd = false;
 	geni_capture_stop_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
 			       gi2c->i2c_kpi, start_time, 0, 0);
+	return err ? -EIO : 0;
 }
 
 /**
@@ -2316,7 +2332,11 @@ static void geni_i2c_gsi_cancel_pending(struct geni_i2c_dev *gi2c, struct i2c_ms
 {
 	if (gi2c->is_shared && gi2c->err) {
 		I2C_LOG_DBG(gi2c->ipcl, false, gi2c->dev, "Unlock bus\n");
-		geni_i2c_unlock_bus(gi2c);
+		if (geni_i2c_unlock_bus(gi2c) && gi2c->bus == MYRON_I2C_MCA_NATIVE) {
+			/* Ownership is no longer known. Do not submit another command. */
+			gi2c->shared_lock_uncertain = true;
+			dev_err(gi2c->dev, "native charging bus unlock failed\n");
+		}
 	}
 
 	if (msg->flags & I2C_M_RD) {
@@ -2947,6 +2967,39 @@ static bool myron_i2c_messages_allowed(enum myron_i2c_bus bus, const struct i2c_
 
 	if (!msgs || num <= 0)
 		return false;
+	if (bus == MYRON_I2C_MCA_NATIVE) {
+		unsigned int max_read, max_write;
+
+		/* The actual OEM BQ block API uses an 8-bit length; the CP and
+		 * boost drivers use SMBus byte/word and fixed block operations. */
+		switch (msgs[0].addr) {
+		case 0x55:
+			max_read = 255;
+			max_write = 256;
+			break;
+		case 0x6e:
+			max_read = 32;
+			max_write = 3;
+			break;
+		case 0x77:
+			max_read = 1;
+			max_write = 2;
+			break;
+		default:
+			return false;
+		}
+		if (num > 2)
+			return false;
+		for (i = 0; i < num; i++)
+			if (msgs[i].addr != msgs[0].addr || !msgs[i].len || !msgs[i].buf ||
+			    (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE)))
+				return false;
+		if (msgs[0].flags & I2C_M_RD)
+			return false;
+		if (num == 1)
+			return msgs[0].len <= max_write;
+		return msgs[0].len == 1 && (msgs[1].flags & I2C_M_RD) && msgs[1].len <= max_read;
+	}
 	if (bus == MYRON_I2C_SPEAKERS) {
 		/* Dedicated QUP3 SE0. All three I2C clients are NXP audio amplifiers. */
 		for (i = 0; i < num; i++) {
@@ -3004,6 +3057,8 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 
 	if (!myron_i2c_messages_allowed(gi2c->bus, msgs, num))
 		return -EOPNOTSUPP;
+	if (gi2c->bus == MYRON_I2C_MCA_NATIVE && gi2c->shared_lock_uncertain)
+		return -EIO;
 
 	start_time = geni_capture_start_time(&gi2c->i2c_rsc, gi2c->ipc_log_kpi, __func__,
 					     gi2c->i2c_kpi);
@@ -3092,6 +3147,10 @@ static int geni_i2c_xfer(struct i2c_adapter *adap, struct i2c_msg msgs[],
 		I2C_LOG_ERR(gi2c->ipcl, false, gi2c->dev,
 			"Buf logging pointer not available\n");
 
+	if (gi2c->bus == MYRON_I2C_MCA_NATIVE && gi2c->se_mode != GSI_ONLY) {
+		ret = -ENXIO;
+		goto out;
+	}
 	if (gi2c->se_mode == GSI_ONLY) {
 		/* If any message with zero length is encountered in a
 		 * transfer then return with an error code.
@@ -3321,6 +3380,33 @@ static int geni_i2c_resources_init(struct platform_device *pdev, struct geni_i2c
 
 	return 0;
 }
+static bool myron_native_charger_children(struct device_node *node)
+{
+	struct device_node *child;
+	u32 address;
+	unsigned int present = 0, bit;
+
+	for_each_available_child_of_node(node, child) {
+		if (of_property_read_u32(child, "reg", &address))
+			goto invalid;
+		if (address == 0x55 && of_device_is_compatible(child, "ti,bq27z561_master"))
+			bit = BIT(0);
+		else if (address == 0x6e && of_device_is_compatible(child, "sc8585_master"))
+			bit = BIT(1);
+		else if (address == 0x77 && of_device_is_compatible(child, "hl7603"))
+			bit = BIT(2);
+		else
+			goto invalid;
+		if (present & bit)
+			goto invalid;
+		present |= bit;
+	}
+	return present == (BIT(0) | BIT(1) | BIT(2));
+invalid:
+	of_node_put(child);
+	return false;
+}
+
 static int geni_i2c_probe(struct platform_device *pdev)
 {
 	struct geni_i2c_dev *gi2c;
@@ -3338,6 +3424,11 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	switch (res->start) {
 	case 0x00a94000:
 		bus = MYRON_I2C_GAUGE;
+		if (IS_ENABLED(CONFIG_MYRON_MCA_NATIVE_I2C)) {
+			if (!myron_native_charger_children(dev->of_node))
+				return -ENODEV;
+			bus = MYRON_I2C_MCA_NATIVE;
+		}
 		break;
 	case 0x01980000:
 		bus = MYRON_I2C_SPEAKERS;
@@ -3351,7 +3442,8 @@ static int geni_i2c_probe(struct platform_device *pdev)
 	default:
 		return -ENODEV;
 	}
-	if (of_property_read_bool(dev->of_node, "qcom,shared") != (bus == MYRON_I2C_GAUGE))
+	if (of_property_read_bool(dev->of_node, "qcom,shared") !=
+	    (bus == MYRON_I2C_GAUGE || bus == MYRON_I2C_MCA_NATIVE))
 		return -ENODEV;
 	if (!dev->parent || !iommu_get_domain_for_dev(dev->parent) ||
 	    !iommu_is_dma_domain(iommu_get_domain_for_dev(dev->parent)))

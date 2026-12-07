@@ -15,6 +15,7 @@
 #include <linux/pm_wakeup.h>
 
 #include <mca/common/mca_log.h>
+#include <mca/common/mca_charge_guard.h>
 #include <mca/common/mca_event.h>
 #include <mca/common/mca_hwid.h>
 #include <mca/common/mca_parse_dts.h>
@@ -548,6 +549,13 @@ static int qcom_subpmic_set_charge_current(void *data, int ma)
 static int qcom_subpmic_enable_charging(void *data, bool en)
 {
 	u8 val = en;
+	int ret;
+
+	if (en) {
+		ret = mca_charge_allow_enable();
+		if (ret)
+			return ret;
+	}
 
 	mca_log_info("enable charging: %d\n", en & 1);
 	return mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
@@ -1207,15 +1215,22 @@ static void qcom_subpmic_parse_dt(struct qcom_subpmic *sc,
 static int qcom_subpmic_probe(struct platform_device *pdev)
 {
 	struct qcom_subpmic *sc;
-	int rc;
+	int rc, online;
 
 	mca_log_info("probe start\n");
+	if (mca_charge_require_thermal())
+		return -EPROBE_DEFER;
+	/* Registration must follow a real reply from the SOCCP service. */
+	rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_USB_ONLINE, &online, sizeof(online));
+	if (rc || (online != 0 && online != 1))
+		return -EPROBE_DEFER;
 
 	sc = devm_kzalloc(&pdev->dev, sizeof(*sc), GFP_KERNEL);
 	if (!sc)
 		return -ENOMEM;
 
 	sc->dev = &pdev->dev;
+	sc->online = online;
 
 	if (!mca_get_hwid_info()) {
 		mca_log_err("%s parse dt fail\n", __func__);

@@ -36,6 +36,10 @@ struct connector_antiburn {
 	struct notifier_block thermal_board_nb;
 	struct notifier_block debug_nb;
 	int triggered;
+	bool sensor_fault;
+	bool stopping;
+	bool sysfs_created;
+	unsigned long last_valid;
 	int is_reset_vsafe0V;
 	int ntc_alarm;
 	int temperature[CONNECTOR_PROP_TEMP_MAX];
