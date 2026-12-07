@@ -3593,6 +3593,10 @@ static int geni_i2c_probe(struct platform_device *pdev)
 
 	pr_info("boot_kpi: M - DRIVER GENI_I2C_%d Ready\n", gi2c->adap.nr);
 	dev_info(gi2c->dev, "I2C probed\n");
+	if (gi2c->bus == MYRON_I2C_CAMERA_SE0 ||
+	    gi2c->bus == MYRON_I2C_CAMERA_SE1)
+		dev_info(gi2c->dev, "MYRON44 QUP2 camera adapter %d registered\n",
+			 gi2c->adap.nr);
 	return 0;
 }
 
@@ -4058,6 +4062,7 @@ static void __exit i2c_dev_exit(void)
 module_init(i2c_dev_init);
 module_exit(i2c_dev_exit);
 MODULE_LICENSE("GPL");
+MODULE_VERSION("myron-v44-qup2");
 MODULE_ALIAS("platform:i2c_geni");
 
 MODULE_DESCRIPTION("Myron QUP1 fuel gauge and QUP3 audio I2C transport");

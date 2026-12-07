@@ -172,6 +172,13 @@ static int mhi_alloc_aligned_ring(struct mhi_controller *mhi_cntrl,
 
 	ring->iommu_base = (ring->dma_handle + (len - 1)) & ~(len - 1);
 	ring->base = ring->pre_aligned + (ring->iommu_base - ring->dma_handle);
+	if (!mhi_boot_dma_in_window(mhi_cntrl, ring->iommu_base, len)) {
+		dev_err(mhi_cntrl->cntrl_dev, "MHI ring outside DMA aperture\n");
+		dma_free_coherent(mhi_cntrl->cntrl_dev, ring->alloc_size,
+				  ring->pre_aligned, ring->dma_handle);
+		ring->base = NULL;
+		return -ERANGE;
+	}
 
 	return 0;
 }
@@ -538,6 +545,15 @@ int mhi_init_mmio(struct mhi_controller *mhi_cntrl)
 	};
 
 	dev_dbg(dev, "Initializing MHI registers\n");
+	if (!mhi_boot_dma_in_window(mhi_cntrl, mhi_cntrl->mhi_ctxt->chan_ctxt_addr,
+			sizeof(*mhi_cntrl->mhi_ctxt->chan_ctxt) * mhi_cntrl->max_chan) ||
+	    !mhi_boot_dma_in_window(mhi_cntrl, mhi_cntrl->mhi_ctxt->er_ctxt_addr,
+			sizeof(*mhi_cntrl->mhi_ctxt->er_ctxt) * mhi_cntrl->total_ev_rings) ||
+	    !mhi_boot_dma_in_window(mhi_cntrl, mhi_cntrl->mhi_ctxt->cmd_ctxt_addr,
+			sizeof(*mhi_cntrl->mhi_ctxt->cmd_ctxt) * NR_OF_CMD_RINGS)) {
+		dev_err(dev, "MHI context outside DMA aperture\n");
+		return -ERANGE;
+	}
 
 	/* Read channel db offset */
 	ret = mhi_get_channel_doorbell_offset(mhi_cntrl, &val);
@@ -1488,3 +1504,4 @@ module_exit(mhi_exit);
 
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Modem Host Interface");
+MODULE_VERSION("myron-v44-mhi");

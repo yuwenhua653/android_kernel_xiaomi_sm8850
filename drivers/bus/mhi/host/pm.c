@@ -1274,10 +1274,41 @@ void mhi_power_down_keep_dev(struct mhi_controller *mhi_cntrl,
 }
 EXPORT_SYMBOL_GPL(mhi_power_down_keep_dev);
 
+/*
+ * Peach-family controllers boot via the TME SBL and may have a control
+ * event already pending before the MSI is delivered.  Reuse the normal
+ * ring/IRQ handler while synchronous power-up is waiting.  No EE or
+ * device state is inferred from a timeout, and data/offloaded rings are
+ * never polled here.
+ */
+static void mhi_poll_boot_ctrl_events(struct mhi_controller *mhi_cntrl)
+{
+	struct mhi_event *event;
+	int i;
+
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	if (!mhi_cntrl->mhi_ctxt ||
+	    MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state) ||
+	    (mhi_cntrl->dev_state != MHI_STATE_READY &&
+	     mhi_cntrl->dev_state != MHI_STATE_M0))
+		goto out;
+
+	for (i = 0; i < mhi_cntrl->total_ev_rings; i++) {
+		event = &mhi_cntrl->mhi_event[i];
+		if (event->data_type != MHI_ER_CTRL || event->hw_ring ||
+		    event->offload_ev || event->cl_manage || !event->ring.db_addr)
+			continue;
+		mhi_irq_handler(0, event);
+	}
+out:
+	read_unlock_bh(&mhi_cntrl->pm_lock);
+}
+
 int mhi_sync_power_up(struct mhi_controller *mhi_cntrl)
 {
 	int ret = mhi_async_power_up(mhi_cntrl);
 	u32 timeout_ms;
+	unsigned long deadline, now, interval;
 
 	if (ret)
 		return ret;
@@ -1285,12 +1316,32 @@ int mhi_sync_power_up(struct mhi_controller *mhi_cntrl)
 	/* Some devices need more time to set ready during power up */
 	timeout_ms = mhi_cntrl->ready_timeout_ms ?
 		mhi_cntrl->ready_timeout_ms : mhi_cntrl->timeout_ms;
-	wait_event_timeout(mhi_cntrl->state_event,
-			   MHI_IN_MISSION_MODE(mhi_cntrl->ee) ||
-			   MHI_PM_FATAL_ERROR(mhi_cntrl->pm_state),
-			   msecs_to_jiffies(timeout_ms));
-
-	ret = (MHI_IN_MISSION_MODE(mhi_cntrl->ee)) ? 0 : -ETIMEDOUT;
+	deadline = jiffies + msecs_to_jiffies(timeout_ms);
+	for (;;) {
+		if (MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state))) {
+			ret = -EIO;
+			break;
+		}
+		if (MHI_IN_MISSION_MODE(READ_ONCE(mhi_cntrl->ee))) {
+			ret = 0;
+			break;
+		}
+		now = jiffies;
+		if (time_after_eq(now, deadline)) {
+			ret = -ETIMEDOUT;
+			break;
+		}
+		interval = deadline - now;
+		if (mhi_cntrl->tme_supported_image) {
+			mhi_poll_boot_ctrl_events(mhi_cntrl);
+			interval = min(interval,
+				       max_t(unsigned long, 1, msecs_to_jiffies(25)));
+		}
+		wait_event_timeout(mhi_cntrl->state_event,
+			MHI_IN_MISSION_MODE(READ_ONCE(mhi_cntrl->ee)) ||
+			MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)),
+			interval);
+	}
 	if (ret)
 		mhi_power_down(mhi_cntrl, false);
 

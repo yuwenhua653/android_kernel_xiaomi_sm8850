@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Reject a hardware candidate that accidentally reuses pre-v44 providers."""
+import argparse
+from pathlib import Path
+import subprocess
+
+REVISIONS = {
+    "msm_gpi": "myron-v44-qup2",
+    "i2c_msm_geni": "myron-v44-qup2",
+    "mhi": "myron-v44-mhi",
+    "cnss2": "myron-v44-mhi",
+    "pinctrl_lpi_dlkm": "myron-v44-lpass",
+    "wcd_core_dlkm": "myron-v44-lpass",
+    "wcd9xxx_dlkm": "myron-v44-lpass",
+}
+REQUIRED = {"qrtr_mhi", "qca_cld3_peach_v2", "btpower", "btfmcodec",
+            "bt_fm_swr", "camera", "leds_qcom_flash"}
+
+
+def check(module_dir):
+    loaded = {Path(x).stem.replace("-", "_") for x in
+              (module_dir / "modules.load").read_text().split()}
+    errors = []
+    for name in sorted(REQUIRED | REVISIONS.keys()):
+        file = module_dir / (name + ".ko")
+        if name not in loaded or not file.is_file():
+            errors.append(f"missing required load-list provider {name}")
+            continue
+        if name in REVISIONS:
+            revision = subprocess.check_output(["modinfo", "-F", "version", file],
+                                               text=True).strip()
+            if revision != REVISIONS[name]:
+                errors.append(f"{name}: {revision or '(no version)'} != {REVISIONS[name]}")
+    return errors
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("module_dir", type=Path)
+    errors = check(p.parse_args().module_dir)
+    if errors:
+        for e in errors:
+            print("FAIL", e)
+        raise SystemExit(1)
+    print("PASS matched hardware providers and Bluetooth/flash load-list prerequisites")

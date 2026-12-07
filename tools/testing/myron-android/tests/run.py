@@ -83,6 +83,10 @@ if __name__ == "__main__":
     check("charge_guard", a.kernel / "drivers/power/supply/mca/include/mca/common/mca_charge_guard.h",
           ["mca_charge_require_thermal", "mca_charge_allow_power_path", "mca_charge_allow_enable"])
     native = a.kernel / "drivers/power/supply/mca"
+    check("wireless_owners", native / "mca_platform/mca_platform_wireless_class.c",
+          ["platform_wireless_class_get_ic_ops",
+           "platform_class_wireless_register_ops",
+           "platform_class_wireless_unregister_ops"])
     glink = native / "mca_common/mca_adsp_glink.c"
     wire = glink.read_text()
     wire = wire[wire.index("#define MCA_ADSP_GLINK_OWNER"):wire.index("struct mca_adsp_notify_event")]
@@ -132,10 +136,26 @@ if __name__ == "__main__":
     check("lpi_pins", lpi, ["lpi_gpio_read", "lpi_gpio_write",
           "lpi_gpio_set_mux", "lpi_drive_to_regval", "lpi_config_set"],
           types=lpi_constants)
+    cdc = a.modules / "qcom/opensource/audio-kernel/asoc/codecs"
+    clocks = cdc / "audio-ext-clk-up.c"
+    clock_parents = re.search(r"static const char \* const audio_ext_pmi_div_clk\[\] = \{.*?\};",
+                              clocks.read_text(), re.S)[0]
+    check("cdc_clock", cdc / "msm-cdc-pinctrl.c", ["msm_cdc_pinctrl_apply"],
+          types=clock_parents + "\n" + definitions(clocks, ["audio_ext_clk_parent_index"]))
+    check("qup2_gpi", a.kernel / "drivers/i2c/busses/myron/msm_gpi.c",
+          ["myron_gpi_camera_args", "myron_gpi_board_config"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
     check("wlan_iova", a.modules / "qcom/opensource/wlan/platform/cnss2/pci_qcom.c", ["cnss_parse_iova_window"])
     check("mhi_firmware", a.kernel / "drivers/bus/mhi/host/boot.c",
           ["mhi_fw_load_type_get", "mhi_fw_load_handler"])
+    check("mhi_status", a.kernel / "drivers/bus/mhi/host/boot.c",
+          ["mhi_fw_xfer_result", "mhi_wait_fw_xfer"])
+    check("mhi_mission", a.kernel / "drivers/bus/mhi/host/pm.c",
+          ["mhi_poll_boot_ctrl_events", "mhi_sync_power_up"])
+    check("mhi_dma_window", a.kernel / "drivers/bus/mhi/host/internal.h",
+          ["mhi_boot_dma_in_window"], types=definitions(
+          a.modules / "qcom/opensource/wlan/platform/cnss2/pci.c",
+          ["cnss_dma_window_mask"]))
     check("flash_budget", a.kernel / "drivers/leds/flash/leds-qcom-flash.c",
           ["myron_flash_budget_ma", "myron_battery_limit_ma"])
     desktop = a.kernel / "fs/myron-desktop-test.c"

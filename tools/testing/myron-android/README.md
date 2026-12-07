@@ -1,5 +1,90 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v44 hardware provider source checkpoint (2026-12-07)
+
+Rechecked the real v40 handset capture and the retained v42 EROFS. The
+blocking camera supplier is QUP2 at `0x800000`: the package still contained an
+older `msm_gpi.ko` identifying its probe as “MYRON28 QUP1 GPI probe”, even
+though the current source admitted the camera controller. The two enabled
+camera I2C children use the original 5-cell DMA binding, SE0/SE1, 1024 TREs,
+and separate GPI/wrapper stream IDs. The new module validates those exact
+board properties, allocates only owned channels and unwinds DMA registration
+on failure. It identifies successful QUP2 probe/adapter registration and
+includes a module revision. QUP4 touchscreen and the existing QUP1/QUP3
+profiles retain their original transports.
+
+Peach's PCI endpoint enumerates and requests the correct firmware, but the
+recorded MHI start never completed SBL/Mission mode. The original BHI wait
+could misinterpret a register-read failure or a noncompletion state as
+success. Require the actual BHI completion and the matching BHIE vector
+sequence, bound the wait, and service only genuine pending software-control
+events during synchronous TME boot. Keep the OEM SBL/AMSS split and MSI
+routing; do not synthesize an execution environment. CNSS also checks every
+Linux IRQ mapping. The real endpoint references the two reserved IOVA
+intervals, leaving 0x88000000–0xafffffff. The 6.18 DMA mask now respects an
+explicit 32-bit translated window, and TME firmware buffers and control
+rings are checked against the actual DMA aperture before programming device
+registers. Errors propagate rather than proceeding with inaccessible buffers.
+
+The audio clock framework clears `clk_hw.init` during registration. The
+downstream codec driver must not dereference it in get-parent; use the
+existing persistent parent names instead. The codec pinctrl client keeps a
+matched device reference, publishes only initialized providers and updates
+its active/sleep cache only after the selected state succeeds. Clock
+provider removal and partial PRM-vote rollback are accounted for. The
+retained desktop image does not contain `btfmcodec`, `bt_fm_swr` or
+`leds_qcom_flash`; a hardware candidate must include them and the rebuilt
+LPASS, CNSS/MHI and camera bus providers. `tests/check_hardware_revisions.py`
+rejects the stale module set. Do not claim physical audio with the desktop
+stub policy (`vendor.audio.hal.stubmode=1`).
+
+The optional native wireless receiver class now protects all 80 callback
+dispatches with SRCU and requires matching registration ownership. The
+SC96281 provider detaches and drains its registered callbacks before
+releasing IRQs, work and GPIOs. This changes lifetime management, not the
+board's electrical limits, and does not enable firmware programming or
+native charge control in the desktop profile.
+
+The previous modem capture already shows the modem remoteproc up, QRTR/QMI
+DMS connected and both radio HAL types registered. Android reports
+ABSENT,ABSENT. This does not prove a physical SIM or mobile data is working.
+The GSI node has a legacy GIC IRQ rather than qcom,num-msi, so the “No MSIs
+configured” diagnostic alone is not a reason to change radio initialization.
+
+Qualification performed for this source checkpoint:
+
+* The exact v40 kernel configuration was extracted from the retained boot
+  image. `olddefconfig` adds only the four new disabled charging symbols.
+* All eight actual vendor_boot/DTBO merges match their recorded hashes;
+  QUP ownership, LPASS pin/clock suppliers and the CNSS IOVA reservation
+  were checked along with the previous board and charge-sensor checks.
+* 55 extracted-driver host tests pass. Updated MHI, QUP, CNSS, LPASS, codec
+  and Bluetooth composite objects and the two native wireless sources
+  compile with Android Clang r584948c against the actual configuration.
+* The old v42 module set fails the new hardware preflight as intended; its
+  original image bytes have not been modified.
+
+The object-level check is reproducible with `qualify-objects.sh`. Complete
+kernel/module linking and the alternative ABI graph are separate gates:
+run `bash qualify-hardware.sh` with the completed kernel, external modules
+tree, and extracted base module directory. It rebuilds the required
+providers, checks the new revisions, dependencies and imported symbol CRCs
+without writing partition images. A new kernel signing key requires a
+matched newly signed release, not mixing old signed files into a new boot.
+
+For rebuilding the environment, the official toolchain archives can be
+restored from Android's `platform/prebuilts/clang/host/linux-x86` commit
+`4a7d0a5e443c27d8f68fbd46abfab464e1355a69` directory
+`clang-r584948c`, and `platform/prebuilts/rust-toolchain/linux-x86` commit
+`16d555e47baf081415bdae348e9c86e7f63e57d7` directory `1.93.1`.
+The checked compiler is 22.0.1, Android build 15323222; Rust is
+1.93.1-dev, build 14933020. See the earlier rebuild instructions.
+
+This is not a new flash package. Real WLAN association, Bluetooth enable,
+ALSA card/PCM registration, camera preview, SIM/data and charging remain
+hardware qualification gates. Preserve the last desktop baseline and do
+not enable the compile-only MCA controller.
+
 ## v43 native-provider qualification (2026-12-07)
 
 This is a source qualification checkpoint, not a new flash package.

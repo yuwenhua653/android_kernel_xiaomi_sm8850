@@ -2842,10 +2842,20 @@ static void sc96281_cancel_works(void *data)
 {
 	struct sc96281 *chip = data;
 
+	WRITE_ONCE(chip->ready, false);
 	cancel_delayed_work_sync(&chip->hall_interrupt_work);
 	cancel_delayed_work_sync(&chip->init_detect_work);
 	cancel_delayed_work_sync(&chip->pg_detect_work);
 	cancel_delayed_work_sync(&chip->interrupt_work);
+}
+
+static void sc96281_unregister_wireless_ops(void *data)
+{
+	struct sc96281 *chip = data;
+
+	WRITE_ONCE(chip->ready, false);
+	platform_class_wireless_unregister_ops(chip->rx_role, chip,
+					       &sc96281_wls_ops);
 }
 
 static void sc96281_destroy_mutexes(void *data)
@@ -3025,6 +3035,10 @@ static int sc96281_charger_probe(struct i2c_client *client,
 		mca_log_err("register ops fail\n");
 		goto err_dev;
 	}
+	ret = devm_add_action_or_reset(chip->dev, sc96281_unregister_wireless_ops,
+					chip);
+	if (ret)
+		return ret;
 
 	WRITE_ONCE(chip->ready, true);
 	schedule_delayed_work(&chip->init_detect_work, msecs_to_jiffies(1000));
@@ -3042,7 +3056,9 @@ err_dev:
 
 static void sc96281_charger_remove(struct i2c_client *client)
 {
-	/* Managed actions release the notifier, IRQs, work and owned GPIO. */
+	/* Managed actions detach and drain class callbacks before the notifier,
+	 * IRQs, queued work and owned GPIO are released.
+	 */
 }
 
 static void sc96281_charger_shutdown(struct i2c_client *client)

@@ -481,7 +481,6 @@ struct gpi_dev {
 	struct mutex qup_se_lock; /* qup SE instance lock */
 };
 
-static struct gpi_dev *gpi_dev_dbg[5];
 
 
 struct reg_info {
@@ -4344,6 +4343,17 @@ static int gpi_cleanup_hw_channel(struct dma_chan *chan)
 	return ret;
 }
 
+/* The two enabled QUP2 clients on every Myron board are camera SE0/SE1.
+ * Retain the downstream five-cell DMA binding and the original ring size.
+ */
+static bool myron_gpi_camera_args(const struct of_phandle_args *args)
+{
+	return args->args_count == REQ_OF_DMA_ARGS &&
+		args->args[0] < MAX_CHANNELS_PER_GPII &&
+		args->args[1] <= 1 && args->args[2] == SE_PROTOCOL_I2C &&
+		args->args[3] == 0x400 && args->args[4] == 0;
+}
+
 /* gpi_of_dma_xlate: open client requested channel */
 static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 					 struct of_dma *of_dma)
@@ -4354,6 +4364,9 @@ static struct dma_chan *gpi_of_dma_xlate(struct of_phandle_args *args,
 	struct gpii_chan *gpii_chan;
 	struct dma_chan *dma_chan;
 	int ret = 0;
+
+	if (gpi_dev->res->start == 0x00800000 && !myron_gpi_camera_args(args))
+		return NULL;
 
 	if (args->args_count < REQ_OF_DMA_ARGS) {
 		GPI_ERR(gpi_dev,
@@ -4484,6 +4497,24 @@ static void gpi_setup_debug(struct gpi_dev *gpi_dev)
 	}
 }
 
+static bool myron_gpi_board_config(resource_size_t base, resource_size_t size,
+				   u32 max, u32 mask, u32 static_mask,
+				   u32 ee, u32 ev_factor)
+{
+	if (size != 0x60000 || max != 12 || ee != 0x10000 || ev_factor != 1)
+		return false;
+
+	switch (base) {
+	case 0x00800000: /* QUP2: camera */
+	case 0x00a00000: /* QUP1: shared fuel gauge */
+		return mask == 0x1f && !static_mask;
+	case 0x01900000: /* QUP3: speaker I2C + vendor UART */
+		return mask == 0x1e && static_mask == BIT(0);
+	default:
+		return false;
+	}
+}
+
 /* for LEVM smem changes not applicable */
 static int gpi_probe(struct platform_device *pdev)
 {
@@ -4494,18 +4525,23 @@ static int gpi_probe(struct platform_device *pdev)
 	struct resource *res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "gpi-top");
 
 	struct iommu_domain *dom;
-	u32 max, mask, ee;
+	u32 max, mask, ee, static_mask = 0, ev_factor;
 
 	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) ||
 	    (!of_machine_is_compatible("qcom,canoe") &&
 	     !of_machine_is_compatible("qcom,canoep")) ||
-	    !res || resource_size(res) != 0x60000 ||
+	    !res ||
 	    of_property_read_u32(pdev->dev.of_node, "qcom,max-num-gpii", &max) ||
 	    of_property_read_u32(pdev->dev.of_node, "qcom,gpii-mask", &mask) ||
 	    of_property_read_u32(pdev->dev.of_node, "qcom,gpi-ee-offset", &ee) ||
-	    max != 12 || ee != 0x10000 ||
-	    !(((res->start == 0x00800000 || res->start == 0x00a00000) && mask == 0x1f) ||
-	      (res->start == 0x01900000 && mask == 0x1e)))
+	    of_property_read_u32(pdev->dev.of_node, "qcom,ev-factor", &ev_factor))
+		return -ENODEV;
+	if (of_property_present(pdev->dev.of_node, "qcom,static-gpii-mask") &&
+	    of_property_read_u32(pdev->dev.of_node, "qcom,static-gpii-mask",
+				 &static_mask))
+		return -EINVAL;
+	if (!myron_gpi_board_config(res->start, resource_size(res),
+				    max, mask, static_mask, ee, ev_factor))
 		return -ENODEV;
 	dom = iommu_get_domain_for_dev(&pdev->dev);
 	if (!dom || !iommu_is_dma_domain(dom))
@@ -4514,9 +4550,6 @@ static int gpi_probe(struct platform_device *pdev)
 	gpi_dev = devm_kzalloc(&pdev->dev, sizeof(*gpi_dev), GFP_KERNEL);
 	if (!gpi_dev)
 		return -ENOMEM;
-
-	/* debug purpose */
-	gpi_dev_dbg[0] = gpi_dev;
 
 	gpi_dev->dev = &pdev->dev;
 	gpi_dev->klog_lvl = DEFAULT_KLOG_LVL;
@@ -4599,6 +4632,9 @@ static int gpi_probe(struct platform_device *pdev)
 		struct gpii *gpii = &gpi_dev->gpiis[i];
 		int chan;
 
+		if (!((gpi_dev->gpii_mask | gpi_dev->static_gpii_mask) & BIT(i)))
+			continue;
+
 		gpii->is_resumed = true;
 		gpii->gpii_chan[0].ch_ring = dmam_alloc_coherent(gpi_dev->dev,
 								 sizeof(struct gpi_ring),
@@ -4623,10 +4659,6 @@ static int gpi_probe(struct platform_device *pdev)
 			GPI_LOG(gpi_dev, "could not allocate for gpii->ev_ring\n");
 			return -ENOMEM;
 		}
-
-		if (!(((1 << i) & gpi_dev->gpii_mask)  ||
-				((1 << i) & gpi_dev->static_gpii_mask)))
-			continue;
 
 		/* set up ev cntxt register map */
 		gpii->ev_cntxt_base_reg = gpi_dev->ee_base +
@@ -4731,12 +4763,16 @@ static int gpi_probe(struct platform_device *pdev)
 					 gpi_of_dma_xlate, gpi_dev);
 	if (ret) {
 		GPI_ERR(gpi_dev, "of_dma_controller_reg failed ret:%d", ret);
+		dma_async_device_unregister(&gpi_dev->dma_device);
+		platform_set_drvdata(pdev, NULL);
 		return ret;
 	}
 
 	/* setup debug capabilities */
 	gpi_setup_debug(gpi_dev);
 	GPI_LOG(gpi_dev, "%s: probe success\n", __func__);
+	dev_info(gpi_dev->dev, "MYRON44 GPI provider %pa ready: dynamic=%#x static=%#x\n",
+		 &res->start, mask, static_mask);
 
 	return ret;
 }
@@ -4767,12 +4803,10 @@ static void gpi_remove(struct platform_device *pdev)
 			ipc_log_context_destroy(gpii->ilctxt);
 	}
 
-	gpi_dev_dbg[0] = NULL;
-
 	if (gpi_dev->ilctxt)
 		ipc_log_context_destroy(gpi_dev->ilctxt);
 
-	debugfs_remove(pdentry);
+	debugfs_remove_recursive(gpi_dev->dentry);
 }
 
 static const struct of_device_id gpi_of_match[] = {
@@ -4792,13 +4826,19 @@ static struct platform_driver gpi_driver = {
 
 static int __init gpi_init(void)
 {
+	int ret;
+
 	pdentry = debugfs_create_dir(GPI_DMA_DRV_NAME, NULL);
-	return platform_driver_register(&gpi_driver);
+	ret = platform_driver_register(&gpi_driver);
+	if (ret)
+		debugfs_remove_recursive(pdentry);
+	return ret;
 }
 
 static void __exit gpi_exit(void)
 {
 	platform_driver_unregister(&gpi_driver);
+	debugfs_remove_recursive(pdentry);
 }
 
 module_init(gpi_init);
@@ -4806,3 +4846,4 @@ module_exit(gpi_exit);
 
 MODULE_DESCRIPTION("QCOM GPI DMA engine driver");
 MODULE_LICENSE("GPL");
+MODULE_VERSION("myron-v44-qup2");

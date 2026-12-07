@@ -155,10 +155,11 @@ def board(blob):
     _, cnss = one("qcom,cnss-peach")
     assert cells(cnss["supported-ids"]) == (0x110e,) and cells(cnss["qcom,wlan-rc-num"]) == (0,)
     assert cells(cnss["mpm_wake_set_gpios"]) == (18,19)
-    (ep,) = [p["iommu-addresses"] for n,p in tree.items() if "/cnss_pci0/" in n and "iommu-addresses" in p]
-    ranges = cells(ep)
+    partition, = [p for n,p in tree.items() if "/cnss_pci0/" in n and "iommu-addresses" in p]
+    ranges = cells(partition["iommu-addresses"])
     assert ranges[0] == ranges[6] and refs[ranges[0]][0].endswith("/cnss_pci0")
     assert ranges[1:6] == (0,0,0,0,0x88000000) and ranges[7:] == (0,0,0xb0000000,0,0x50000000)
+    assert cells(partition["phandle"])[0] in cells(refs[ranges[0]][1]["memory-region"])
     n,modem = one("qcom,canoe-modem-pas")
     adsp_name,adsp = one("qcom,canoe-adsp-pas")
     # The stock sscrpcd starts "sensorspd adsp" and needs the dedicated sensor CB.
@@ -198,6 +199,29 @@ def board(blob):
     assert cells(tree[bus]["reg"])[0] == 0x01980000
     gpi = refs[cells(tree[bus]["dmas"])[0]][1]
     assert cells(gpi["reg"])[1] == 0x01900000 and cells(gpi["qcom,gpii-mask"]) == (0x1e,)
+    gpios = {cells(p["reg"])[1]: p for _, p in with_compat("qcom,gpi-dma")}
+    for address, mask, fixed in ((0x800000, 0x1f, 0), (0xa00000, 0x1f, 0),
+                                  (0x1900000, 0x1e, 1), (0x1a00000, 0x1e, 1)):
+        gpi = gpios[address]
+        assert cells(gpi["reg"]) == (0, address, 0, 0x60000)
+        assert cells(gpi["qcom,max-num-gpii"]) == (12,)
+        assert cells(gpi["qcom,gpii-mask"]) == (mask,)
+        assert cells(gpi.get("qcom,static-gpii-mask", bytes(4))) == (fixed,)
+        assert cells(gpi["qcom,gpi-ee-offset"]) == (0x10000,)
+        assert cells(gpi["qcom,ev-factor"]) == (1,)
+    lpi_name, lpi = one("qcom,lpi-pinctrl")
+    assert strings(lpi["clock-names"]) == ["lpass_core_hw_vote", "lpass_audio_hw_vote"]
+    core, core_index, audio, audio_index = cells(lpi["clocks"])
+    assert core_index == audio_index == 0
+    for clk, selector in ((core, 9), (audio, 11)):
+        assert strings(refs[clk][1]["compatible"]) == ["qcom,audio-ref-clk"]
+        assert cells(refs[clk][1]["qcom,codec-ext-clk-src"]) == (selector,)
+    for key in ("qcom,va-swr-gpios", "qcom,bt-swr-gpios"):
+        consumer, = [p for p in tree.values() if key in p]
+        gpio = refs[cells(consumer[key])[0]][1]
+        assert strings(gpio["pinctrl-names"]) == ["aud_active", "aud_sleep"]
+        for prop in ("pinctrl-0", "pinctrl-1"):
+            assert all(refs[x][0].startswith(lpi_name + "/") for x in cells(gpio[prop]))
     _, sound_card = one("qcom,canoe-asoc-snd")
     assert cells(sound_card["qcom,wcn-bt"]) == (1,)
     slave_path, slave = one("qcom,btfmswr_slave")
@@ -292,15 +316,18 @@ def bluetooth_firmware(directory):
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("boards",type=Path)
+    parser.add_argument("--known", type=Path,
+                        default=Path(__file__).with_name("known-boards.json"),
+                        help="Expected hashes from the corresponding support-image merge")
     parser.add_argument("--firmware",type=Path,help="Merged image/ contents of modem and modemfirmware")
     for opt in ("tfa","rmt-storage","pm-service","options"):
         parser.add_argument("--"+opt,type=Path)
     parser.add_argument("--bluetooth", type=Path, help="image directory from the stock Bluetooth partition")
     a=parser.parse_args()
-    known=json.loads(Path(__file__).with_name("known-boards.json").read_text())["boards"]
+    known=json.loads(a.known.read_text())["boards"]
     resources=[]
-    for expected in known:
-        blob=(a.boards/f"{expected['index']}.dtb").read_bytes()
+    for i, expected in enumerate(known):
+        blob=(a.boards/f"{expected.get('index', i)}.dtb").read_bytes()
         assert hashlib.sha256(blob).hexdigest() == expected["merged_sha256"]
         resources.append(board(blob))
     assert len(resources) == 8

@@ -207,13 +207,72 @@ static void mhi_fw_load_error_dump(struct mhi_controller *mhi_cntrl)
 	read_unlock_bh(pm_lock);
 }
 
+/* Both transports acknowledge completion with status 2.  BHIE also
+ * acknowledges the submitted vector sequence; a previous transfer's
+ * completion is not evidence that the current image has been loaded.
+ */
+static int mhi_fw_xfer_result(u32 status, bool bhie, u32 sequence)
+{
+	u32 code;
+
+	if (status == U32_MAX)
+		return -EIO;
+	if (bhie && FIELD_GET(BHIE_TXVECSTATUS_SEQNUM_BMSK, status) != sequence)
+		return -EAGAIN;
+
+	code = FIELD_GET(BHI_STATUS_MASK, status);
+	if (code == BHI_STATUS_SUCCESS)
+		return 0;
+	if (code == BHI_STATUS_ERROR)
+		return -EIO;
+	return -EAGAIN;
+}
+
+static int mhi_wait_fw_xfer(struct mhi_controller *mhi_cntrl,
+			    void __iomem *base, u32 offset,
+			    bool bhie, u32 sequence)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(mhi_cntrl->timeout_ms);
+	unsigned long now, period = max_t(unsigned long, 1, msecs_to_jiffies(20));
+	u32 status;
+	int ret;
+
+	/*
+	 * BHI/BHIE completion precedes the event-ring handshake.  Read the
+	 * actual status at bounded intervals as well as on error notifications;
+	 * a missing MSI must not turn a pending register value into success.
+	 */
+	for (;;) {
+		read_lock_bh(&mhi_cntrl->pm_lock);
+		if (MHI_EVENT_ACCESS_INVALID(mhi_cntrl->pm_state) ||
+		    !MHI_REG_ACCESS_VALID(mhi_cntrl->pm_state))
+			ret = -EIO;
+		else
+			ret = mhi_read_reg(mhi_cntrl, base, offset, &status);
+		read_unlock_bh(&mhi_cntrl->pm_lock);
+		if (ret)
+			return ret;
+
+		ret = mhi_fw_xfer_result(status, bhie, sequence);
+		if (ret != -EAGAIN)
+			return ret;
+
+		now = jiffies;
+		if (time_after_eq(now, deadline))
+			return -ETIMEDOUT;
+		wait_event_timeout(mhi_cntrl->state_event,
+			MHI_EVENT_ACCESS_INVALID(READ_ONCE(mhi_cntrl->pm_state)),
+			min(period, deadline - now));
+	}
+}
+
 static int mhi_fw_load_bhie(struct mhi_controller *mhi_cntrl,
 			    const struct mhi_buf *mhi_buf)
 {
 	void __iomem *base = mhi_cntrl->bhie;
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	rwlock_t *pm_lock = &mhi_cntrl->pm_lock;
-	u32 tx_status, sequence_id;
+	u32 sequence_id;
 	int ret;
 
 	read_lock_bh(pm_lock);
@@ -240,19 +299,8 @@ static int mhi_fw_load_bhie(struct mhi_controller *mhi_cntrl,
 	if (ret)
 		return ret;
 
-	/* Wait for the image download to complete */
-	ret = wait_event_timeout(mhi_cntrl->state_event,
-				 MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
-				 mhi_read_reg_field(mhi_cntrl, base,
-						   BHIE_TXVECSTATUS_OFFS,
-						   BHIE_TXVECSTATUS_STATUS_BMSK,
-						   &tx_status) || tx_status,
-				 msecs_to_jiffies(mhi_cntrl->timeout_ms));
-	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
-	    tx_status != BHIE_TXVECSTATUS_STATUS_XFER_COMPL)
-		return -EIO;
-
-	return (!ret) ? -ETIMEDOUT : 0;
+	return mhi_wait_fw_xfer(mhi_cntrl, base, BHIE_TXVECSTATUS_OFFS,
+			       true, sequence_id);
 }
 
 static int mhi_fw_load_bhi(struct mhi_controller *mhi_cntrl,
@@ -261,7 +309,7 @@ static int mhi_fw_load_bhi(struct mhi_controller *mhi_cntrl,
 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
 	rwlock_t *pm_lock = &mhi_cntrl->pm_lock;
 	void __iomem *base = mhi_cntrl->bhi;
-	u32 tx_status, session_id;
+	u32 session_id;
 	int ret;
 
 	read_lock_bh(pm_lock);
@@ -280,22 +328,12 @@ static int mhi_fw_load_bhi(struct mhi_controller *mhi_cntrl,
 	mhi_write_reg(mhi_cntrl, base, BHI_IMGTXDB, session_id);
 	read_unlock_bh(pm_lock);
 
-	/* Wait for the image download to complete */
-	ret = wait_event_timeout(mhi_cntrl->state_event,
-			   MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state) ||
-			   mhi_read_reg_field(mhi_cntrl, base, BHI_STATUS,
-					      BHI_STATUS_MASK, &tx_status) || tx_status,
-			   msecs_to_jiffies(mhi_cntrl->timeout_ms));
-	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state))
-		goto invalid_pm_state;
-
-	if (tx_status == BHI_STATUS_ERROR) {
-		dev_err(dev, "Image transfer failed\n");
+	ret = mhi_wait_fw_xfer(mhi_cntrl, base, BHI_STATUS, false, session_id);
+	if (ret) {
+		dev_err(dev, "BHI image transfer failed: %d\n", ret);
 		mhi_fw_load_error_dump(mhi_cntrl);
-		goto invalid_pm_state;
 	}
-
-	return (!ret) ? -ETIMEDOUT : 0;
+	return ret;
 
 invalid_pm_state:
 
@@ -332,6 +370,7 @@ static int mhi_alloc_bhi_buffer(struct mhi_controller *mhi_cntrl,
 {
 	struct image_info *img_info;
 	struct mhi_buf *mhi_buf;
+	int ret = -ENOMEM;
 
 	img_info = kzalloc(sizeof(*img_info), GFP_KERNEL);
 	if (!img_info)
@@ -350,6 +389,14 @@ static int mhi_alloc_bhi_buffer(struct mhi_controller *mhi_cntrl,
 					  &mhi_buf->dma_addr, GFP_KERNEL);
 	if (!mhi_buf->buf)
 		goto error_alloc_segment;
+	if (!mhi_boot_dma_in_window(mhi_cntrl, mhi_buf->dma_addr,
+				    mhi_buf->len)) {
+		dev_err(mhi_cntrl->cntrl_dev, "BHI buffer outside DMA aperture\n");
+		dma_free_coherent(mhi_cntrl->cntrl_dev, mhi_buf->len,
+				  mhi_buf->buf, mhi_buf->dma_addr);
+		ret = -ERANGE;
+		goto error_alloc_segment;
+	}
 
 	img_info->bhi_vec = NULL;
 	img_info->entries = 1;
@@ -362,7 +409,7 @@ error_alloc_segment:
 error_alloc_mhi_buf:
 	kfree(img_info);
 
-	return -ENOMEM;
+	return ret;
 }
 
 int mhi_alloc_bhie_table(struct mhi_controller *mhi_cntrl,
@@ -371,7 +418,7 @@ int mhi_alloc_bhie_table(struct mhi_controller *mhi_cntrl,
 {
 	size_t seg_size = mhi_cntrl->seg_len;
 	int segments = DIV_ROUND_UP(alloc_size, seg_size) + 1;
-	int i;
+	int i, ret = -ENOMEM;
 	struct image_info *img_info;
 	struct mhi_buf *mhi_buf;
 
@@ -400,6 +447,15 @@ int mhi_alloc_bhie_table(struct mhi_controller *mhi_cntrl,
 						  GFP_KERNEL);
 		if (!mhi_buf->buf)
 			goto error_alloc_segment;
+		if (!mhi_boot_dma_in_window(mhi_cntrl, mhi_buf->dma_addr,
+					    mhi_buf->len)) {
+			dev_err(mhi_cntrl->cntrl_dev,
+				"BHIE vector outside DMA aperture\n");
+			dma_free_coherent(mhi_cntrl->cntrl_dev, mhi_buf->len,
+					  mhi_buf->buf, mhi_buf->dma_addr);
+			ret = -ERANGE;
+			goto error_alloc_segment;
+		}
 	}
 
 	img_info->bhi_vec = img_info->mhi_buf[segments - 1].buf;
@@ -417,7 +473,7 @@ error_alloc_segment:
 error_alloc_mhi_buf:
 	kfree(img_info);
 
-	return -ENOMEM;
+	return ret;
 }
 
 static void mhi_firmware_copy_bhie(struct mhi_controller *mhi_cntrl,

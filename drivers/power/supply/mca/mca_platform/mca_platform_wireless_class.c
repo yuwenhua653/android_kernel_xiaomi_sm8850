@@ -21,6 +21,9 @@
 #include <linux/device.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/mutex.h>
+#include <linux/slab.h>
+#include <linux/srcu.h>
 #include <mca/platform/platform_wireless_class.h>
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_parse_dts.h>
@@ -40,8 +43,10 @@ struct platform_wireless_class_ops_data {
 	void *data;
 };
 
-static struct platform_wireless_class_ops_data
-	platform_wireless_data[WIRELESS_ROLE_MAX];
+static struct platform_wireless_class_ops_data __rcu
+	*platform_wireless_data[WIRELESS_ROLE_MAX];
+static DEFINE_MUTEX(wireless_ops_lock);
+DEFINE_STATIC_SRCU(wireless_ops_srcu);
 
 struct platform_wireless_dev {
 	struct device *dev;
@@ -81,31 +86,67 @@ enum wireless_attr_list {
 	RX_SYSFS_TX_UUID,
 };
 
-static inline struct platform_wireless_class_ops_data *
-platform_wireless_class_get_ic_ops(unsigned int role)
+static inline struct platform_wireless_class_ops_data *platform_wireless_class_get_ic_ops(unsigned int role)
 {
-	if (role >= WIRELESS_ROLE_MAX ||
-	    platform_wireless_data[role].ops == NULL)
+	if (role >= WIRELESS_ROLE_MAX)
 		return NULL;
 
-	return &platform_wireless_data[role];
+	return srcu_dereference(platform_wireless_data[role], &wireless_ops_srcu);
 }
 
 int platform_class_wireless_register_ops(
 	unsigned int role, void *data, struct platform_class_wireless_ops *ops)
 {
+	struct platform_wireless_class_ops_data *entry;
+
 	if (role >= WIRELESS_ROLE_MAX || !data || !ops)
 		return -EOPNOTSUPP;
 
-	platform_wireless_data[role].data = data;
-	platform_wireless_data[role].ops = ops;
+	entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+	if (!entry)
+		return -ENOMEM;
+	entry->data = data;
+	entry->ops = ops;
+
+	mutex_lock(&wireless_ops_lock);
+	if (rcu_access_pointer(platform_wireless_data[role])) {
+		mutex_unlock(&wireless_ops_lock);
+		kfree(entry);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(platform_wireless_data[role], entry);
+	mutex_unlock(&wireless_ops_lock);
 
 	return 0;
 }
 EXPORT_SYMBOL(platform_class_wireless_register_ops);
 
+/* Detach before a receiver releases its IRQ, work or GPIO resources. */
+int platform_class_wireless_unregister_ops(unsigned int role, void *data,
+					   struct platform_class_wireless_ops *ops)
+{
+	struct platform_wireless_class_ops_data *entry;
+
+	if (role >= WIRELESS_ROLE_MAX || !data || !ops)
+		return -EINVAL;
+	mutex_lock(&wireless_ops_lock);
+	entry = rcu_dereference_protected(platform_wireless_data[role],
+					 lockdep_is_held(&wireless_ops_lock));
+	if (!entry || entry->data != data || entry->ops != ops) {
+		mutex_unlock(&wireless_ops_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(platform_wireless_data[role], NULL);
+	mutex_unlock(&wireless_ops_lock);
+	synchronize_srcu(&wireless_ops_srcu);
+	kfree(entry);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(platform_class_wireless_unregister_ops);
+
 int platform_class_wireless_enable_reverse_chg(unsigned int role, bool enable)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -118,6 +159,7 @@ EXPORT_SYMBOL(platform_class_wireless_enable_reverse_chg);
 
 int platform_class_wireless_is_present(unsigned int role, int *present)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -131,6 +173,7 @@ EXPORT_SYMBOL(platform_class_wireless_is_present);
 int platform_class_wireless_get_fw_upgrade_fail_info(unsigned int role,
 						     char **info)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -145,6 +188,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_fw_upgrade_fail_info);
 
 int platform_class_wireless_get_rsv_eppmode_fail(unsigned int role, int *fail)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -157,6 +201,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_rsv_eppmode_fail);
 
 int platform_class_wireless_set_vout(unsigned int role, int vout)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -169,6 +214,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_vout);
 
 int platform_class_wireless_get_vout(unsigned int role, int *vout)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -181,6 +227,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_vout);
 
 int platform_class_wireless_get_iout(unsigned int role, int *iout)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -193,6 +240,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_iout);
 
 int platform_class_wireless_get_vrect(unsigned int role, int *vrect)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -205,6 +253,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_vrect);
 
 int platform_class_wireless_get_tx_adapter(unsigned int role, int *adapter)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -218,6 +267,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_adapter);
 extern int platform_class_wireless_get_tx_adapter_by_i2c(unsigned int role,
 							 int *adapter)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -231,6 +281,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_adapter_by_i2c);
 
 int platform_class_wireless_get_temp(unsigned int role, int *temp)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -243,6 +294,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_temp);
 
 int platform_class_wireless_set_enable_mode(unsigned int role, bool enable)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -255,6 +307,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_enable_mode);
 
 int platform_class_wireless_is_car_adapter(unsigned int role, bool *enable)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -267,6 +320,7 @@ EXPORT_SYMBOL(platform_class_wireless_is_car_adapter);
 
 int platform_class_wireless_get_fw_version(unsigned int role, char *buf)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -279,6 +333,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_fw_version);
 
 int platform_class_wireless_get_rx_rtx_mode(unsigned int role, int *mode)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -292,6 +347,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_rx_rtx_mode);
 int platform_class_wireless_set_fw_bin(unsigned int role, const char *buf,
 				       int count)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -305,6 +361,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_fw_bin);
 int platform_class_wireless_set_input_current_limit(unsigned int role,
 						    int value)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -319,6 +376,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_input_current_limit);
 
 int platform_class_wireless_get_rx_int_flag(unsigned int role, int *int_flag)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -331,6 +389,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_rx_int_flag);
 
 int platform_class_wireless_get_rx_power_mode(unsigned int role, u8 *power_mode)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -344,6 +403,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_rx_power_mode);
 
 int platform_class_wireless_get_tx_max_power(unsigned int role, u8 *max_power)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -356,6 +416,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_max_power);
 
 int platform_class_wireless_get_auth_value(unsigned int role, int *value)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -368,6 +429,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_auth_value);
 
 int platform_class_wireless_set_adapter_voltage(unsigned int role, int voltage)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -381,6 +443,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_adapter_voltage);
 
 int platform_class_wireless_get_tx_uuid(unsigned int role, u8 *uuid)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -393,6 +456,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_uuid);
 
 int platform_class_wireless_set_fod_params(unsigned int role, int value)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -406,6 +470,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_fod_params);
 int platform_class_wireless_get_rx_fastcharge_status(unsigned int role,
 						     u8 *fc_flag)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -422,6 +487,7 @@ int platform_class_wireless_receive_transparent_data(unsigned int role,
 						     u8 *rcv_value,
 						     int buff_len, int *rcv_len)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -437,6 +503,7 @@ EXPORT_SYMBOL(platform_class_wireless_receive_transparent_data);
 int platform_class_wireless_send_transparent_data(unsigned int role,
 						  u8 *send_data, u8 length)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -450,6 +517,7 @@ EXPORT_SYMBOL(platform_class_wireless_send_transparent_data);
 
 int platform_class_wireless_get_ss_voltage(unsigned int role, int *ss_voltage)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -462,6 +530,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_ss_voltage);
 
 int platform_class_wireless_do_renego(unsigned int role, u8 max_power)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -475,6 +544,7 @@ EXPORT_SYMBOL(platform_class_wireless_do_renego);
 int platform_class_wireless_set_parallel_charge(unsigned int role,
 						bool parallel)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -488,6 +558,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_parallel_charge);
 
 int platform_class_wireless_get_vout_setted(unsigned int role, int *vout_setted)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -502,6 +573,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_vout_setted);
 int platform_class_wireless_get_poweroff_err_code(unsigned int role,
 						  u8 *err_code)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -515,6 +587,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_poweroff_err_code);
 
 int platform_class_wireless_get_rx_err_code(unsigned int role, u8 *err_code)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -527,6 +600,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_rx_err_code);
 
 int platform_class_wireless_get_tx_err_code(unsigned int role, u8 *err_code)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -540,6 +614,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_err_code);
 int platform_class_wireless_get_project_vendor(unsigned int role,
 					       int *project_vendor)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -553,6 +628,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_project_vendor);
 
 int platform_class_wireless_check_i2c_is_ok(unsigned int role)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -565,6 +641,7 @@ EXPORT_SYMBOL(platform_class_wireless_check_i2c_is_ok);
 
 int platform_class_wireless_enable_rev_fod(unsigned int role, bool enable)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -577,6 +654,7 @@ EXPORT_SYMBOL(platform_class_wireless_enable_rev_fod);
 
 int platform_class_wireless_send_tx_q_value(unsigned int role, u8 value)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -589,6 +667,7 @@ EXPORT_SYMBOL(platform_class_wireless_send_tx_q_value);
 
 int platform_class_wireless_set_tx_fan_speed(unsigned int role, int value)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -601,6 +680,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_tx_fan_speed);
 
 int platform_class_wireless_get_tx_fan_speed(unsigned int role, int *value)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -613,6 +693,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_fan_speed);
 
 int platform_class_wireless_set_rx_offset(unsigned int role, int rx_offset)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -625,6 +706,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_rx_offset);
 
 int platform_class_wireless_get_rx_offset(unsigned int role, int *rx_offset)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -638,6 +720,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_rx_offset);
 int platform_class_wireless_set_rx_sleep_mode(unsigned int role,
 					      int sleep_for_dam)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -651,6 +734,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_rx_sleep_mode);
 
 int platform_class_wireless_download_fw_from_bin(unsigned int role)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -663,6 +747,7 @@ EXPORT_SYMBOL(platform_class_wireless_download_fw_from_bin);
 
 int platform_class_wireless_erase_fw(unsigned int role)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -676,6 +761,7 @@ EXPORT_SYMBOL(platform_class_wireless_erase_fw);
 int platform_class_wireless_get_fw_version_check(unsigned int role,
 						 u8 *check_result)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -689,6 +775,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_fw_version_check);
 
 int platform_class_wireless_download_fw(unsigned int role)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -701,6 +788,7 @@ EXPORT_SYMBOL(platform_class_wireless_download_fw);
 
 int platform_class_wireless_set_confirm_data(unsigned int role, u8 confirm_data)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -715,6 +803,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_confirm_data);
 int platform_class_wireless_receive_test_cmd(unsigned int role, u8 *rev_data,
 					     int *length)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -728,6 +817,7 @@ EXPORT_SYMBOL(platform_class_wireless_receive_test_cmd);
 
 int platform_class_wireless_process_factory_cmd(unsigned int role, u8 cmd)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -741,6 +831,7 @@ EXPORT_SYMBOL(platform_class_wireless_process_factory_cmd);
 int platform_class_wireless_get_hall_gpio_status(unsigned int role,
 						 bool *status)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -755,6 +846,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_hall_gpio_status);
 int platform_class_wireless_get_magnetic_case_flag(unsigned int role,
 						   bool *status)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -770,6 +862,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_magnetic_case_flag);
 int platform_class_wireless_check_firmware_state(unsigned int role,
 						 bool *update)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -784,6 +877,7 @@ EXPORT_SYMBOL(platform_class_wireless_check_firmware_state);
 int platform_class_wireless_set_debug_fod(unsigned int role, int *args,
 					  int count)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -797,6 +891,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_debug_fod);
 int platform_class_wireless_get_debug_fod_type(unsigned int role,
 					       WLS_DEBUG_SET_FOD_TYPE *type)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -809,6 +904,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_debug_fod_type);
 
 int platform_class_wireless_set_debug_fod_params(unsigned int role)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -821,6 +917,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_debug_fod_params);
 
 int platform_class_wireless_enable_vsys_ctrl(unsigned int role, bool enable)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -833,6 +930,7 @@ EXPORT_SYMBOL(platform_class_wireless_enable_vsys_ctrl);
 
 int platform_class_wireless_get_trx_isense(unsigned int role, int *isense)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -845,6 +943,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_trx_isense);
 
 int platform_class_wireless_get_trx_vrect(unsigned int role, int *vrect)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -857,6 +956,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_trx_vrect);
 
 int platform_class_wireless_get_phone_case_category(unsigned int role, int *category)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data = platform_wireless_class_get_ic_ops(role);
 
 	if (platform_wireless_ops_invalid(temp_data, wls_get_phone_case_category))
@@ -868,6 +968,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_phone_case_category);
 
 int platform_class_wireless_set_phone_case_category(unsigned int role, int category)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data = platform_wireless_class_get_ic_ops(role);
 
 	if (platform_wireless_ops_invalid(temp_data, wls_set_phone_case_category))
@@ -879,6 +980,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_phone_case_category);
 
 int platform_class_wireless_switch_bridge(unsigned int role, bool full)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -891,6 +993,7 @@ EXPORT_SYMBOL(platform_class_wireless_switch_bridge);
 
 int platform_class_wireless_get_pen_hall3(unsigned int role, int *val)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -903,6 +1006,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_hall3);
 
 int platform_class_wireless_get_pen_hall3_s(unsigned int role, int *val)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -915,6 +1019,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_hall3_s);
 
 int platform_class_wireless_get_pen_hall4(unsigned int role, int *val)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -927,6 +1032,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_hall4);
 
 int platform_class_wireless_get_pen_hall4_s(unsigned int role, int *val)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -939,6 +1045,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_hall4_s);
 
 int platform_class_wireless_get_pen_hall_ppe_n(unsigned int role, int *val)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -951,6 +1058,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_hall_ppe_n);
 
 int platform_class_wireless_get_pen_hall_ppe_s(unsigned int role, int *val)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -963,6 +1071,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_hall_ppe_s);
 
 int platform_class_wireless_get_pen_full_flag(unsigned int role, bool *flag)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -975,6 +1084,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_full_flag);
 
 int platform_class_wireless_get_pen_place_err(unsigned int role, int *err)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -987,6 +1097,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_place_err);
 
 int platform_class_wireless_set_pen_place_err(unsigned int role, int err)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -999,6 +1110,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_pen_place_err);
 
 int platform_class_wireless_get_pen_mac(unsigned int role, u8 *mac)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1011,6 +1123,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_mac);
 
 int platform_class_wireless_get_pen_soc(unsigned int role, int *soc)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1023,6 +1136,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_pen_soc);
 
 int platform_class_wireless_get_reverse_chg_en(unsigned int role, bool *en)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1035,6 +1149,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_reverse_chg_en);
 
 int platform_class_wireless_set_hboost_enable(unsigned int role, bool en)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1047,6 +1162,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_hboost_enable);
 
 int platform_class_wireless_set_charge_type(unsigned int role, int type)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1059,6 +1175,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_charge_type);
 
 int platform_class_wireless_set_external_boost_enable(unsigned int role, bool en)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1071,6 +1188,7 @@ EXPORT_SYMBOL(platform_class_wireless_set_external_boost_enable);
 
 int platform_class_wireless_get_tx_iout(unsigned int role, int *iout)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1083,6 +1201,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_iout);
 
 int platform_class_wireless_get_tx_vout(unsigned int role, int *vout)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 
@@ -1095,6 +1214,7 @@ EXPORT_SYMBOL(platform_class_wireless_get_tx_vout);
 
 int platform_class_wireless_get_rx_brg_status(unsigned int role, int *status)
 {
+	guard(srcu)(&wireless_ops_srcu);
 	struct platform_wireless_class_ops_data *temp_data =
 		platform_wireless_class_get_ic_ops(role);
 

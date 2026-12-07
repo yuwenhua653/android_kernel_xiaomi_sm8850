@@ -327,6 +327,19 @@ int mhi_alloc_bhie_table(struct mhi_controller *mhi_cntrl,
 void mhi_free_bhie_table(struct mhi_controller *mhi_cntrl,
 			 struct image_info *image_info);
 
+/* Check the actual DMA address, not the CPU physical address. TME devices
+ * use their advertised inclusive control/data aperture for every boot ring.
+ */
+static inline bool mhi_boot_dma_in_window(struct mhi_controller *mhi_cntrl,
+					 dma_addr_t addr, size_t size)
+{
+	if (!mhi_cntrl->tme_supported_image)
+		return true;
+	return size && addr >= mhi_cntrl->iova_start &&
+		addr <= mhi_cntrl->iova_stop &&
+		size - 1 <= mhi_cntrl->iova_stop - addr;
+}
+
 /* Power management APIs */
 enum mhi_pm_state __must_check mhi_tryset_pm_state(
 					struct mhi_controller *mhi_cntrl,
