@@ -17,6 +17,43 @@ def run(args, **kw):
 def value(ko, key):
     return subprocess.check_output(["modinfo", "-F", key, ko], text=True).strip()
 
+def module_crcs(module, option):
+    result = subprocess.run(["modprobe", option, module], capture_output=True,
+                            text=True, env={**os.environ, "LC_ALL": "C"})
+    # kmod reports ENODATA for valid modules that export no symbols.
+    if option == "--show-exports" and result.returncode == 1 and "No data available" in result.stderr:
+        return {}
+    result.check_returncode()
+    return {symbol: crc for crc, symbol in
+            (row.split() for row in result.stdout.splitlines())}
+
+def check_signed_module_crcs(symvers, modules, ordered):
+    """Resolve each import against vmlinux or an earlier ELF in the release image."""
+    providers = {}
+    for row in symvers.read_text().splitlines():
+        crc, symbol, provider, *_ = row.split()
+        if provider == "vmlinux":
+            providers[symbol] = (crc, provider)
+
+    checked = 0
+    for name in ordered:
+        module = modules / (name + ".ko")
+        errors = []
+        for symbol, expected in module_crcs(module, "--show-modversions").items():
+            provider = providers.get(symbol)
+            if provider is None:
+                errors.append(f"{symbol}: missing provider")
+            elif expected != provider[0]:
+                errors.append(f"{symbol}: expects {expected}, {provider[1]} exports {provider[0]}")
+            checked += 1
+        if errors:
+            raise ValueError(f"{module.name}: " + ", ".join(errors))
+        for symbol, crc in module_crcs(module, "--show-exports").items():
+            if symbol in providers:
+                raise ValueError(f"{module.name}: duplicate export {symbol} from {providers[symbol][1]}")
+            providers[symbol] = (crc, name)
+    print(f"PASS {checked} symbol versions against vmlinux and the packaged module providers")
+
 def check_ipa_dump_caller(module):
     # Check the arguments' caller as well as the code exercised by the fixture.
     # The old caller dereferenced its optional log handle before entering the helper.
@@ -72,6 +109,8 @@ def main():
         visiting.remove(name)
         ordered.append(name)
     for name in wanted: visit(name)
+    if a.signed_dir:
+        check_signed_module_crcs(a.out / "Module.symvers", a.signed_dir, ordered)
     check_pcie = bool(a.fixtures and "pci_msm_drv" in ordered)
     check_camera_routes = "camera" in ordered or "cambistmclkcc_canoe" in ordered
     if "camera" in ordered and not a.fixtures:

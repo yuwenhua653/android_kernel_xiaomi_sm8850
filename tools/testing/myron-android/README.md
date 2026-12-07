@@ -1,5 +1,24 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v40 signed A-slot images
+
+The default image pairs the #40 kernel with the 92-entry v38 desktop load
+list. It preserves the v38 configuration files and the complete ELF contents
+of 89 modules before signing. The three replaced drivers are `mhi`,
+`cnss2` and `qrtr_mhi`. With only the first two replaced, the original
+`qrtr_mhi` disagreed with the new MHI provider on eight symbol versions and
+the guest rejected it. The signed-image check in `tests/test_vm.py` resolves
+imports against the kernel and the preceding module files from the package.
+
+For each image, an ARM64 guest booted the kernel extracted from `boot.img`
+and mounted the shipped EROFS. The default image loaded all 92 modules in
+order and again in concurrent groups of up to six, with 8,552 symbol versions
+verified. The separate 95-module hardware image passed both load tests with
+8,677 symbol versions verified. The hardware image contains the camera power
+and component binding fixes and the Bluetooth audio interface configuration.
+Handset cold boot, wireless connectivity, camera preview and physical
+audio remain to be confirmed for these images.
+
 ## Myron hardware status after v39
 
 The v38 combination reached the Android desktop on the P11U handset. The v39
