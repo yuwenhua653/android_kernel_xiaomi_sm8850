@@ -9,6 +9,25 @@ import zlib
 
 from check_boards import nodes, strings
 
+HYPEROS3_ROM = "OS3.0.306.0.WPMCNXM"
+HYPEROS4_ROM = "OS4.0.0.15.XPMCNXM"
+BLUETOOTH_HASHES = {
+    HYPEROS3_ROM: (
+        "2f28686d911ff182a77a6ea4aee80b44ba6bd2268a37582752c1eae54015956f",
+        "bfe4c93c0361d52aaeac56f092eaaa04637ecd2014ae0107a40960923dd72ab9",
+    ),
+    HYPEROS4_ROM: (
+        "11f144d5bd80f8f61efaefbef6331faded0b97b7ffe1e2a5f529e07797af56b6",
+        "39be94062b4264585d66800df10716176d621f223ab90f0b1256b6415222c497",
+    ),
+}
+HYPEROS3_WIFI_IPA = {
+    "peach/amss20.bin": "bb3808a7ea5772f3c04dfb186ad96af84dde4e0cc59516360681fc569f399506",
+    "peach/bd_p11u.elf": "9d36057aac5be23d57bad28dd5117ad6a2da1501b3553139f2103c000744e44d",
+    "fw_ipa_gsi_5.5_p.elf": "8171956adc41222da2500e35afd6d567fac9edeac175d516e572f0ec6c57622b",
+}
+
+
 def cells(b):
     return struct.unpack(f">{len(b) // 4}I", b)
 
@@ -307,7 +326,7 @@ def mdt(directory, name, region):
             assert (directory/f"{name[:-3]}b{i:02d}").stat().st_size == a[4], (name,i,"split size")
     print(f"PASS {name} metadata and {len(loads)} load segments inside the board carveout")
 
-def runtime(dirs, tfa, rmt_storage, pm_service, options):
+def runtime(tfa, rmt_storage, pm_service, options):
     b=tfa.read_bytes()
     assert b[:6] == b"PM3_01" and struct.unpack_from("<II", b,6) == (len(b), zlib.crc32(b[14:]))
     count, profiles=struct.unpack_from("<HH", b,40)
@@ -318,26 +337,31 @@ def runtime(dirs, tfa, rmt_storage, pm_service, options):
     rmt = rmt_storage.read_bytes()
     assert all(s in rmt for s in (b"/sys/class/uio/uio%u/name",b"rmtfs\x00",b"/dev/uio%u",b"maps/map0/addr",b"maps/map0/size"))
     assert b"/dev/remoteproc" in pm_service.read_bytes() and b"start\x00" in pm_service.read_bytes()
-    for name in ("peach/amss20.bin", "peach/bd_p11u.elf", "fw_ipa_gsi_5.5_p.elf"):
-        assert (dirs/name).stat().st_size > 4096, name
-    print("PASS P11U board data, Peach firmware, IPA 5.5 firmware, TFA container and userspace interfaces")
+    print("PASS TFA container and rmtfs/modem userspace interfaces")
 
-def bluetooth_firmware(directory):
+
+def radio_firmware(directory, rom):
+    for name, expected in HYPEROS3_WIFI_IPA.items():
+        path = directory / name
+        assert path.stat().st_size > 4096, name
+        if rom == HYPEROS3_ROM:
+            with path.open("rb") as f:
+                assert hashlib.file_digest(f, "sha256").hexdigest() == expected, name + ": stock file mismatch"
+    print(f"PASS P11U board data, Peach and IPA 5.5 firmware ({rom})")
+
+
+def bluetooth_firmware(directory, rom=HYPEROS4_ROM):
     # POCO F8 Ultra and K90 Pro Max use Brahma WCN7860 with the b3e board NVM.
-    # These hashes identify our OS4.0.0.15.XPMCNXM test inputs.
-    files = {
-        "brhbtfw20.tlv": (1, "11f144d5bd80f8f61efaefbef6331faded0b97b7ffe1e2a5f529e07797af56b6"),
-        "brhbtnv20.b3e": (2, "39be94062b4264585d66800df10716176d621f223ab90f0b1256b6415222c497"),
-    }
-    for name, (expected_type, digest) in files.items():
+    files = ("brhbtfw20.tlv", "brhbtnv20.b3e")
+    for expected_type, (name, digest) in enumerate(zip(files, BLUETOOTH_HASHES[rom]), 1):
         data = (directory / name).read_bytes()
         assert hashlib.sha256(data).hexdigest() == digest, name + ": stock file mismatch"
         header, = struct.unpack_from("<I", data)
         assert header & 255 == expected_type and header >> 8 == len(data) - 4, name
         if expected_type == 1:
             total, patch = struct.unpack_from("<II", data, 4)
-            product, rom = struct.unpack_from("<HH", data, 16)
-            assert 0 < patch <= total <= len(data) - 4 and (product, rom) == (0x21, 0x200)
+            product, rom_version = struct.unpack_from("<HH", data, 16)
+            assert 0 < patch <= total <= len(data) - 4 and (product, rom_version) == (0x21, 0x200)
         else:
             tags = {}
             offset = 4
@@ -348,7 +372,7 @@ def bluetooth_firmware(directory):
                 tags[tag] = data[offset:offset + size]
                 offset += size
             assert tags[1].startswith(b"BTFW.BRAHMA.2.0.") and {2, 17, 27} <= tags.keys()
-            print(f"PASS WCN7860 stock Bluetooth patch and b3e NVM, {len(tags)} tags")
+            print(f"PASS WCN7860 stock Bluetooth patch and b3e NVM ({rom}, {len(tags)} tags)")
 
 
 def main():
@@ -361,7 +385,12 @@ def main():
     for opt in ("tfa","rmt-storage","pm-service","options"):
         parser.add_argument("--"+opt,type=Path)
     parser.add_argument("--bluetooth", type=Path, help="image directory from the stock Bluetooth partition")
+    parser.add_argument("--firmware-rom", choices=BLUETOOTH_HASHES, default=HYPEROS4_ROM,
+                        help="Stock firmware source, independent of the locally built vendor_dlkm")
     a=parser.parse_args()
+    runtime_paths = (a.tfa, a.rmt_storage, a.pm_service, a.options)
+    if any(runtime_paths) and not all(runtime_paths):
+        parser.error("--tfa, --rmt-storage, --pm-service and --options must be supplied together")
     known=json.loads(a.known.read_text())["boards"]
     resources=[]
     roots=[]
@@ -377,11 +406,13 @@ def main():
     print("PASS WCN SoundWire master and slave, QUP2 DMA streams, both camera I2C controllers and their four clients, and three camera flash handles to PMH0101 channel 1 (500 mA) on all eight boards")
     print("PASS four Canoe and four CanoeP roots, separate QUP4 touch and SC96281 SEs/DMA masks, the selected ASoC codecs and four SSR providers")
     if a.bluetooth:
-        bluetooth_firmware(a.bluetooth)
+        bluetooth_firmware(a.bluetooth, a.firmware_rom)
     if a.firmware:
         for name in resources[0]:
             for region in sorted({board_regions[name] for board_regions in resources}):
                 mdt(a.firmware, name, region)
-        runtime(a.firmware,a.tfa,a.rmt_storage,a.pm_service,a.options)
+        radio_firmware(a.firmware, a.firmware_rom)
+    if all(runtime_paths):
+        runtime(*runtime_paths)
 if __name__ == "__main__":
     main()

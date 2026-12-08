@@ -104,9 +104,12 @@ if __name__ == "__main__":
           ["mca_strategy_jeita_publish", "mca_strategy_jeita_ready"]))
     pmic = native / "mca_qcom_subpmic_proxy/mca_qcom_subpmic_proxy.c"
     pmic_constants = "\n".join("#define " + name + " " + value for name, value in
-        re.findall(r"(SUBPMIC_PROP_(?:USB_ONLINE|ENABLE_CHARGING))\s*=\s*(0x[0-9a-fA-F]+)", pmic.read_text()))
+        re.findall(r"(SUBPMIC_PROP_(?:USB_ONLINE|ENABLE_CHARGING|CP_STATE|OTG_CFG|CID_CFG|EU_MODEL))\s*=\s*(0x[0-9a-fA-F]+)",
+                   pmic.read_text()))
     check("subpmic_gate", pmic, ["qcom_subpmic_read_usb_online", "qcom_subpmic_session_valid",
-          "qcom_subpmic_enable_charging"], types=pmic_constants)
+          "qcom_subpmic_write_stop_locked", "qcom_subpmic_schedule_stop_retry",
+          "qcom_subpmic_retry_stop", "qcom_subpmic_enable_charging",
+          "qcom_subpmic_sync_cfg_work"], types=pmic_constants)
     connector = a.kernel / "drivers/power/supply/mca/mca_hardware_monitor/mca_connector_antiburn.c"
     connector_constants = "\n".join(re.findall(
         r"^#define (?:CONNECTOR_ANTIBURN_WORK_INTERVAL_(?:NORMAL|FAST)|NTC_SCALE_TEMP)\s+\d+[^\n]*",

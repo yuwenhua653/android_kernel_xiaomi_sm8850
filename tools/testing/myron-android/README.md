@@ -1,5 +1,73 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v46 firmware and kernel pairing (2026-12-08)
+
+The target uses firmware extracted from `OS3.0.306.0.WPMCNXM` and a ROM-built
+6.12 OSS `vendor_dlkm`. Use the ROM's module inventory and load rules as
+porting inputs, then build the loadable modules and the boot kernel from the
+same 6.18 build. Keep the ROM-generated partition properties. The OEM OTA
+contains 419 6.12 modules in its vendor ramdisk and 206 in `system_dlkm`.
+Check those locations in the actual candidate as well as `vendor_dlkm`.
+
+* The native PMIC proxy now retains an unacknowledged stop request across
+  link loss. The next live session must acknowledge it before configuration
+  is published as ready. The retry tests cover a lost reply, another link
+  reset during acknowledgement and an enable request while stop is pending.
+  The ARM64 object and 61 host driver checks pass. Native MCA still requires
+  charging and protection qualification on the handset.
+* The `OS3.0.306.0.WPMCNXM` checks pin the BT patch and b3e NVM, Peach P11U
+  board data and IPA 5.5 firmware to the verified OTA inputs. All six ADSP,
+  CDSP and modem MDT entry points fit the retained 6.18 support trees and
+  pass the split-firmware loader test with a mock secure monitor. The stock
+  TFA container at `/odm/firmware/tfa98xx.cnt` has three amplifiers and ten
+  profiles. Ten registrations in `/vendor/etc/audio/vendor_audio_interfaces.xml`
+  resolve to ARM64 exports in the accompanying vendor libraries. The stock
+  ADSP sensor services, sub-HALs and SoC 660 calibration files also pass.
+* Stock `nicmd.rc` requests `rmnet_shs`, `rmnet_perf` and `rmnet_offload`
+  through property triggers. Rebuild these three on-demand modules with the
+  existing 6.18 RMNET core. The port updates IPv4/IPv6 socket lookup, hrtimer
+  setup, and SHS receive callback and frequency-work teardown. SHS leaves
+  shared network backlog reclamation to the kernel. The changed composite
+  ARM64 objects build with warnings treated as errors. Keep the three modules
+  indexed in `modules.dep` and let the ROM's triggers load them.
+* The release check resolves import CRCs against the same build's vmlinux
+  and the packaged provider order. Its additional module roots reject the
+  original 6.12 vendor ramdisk and `system_dlkm` modules in a 6.18 candidate.
+  `--audio-profile vendor` accepts the ROM-generated properties and checks
+  that the Image has no desktop HAL binds. Build this candidate with
+  `MYRON_DESKTOP_TEST=n`. The original QEMU profiles remain available.
+
+Check the retained support trees against the new firmware input set. Set
+`SUPPORT` to the retained support validation directory and `STOCK` to the
+verified OTA extraction. The combined firmware directory includes files
+from `modem` and `modemfirmware`.
+
+```sh
+d=tools/testing/myron-android/tests
+python3 "$d/check_hardware.py" "$MERGED_BOARDS" --known "$SUPPORT/charge-boards.json" \
+    --firmware-rom OS3.0.306.0.WPMCNXM --firmware "$FIRMWARE" --bluetooth "$BT_FIRMWARE" \
+    --tfa "$STOCK/odm/firmware/tfa98xx.cnt" --rmt-storage "$STOCK/vendor/bin/rmt_storage" \
+    --pm-service "$STOCK/vendor/bin/pm-service" --options "$CANDIDATE/lib/modules/modules.options"
+python3 "$d/check_audio_interfaces.py" --native \
+    "$STOCK/vendor/etc/audio/vendor_audio_interfaces.xml" "$STOCK/vendor/lib64"
+python3 "$d/check_hardware_release.py" --out "$KERNEL_BUILD" --image "$CANDIDATE_IMAGE" \
+    --signed-dir "$CANDIDATE/lib/modules" --properties "$CANDIDATE/etc/build.prop" \
+    --audio-profile vendor --additional-module-root "$VENDOR_RAMDISK" \
+    --additional-module-root "$SYSTEM_DLKM" \
+    --on-demand rmnet_shs --on-demand rmnet_perf --on-demand rmnet_offload
+```
+
+Pass the on-demand options when the target vendor retains the `nicmd.rc`
+rules. The release check includes those modules in the symbol graph after
+their boot-loaded providers. They require a load and unload test in the
+same-build guest before a handset trial.
+
+The OTA's unmodified DTBs use `qcom,qsmmu-v500` for the application SMMU.
+Two of its CanoeP bases lack external symbols needed by the single stock
+overlay. The retained merged 6.18 support set is separately checked against
+its eight hashes. A new partition set still needs same-build image and
+module qualification and the target ROM's actual HAL configuration.
+
 ## v45 board/provider completion checkpoint (2026-12-07)
 
 This checkpoint preserves the v40 desktop kernel configuration and the

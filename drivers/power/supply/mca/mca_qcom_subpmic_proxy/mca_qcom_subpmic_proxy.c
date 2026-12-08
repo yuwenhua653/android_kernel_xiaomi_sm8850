@@ -139,6 +139,7 @@ struct qcom_subpmic {
 	bool stopping;
 	bool online_valid;
 	bool cfg_ready;
+	bool pmic_stop_pending; /* control_lock */
 	u32 link_epoch;
 	unsigned int cfg_retries;
 
@@ -210,19 +211,59 @@ static bool qcom_subpmic_session_valid(struct qcom_subpmic *sc, u32 epoch)
 		READ_ONCE(sc->link_epoch) == epoch && mca_adsp_glink_is_up();
 }
 
+/* Stop is allowed even while the normal enable gates are closed. A reply
+ * across a link restart cannot establish the current PMIC's state.
+ */
+static int qcom_subpmic_write_stop_locked(struct qcom_subpmic *sc)
+{
+	u32 epoch = READ_ONCE(sc->link_epoch);
+	u8 disable = 0;
+	int ret;
+
+	lockdep_assert_held(&sc->control_lock);
+	ret = mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING,
+					&disable, sizeof(disable));
+	if (!ret && (epoch != READ_ONCE(sc->link_epoch) ||
+	    !mca_adsp_glink_is_up()))
+		ret = -ENOTCONN;
+	sc->pmic_stop_pending = ret != 0;
+	return ret;
+}
+
+static void qcom_subpmic_schedule_stop_retry(struct qcom_subpmic *sc)
+{
+	guard(mutex)(&sc->state_lock);
+	if (sc->stopping)
+		return;
+	sc->cfg_ready = false;
+	if (qcom_subpmic_session_valid(sc, sc->link_epoch)) {
+		sc->cfg_retries = 0;
+		mod_delayed_work(sc->workqueue, &sc->sync_cfg_work,
+				 msecs_to_jiffies(250));
+	}
+}
+
+static int qcom_subpmic_retry_stop(struct qcom_subpmic *sc, u32 epoch)
+{
+	guard(mutex)(&sc->control_lock);
+	if (!qcom_subpmic_session_valid(sc, epoch))
+		return -ENOTCONN;
+	if (!sc->pmic_stop_pending)
+		return 0;
+	return qcom_subpmic_write_stop_locked(sc);
+}
+
+static int qcom_subpmic_enable_charging(void *data, bool en);
+
 static void qcom_subpmic_stop_charge(struct qcom_subpmic *sc)
 {
-	u8 disable = 0;
 	int ret;
 
 	/* No sensor or link-readiness precondition on a stop. */
 	ret = platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
 	if (ret)
 		mca_log_err("CP stop not acknowledged: %d\n", ret);
-	mutex_lock(&sc->control_lock);
-	ret = mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING,
-					&disable, sizeof(disable));
-	mutex_unlock(&sc->control_lock);
+	ret = qcom_subpmic_enable_charging(sc, false);
 	if (ret)
 		mca_log_err("PMIC stop not acknowledged: %d\n", ret);
 }
@@ -605,37 +646,41 @@ static int qcom_subpmic_set_charge_current(void *data, int ma)
 static int qcom_subpmic_enable_charging(void *data, bool en)
 {
 	struct qcom_subpmic *sc = data;
-	u8 val = en;
+	u8 enable = 1;
 	u32 epoch;
 	int ret, online;
 
 	if (!sc)
 		return -EINVAL;
 	guard(mutex)(&sc->control_lock);
-	epoch = READ_ONCE(sc->link_epoch);
-	if (en) {
-		/* This native qualification profile is wired-only. Do not
-		 * enable on a cached cable state or a partially synced PMIC. */
-		if (!READ_ONCE(sc->init_ok) || !READ_ONCE(sc->cfg_ready) ||
-		    !qcom_subpmic_session_valid(sc, epoch))
-			return -EAGAIN;
-		ret = mca_charge_allow_enable();
+	if (!en) {
+		ret = qcom_subpmic_write_stop_locked(sc);
 		if (ret)
-			return ret;
-		ret = qcom_subpmic_read_usb_online(&online);
-		if (ret || !online)
-			return ret ? ret : -ENOTCONN;
-		if (!qcom_subpmic_session_valid(sc, epoch))
-			return -ENOTCONN;
+			qcom_subpmic_schedule_stop_retry(sc);
+		return ret;
 	}
-	ret = mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
-					sizeof(val));
-	if (en && (ret || !qcom_subpmic_session_valid(sc, epoch))) {
+
+	epoch = READ_ONCE(sc->link_epoch);
+	if (sc->pmic_stop_pending || !READ_ONCE(sc->init_ok) ||
+	    !READ_ONCE(sc->cfg_ready) || !qcom_subpmic_session_valid(sc, epoch))
+		return -EAGAIN;
+	ret = mca_charge_allow_enable();
+	if (ret)
+		return ret;
+	ret = qcom_subpmic_read_usb_online(&online);
+	if (ret || !online)
+		return ret ? ret : -ENOTCONN;
+	if (!qcom_subpmic_session_valid(sc, epoch))
+		return -ENOTCONN;
+
+	ret = mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &enable,
+					sizeof(enable));
+	if (ret || !qcom_subpmic_session_valid(sc, epoch)) {
 		/* A lost enable reply does not establish whether it took effect. */
-		val = 0;
-		if (mca_adsp_glink_write_prop(SUBPMIC_PROP_ENABLE_CHARGING, &val,
-					     sizeof(val)))
+		if (qcom_subpmic_write_stop_locked(sc)) {
 			mca_log_err("failed to acknowledge rollback of charge enable\n");
+			qcom_subpmic_schedule_stop_retry(sc);
+		}
 		if (!ret)
 			ret = -ENOTCONN;
 	}
@@ -978,6 +1023,9 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 
 	if (!qcom_subpmic_session_valid(sc, epoch))
 		return;
+	rc = qcom_subpmic_retry_stop(sc, epoch);
+	if (rc || !qcom_subpmic_session_valid(sc, epoch))
+		goto retry;
 	rc = platform_class_cp_get_present(0, &cp_present);
 	if (rc)
 		goto retry;
@@ -999,13 +1047,15 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 		if (rc)
 			goto retry;
 	}
+	mutex_lock(&sc->control_lock);
 	mutex_lock(&sc->state_lock);
-	if (qcom_subpmic_session_valid(sc, epoch)) {
+	if (qcom_subpmic_session_valid(sc, epoch) && !sc->pmic_stop_pending) {
 		notify_ready = !sc->cfg_ready && sc->init_ok;
 		sc->cfg_ready = true;
 		sc->cfg_retries = 0;
 	}
 	mutex_unlock(&sc->state_lock);
+	mutex_unlock(&sc->control_lock);
 	if (notify_ready && qcom_subpmic_session_valid(sc, epoch))
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
 				       MCA_EVENT_PMIC_INIT_DONE, NULL);

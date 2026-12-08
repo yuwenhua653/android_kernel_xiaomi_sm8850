@@ -17,7 +17,7 @@ export ARCH=arm64 LLVM=1 LOCALVERSION=
 jobs=${JOBS:-4}
 fragment=$kernel/arch/arm64/configs/vendor/myron_6_18_hardware.config
 "$kernel/scripts/kconfig/merge_config.sh" -m -O "$out" "$here/source/baseline.config" "$fragment"
-args=(--no-print-directory -C "$kernel" O="$out" -j"$jobs" MYRON_DESKTOP_TEST=y)
+args=(--no-print-directory -C "$kernel" O="$out" -j"$jobs" MYRON_DESKTOP_TEST="${MYRON_DESKTOP_TEST:-y}")
 make "${args[@]}" olddefconfig
 make "${args[@]}" Image modules
 python3 "$here/tests/check_config.py" "$here/source/baseline.config" "$fragment" "$out"

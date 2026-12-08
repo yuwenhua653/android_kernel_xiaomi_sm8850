@@ -30,6 +30,10 @@ network_module() {
 network_module datarmnet-ext/mem "" modules
 network_module dataipa "$ext/datarmnet-ext/mem/Module.symvers" gsim.ko ipam.ko
 network_module datarmnet "$ext/datarmnet-ext/mem/Module.symvers $ext/dataipa/Module.symvers" rmnet_ctl.ko rmnet_core.ko
+for driver in shs perf offload; do
+    network_module "datarmnet-ext/$driver" "$ext/datarmnet/Module.symvers" \
+        RMNET_CORE_INC_DIR="$modules/qcom/opensource/datarmnet/core" modules
+done
 network_module data-kernel/drivers/smem-mailbox "" modules
 network_module wlan/platform "$ext/data-kernel/drivers/smem-mailbox/Module.symvers" modules
 network_module wlan/qcacld-3.0 "$ext/wlan/platform/Module.symvers $ext/dataipa/Module.symvers" modules

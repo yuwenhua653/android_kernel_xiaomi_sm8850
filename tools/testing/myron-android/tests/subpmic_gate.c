@@ -3,17 +3,58 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <errno.h>
+#include <stddef.h>
 #include <stdio.h>
 typedef uint8_t u8;
 typedef uint32_t u32;
 #define READ_ONCE(x) (x)
 #define guard(x) (void)
-struct qcom_subpmic { bool stopping,cfg_ready; int init_ok,glink_down,control_lock; u32 link_epoch; };
+#define lockdep_assert_held(lock) ((void)(lock))
+#define msecs_to_jiffies(ms) (ms)
+#define mutex_lock(lock) ((void)(lock))
+#define mutex_unlock(lock) ((void)(lock))
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define to_delayed_work(ptr) container_of(ptr, struct delayed_work, work)
+#define MCA_EVENT_TYPE_HW_INFO 1
+#define MCA_EVENT_PMIC_INIT_DONE 2
+struct work_struct { int reserved; };
+struct delayed_work { struct work_struct work; };
+struct qcom_subpmic {
+	bool stopping, cfg_ready, pmic_stop_pending, support_cid;
+	int init_ok, glink_down, control_lock, state_lock;
+	int otg_cfg, cid_gpio_int, eu_model;
+	struct delayed_work sync_cfg_work;
+	u32 link_epoch;
+	unsigned int cfg_retries;
+	void *workqueue;
+};
+static struct qcom_subpmic sc;
 static bool link=true;
-static int usb_online, read_error, guard_error, enable_error, writes, last_write;
+static bool restart_during_stop;
+static int usb_online, read_error, guard_error, enable_error, stop_error;
+static int writes, last_write, retry_work, cfg_writes, ready_events;
 /* DRIVER TYPES */
 static bool mca_adsp_glink_is_up(void) { return link; }
 static int mca_charge_allow_enable(void) { return guard_error; }
+static void mod_delayed_work(void *queue, struct delayed_work *work, int delay)
+{
+	assert(work == &sc.sync_cfg_work && delay == 250);
+	(void)queue;
+	retry_work++;
+}
+#define queue_delayed_work mod_delayed_work
+static int platform_class_cp_get_present(int index, bool *present)
+{
+	assert(index == 0 && !sc.pmic_stop_pending);
+	*present = true;
+	return 0;
+}
+static void mca_event_block_notify(int group, int event, void *data)
+{
+	assert(group == MCA_EVENT_TYPE_HW_INFO && event == MCA_EVENT_PMIC_INIT_DONE && !data);
+	assert(sc.cfg_ready && !sc.pmic_stop_pending);
+	ready_events++;
+}
 static int mca_adsp_glink_read_prop(int prop,void *p,size_t len)
 {
 	assert(prop==SUBPMIC_PROP_USB_ONLINE && len==sizeof(int));
@@ -23,17 +64,24 @@ static int mca_adsp_glink_read_prop(int prop,void *p,size_t len)
 }
 static int mca_adsp_glink_write_prop(int prop, void *p, size_t len)
 {
+	if (prop == SUBPMIC_PROP_CP_STATE || prop == SUBPMIC_PROP_OTG_CFG) {
+		assert(!sc.pmic_stop_pending);
+		cfg_writes++;
+		return 0;
+	}
 	assert(prop==SUBPMIC_PROP_ENABLE_CHARGING && len==1);
 	last_write=*(u8*)p;
 	writes++;
-	if(last_write && enable_error) return enable_error;
-	return 0;
+	if (last_write)
+		return enable_error;
+	if (restart_during_stop)
+		sc.link_epoch++;
+	return stop_error;
 }
 #define mca_log_err(...) ((void)0)
 /* DRIVER FUNCTIONS */
 int main(void)
 {
-	struct qcom_subpmic sc={0};
 	int v=99;
 	assert(qcom_subpmic_enable_charging(&sc,true)==-EAGAIN && !writes);
 	sc.init_ok=1; sc.cfg_ready=true;
@@ -48,7 +96,42 @@ int main(void)
 	guard_error=0;
 	enable_error=-ETIMEDOUT;
 	assert(qcom_subpmic_enable_charging(&sc,true)==-ETIMEDOUT && writes==2 && !last_write);
+	assert(!sc.pmic_stop_pending);
+
 	link=false;
-	assert(!qcom_subpmic_enable_charging(&sc,false) && writes==3 && !last_write);
-	puts("PASS sub-PMIC: genuine online state, readiness gates, uncertain enable rollback and unconditional stop");
+	stop_error=-ENOTCONN;
+	assert(qcom_subpmic_enable_charging(&sc,false)==-ENOTCONN && writes==3 && !last_write);
+	assert(sc.pmic_stop_pending && !sc.cfg_ready && !retry_work);
+	assert(qcom_subpmic_retry_stop(&sc,0)==-ENOTCONN && writes==3);
+
+	link=true;
+	sc.link_epoch=1;
+	sc.cfg_ready=true;
+	assert(qcom_subpmic_enable_charging(&sc,true)==-EAGAIN && writes==3);
+	assert(qcom_subpmic_retry_stop(&sc,0)==-ENOTCONN && writes==3);
+	stop_error=-ETIMEDOUT;
+	assert(qcom_subpmic_retry_stop(&sc,1)==-ETIMEDOUT && sc.pmic_stop_pending && writes==4);
+	stop_error=0;
+	restart_during_stop=true;
+	assert(qcom_subpmic_retry_stop(&sc,1)==-ENOTCONN && sc.pmic_stop_pending && writes==5);
+	restart_during_stop=false;
+	assert(!qcom_subpmic_retry_stop(&sc,2) && !sc.pmic_stop_pending && writes==6);
+	assert(!qcom_subpmic_retry_stop(&sc,2) && writes==6);
+
+	stop_error=-ETIMEDOUT;
+	sc.cfg_retries=15;
+	assert(qcom_subpmic_enable_charging(&sc,true)==-ETIMEDOUT && writes==8 && !last_write);
+	assert(sc.pmic_stop_pending && !sc.cfg_ready && retry_work==1 && !sc.cfg_retries);
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(sc.pmic_stop_pending && !sc.cfg_ready && writes==9 && retry_work==2);
+	assert(!cfg_writes && !ready_events);
+	stop_error=0;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(!sc.pmic_stop_pending && sc.cfg_ready && writes==10 && cfg_writes==2 && ready_events==1);
+	stop_error=-ETIMEDOUT;
+	sc.stopping=true;
+	assert(qcom_subpmic_enable_charging(&sc,false)==-ETIMEDOUT && writes==11 && retry_work==2);
+	stop_error=0;
+	assert(!qcom_subpmic_enable_charging(&sc,false) && writes==12 && !sc.pmic_stop_pending);
+	puts("PASS sub-PMIC: genuine cable state, stop retry across restart, conditional enable and unconditional stop");
 }

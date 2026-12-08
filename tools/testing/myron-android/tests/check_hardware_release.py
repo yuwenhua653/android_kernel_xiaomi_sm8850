@@ -6,6 +6,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from test_vm import check_signed_module_crcs, value as modinfo_field
+
 
 # Firmware transports, codec components and clock suppliers can be required
 # without generating an ELF dependency on the eventual consumer.
@@ -79,23 +81,50 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("out", "image", "signed-dir", "properties"):
         parser.add_argument("--" + name, type=Path, required=True)
-    parser.add_argument("--audio-profile", choices=("native", "desktop", "bluetooth"), default="native")
+    parser.add_argument("--audio-profile", choices=("native", "desktop", "bluetooth", "vendor"), default="native",
+                        help="Use vendor for ROM-built properties and unmodified vendor HAL configurations")
+    parser.add_argument("--additional-module-root", action="append", type=Path, default=[],
+                        help="Extracted vendor ramdisk or system_dlkm directory used by this boot")
+    parser.add_argument("--on-demand", action="append", default=[], choices=("rmnet_shs", "rmnet_perf", "rmnet_offload"),
+                        help="Module installed for Android init to request outside modules.load")
     args = parser.parse_args()
     out, modules = args.out, args.signed_dir
     errors = []
     if digest(args.image) != digest(out / "arch/arm64/boot/Image"):
         errors.append("Image does not match the build supplying the kernel metadata")
+    image = args.image.read_bytes()
     release = (out / "include/config/kernel.release").read_text().strip()
+    for root in args.additional_module_root:
+        if not root.is_dir():
+            errors.append(f"missing module root {root}")
+            continue
+        for module in sorted(root.rglob("*.ko*")):
+            if not module.is_file() or not module.name.endswith((".ko", ".ko.gz", ".ko.xz", ".ko.zst")):
+                continue
+            try:
+                magic = modinfo_field(module, "vermagic")
+            except (OSError, subprocess.CalledProcessError) as err:
+                errors.append(f"{module}: {err}")
+                continue
+            if magic.split()[:1] != [release]:
+                errors.append(f"{module}: expected {release}, found {magic or 'no vermagic'}")
     order = (modules / "modules.load").read_text().split()
     paths = {f.stem: f for f in modules.glob("*.ko")}
-    if len(order) != len(set(order)) or set(order) != paths.keys():
-        errors.append("modules.load differs from module inventory")
+    inventory = order + args.on_demand
+    if len(inventory) != len(set(inventory)) or set(inventory) != paths.keys():
+        errors.append("modules.load and on-demand modules differ from the module inventory")
+    if args.on_demand:
+        depfile = modules / "modules.dep"
+        rows = depfile.read_text().splitlines() if depfile.is_file() else []
+        indexed = {Path(row.split(":", 1)[0]).stem for row in rows if ":" in row}
+        for name in sorted(set(args.on_demand) - indexed):
+            errors.append(f"{name}: missing on-demand modprobe index in modules.dep")
     # Each built-in record has a module name prefix, e.g. pinctrl_spmi_gpio.alias=...
     records = (out / "modules.builtin.modinfo").read_bytes().decode().split("\0")
     aliases = {record.split(".alias=", 1)[1] for record in records if ".alias=" in record}
     expected_pre = {"lpass_bt_swr_dlkm": "bt_fm_swr", "machine_dlkm": "btfmcodec"}
     loaded = set()
-    for name in order:
+    for name in inventory:
         if name not in paths:
             continue
         lines = subprocess.check_output(["modinfo", str(paths[name])], text=True).splitlines()
@@ -130,6 +159,11 @@ def main():
     missing = set(baseline.read_text().split()) - loaded
     if missing:
         errors.append("desktop baseline: " + ", ".join(sorted(missing)))
+    if not errors:
+        try:
+            check_signed_module_crcs(out / "Module.symvers", modules, inventory)
+        except (ValueError, OSError, subprocess.CalledProcessError) as err:
+            errors.append(str(err))
     props = dict(line.split("=", 1) for line in args.properties.read_text().splitlines()
                  if "=" in line and not line.lstrip().startswith("#"))
     opts = modules / "modules.options"
@@ -139,13 +173,18 @@ def main():
     for group, required in REQUIRED.items():
         gaps = sorted(set(required) - loaded) + sorted(set(ALIASES[group]) - aliases)
         if group == "Sensors":
-            # Only this paired digest selects the stock sensor HAL list in init.
-            variant = {"native": "hardware", "desktop": "desktop-audio", "bluetooth": "bluetooth-audio"}[args.audio_profile]
-            profile = baseline.parents[4] / variant / "vendor_dlkm/etc/build.prop"
-            if digest(args.properties) != digest(profile) or digest(profile).hex().encode() not in args.image.read_bytes():
-                gaps.append("Image and EROFS do not select the physical sensor profile")
+            if args.audio_profile == "vendor":
+                if b"MYRON25 readonly binds audio=" in image:
+                    gaps.append("vendor profile requires the kernel built without MYRON_DESKTOP_TEST")
+            else:
+                variant = {"native": "hardware", "desktop": "desktop-audio", "bluetooth": "bluetooth-audio"}[args.audio_profile]
+                profile = baseline.parents[4] / variant / "vendor_dlkm/etc/build.prop"
+                if digest(args.properties) != digest(profile) or digest(profile).hex().encode() not in image:
+                    gaps.append("Image and EROFS do not select the expected sensor profile")
         if group == "Audio":
-            if props.get("vendor.audio.hal.stubmode") != ("0" if args.audio_profile == "native" else "1"):
+            stubmode = props.get("vendor.audio.hal.stubmode")
+            expect = {"native": ("0",), "vendor": (None, "0", "false")}.get(args.audio_profile, ("1",))
+            if stubmode not in expect:
                 gaps.append("unexpected audio profile")
             if {"machine_dlkm", "btfmcodec", "bt_fm_swr"} <= loaded:
                 if order.index("bt_fm_swr") > order.index("machine_dlkm"):
@@ -156,7 +195,7 @@ def main():
                         gaps.append("unmatched WCN audio DAI " + name)
             if args.audio_profile in ("desktop", "bluetooth"):
                 audio_xml = args.properties.with_name("myron25_audio.xml")
-                if not audio_xml.is_file() or digest(audio_xml).hex().encode() not in args.image.read_bytes():
+                if not audio_xml.is_file() or digest(audio_xml).hex().encode() not in image:
                     gaps.append("desktop audio policy absent or unmatched")
             if not any(o[:2] == ["options", "machine_dlkm"] and "myron_tfa_links=1" in o[2:] for o in links):
                 gaps.append("missing TFA links option")
@@ -164,7 +203,7 @@ def main():
             profile = Path(__file__).resolve().parents[1] / "profiles/bluetooth-audio/vendor_dlkm/etc"
             for name in ("build.prop", "myron_audio_services.prop", "myron_audio_interfaces.xml"):
                 actual = args.properties.with_name(name)
-                if not actual.is_file() or digest(actual) != digest(profile / name) or digest(actual).hex().encode() not in args.image.read_bytes():
+                if not actual.is_file() or digest(actual) != digest(profile / name) or digest(actual).hex().encode() not in image:
                     gaps.append("unmatched Bluetooth audio config " + name)
         if group == "Camera":
             gaps.extend("export " + symbol for symbol in sorted(missing_exports))

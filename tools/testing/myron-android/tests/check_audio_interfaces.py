@@ -11,12 +11,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("interfaces", type=Path)
     parser.add_argument("lib64", type=Path)
+    parser.add_argument("--native", action="store_true",
+                        help="Check the ROM's original registrations without requiring the desktop Bluetooth overlay")
     args = parser.parse_args()
     entries = ET.parse(args.interfaces).getroot().findall("library")
     filenames = [entry.attrib["libraryName"] for entry in entries]
     provider = "android.hardware.bluetooth.audio-impl-qti.so"
     module = "android.hardware.bluetooth.audio_sw.so"
-    if len(filenames) != len(set(filenames)) or filenames.index(provider) >= filenames.index(module):
+    if not filenames or len(filenames) != len(set(filenames)):
+        raise ValueError("Expected unique audio library registrations")
+    if not args.native and (provider not in filenames or module not in filenames or
+                            filenames.index(provider) >= filenames.index(module)):
         raise ValueError("Bluetooth provider must be registered before the audio module")
     for entry in entries:
         name, symbol = entry.attrib["libraryName"], entry.attrib["method"]
