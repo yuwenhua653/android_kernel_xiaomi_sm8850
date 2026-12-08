@@ -3,6 +3,7 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/completion.h>
@@ -132,6 +133,7 @@ struct mr_extra_cache {
 };
 
 struct mr_device {
+	struct device *dev;
 	struct pmic_glink_client *client;
 	spinlock_t lock;
 	struct completion ack;
@@ -271,6 +273,40 @@ static const struct power_supply_desc mr_supply_desc = {
 	.no_thermal = true,
 };
 static char *mr_supplied_to[] = { "battery" };
+
+/* Keep the USB supply at the native MCA path consumed by the ROM's
+ * genfs_contexts. The GLink child remains the owner of polling, callbacks
+ * and unregister; changing the publication parent grants no new access.
+ */
+static int mr_register_supply(struct mr_device *m)
+{
+	struct power_supply_config cfg = { 0 };
+	struct platform_device *business;
+	struct device_node *np;
+	int ret;
+
+	np = of_find_node_by_path("/soc/mca_business_charger");
+	if (!np || !of_device_is_available(np) ||
+	    !of_device_is_compatible(np, "mca,business_charger")) {
+		of_node_put(np);
+		return -ENODEV;
+	}
+	business = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!business)
+		return -EPROBE_DEFER;
+
+	cfg.fwnode = dev_fwnode(&business->dev);
+	cfg.drv_data = m;
+	cfg.supplied_to = mr_supplied_to;
+	cfg.num_supplicants = ARRAY_SIZE(mr_supplied_to);
+	m->psy = power_supply_register(&business->dev, &mr_supply_desc, &cfg);
+	ret = PTR_ERR_OR_ZERO(m->psy);
+	dev_info(m->dev, "MYRON charge USB parent=%s rc=%d\n",
+		 dev_name(&business->dev), ret);
+	put_device(&business->dev);
+	return ret;
+}
 
 /* Xiaomi MCA enum from mca_event.h, not Linux/BatteryManager status numbers.
  * INHIBIT (0) is deliberately unknown: the reference policy treats it as
@@ -709,6 +745,8 @@ static void mr_work(struct work_struct *work)
 	unsigned long flags;
 	unsigned int i;
 	u32 generation;
+	u32 stop_reason;
+	bool visible, finished;
 	int abort_error = 0;
 
 	spin_lock_irqsave(&m->lock, flags);
@@ -763,7 +801,25 @@ static void mr_work(struct work_struct *work)
 		m->run_end_ms = next.end_ms;
 	}
 	mr_publish(m, &next, generation);
+	visible = mr_supply_fresh(m, mr_now_ms());
+	finished = m->finished;
+	stop_reason = m->stop_reason;
 	spin_unlock_irqrestore(&m->lock, flags);
+	/* A shell cannot read the diagnostic sysfs group on the production ROM.
+	 * Log only the first three rounds and a terminal failure, from the local
+	 * completed snapshot; never perform additional firmware transactions.
+	 */
+	if (next.round <= 3 || finished) {
+		dev_info(m->dev, "MYRON charge round=%u visible=%u finished=%u stop=%u\n",
+			 next.round, visible, finished, stop_reason);
+		for (i = 0; i < MR_PROPERTIES; i++) {
+			const struct mr_sample *s = &next.samples[i];
+
+			dev_info(m->dev, "MYRON charge property=0x%x attempted=%u reply=%u error=%d remote=%u raw=%u\n",
+				 s->property, s->attempted, s->response_seen,
+				 s->error, s->remote_status, s->raw);
+		}
+	}
 	mr_extra_work(m);
 	spin_lock_irqsave(&m->lock, flags);
 	if (!m->stopping && !m->finished)
@@ -882,7 +938,6 @@ static void mr_stop(struct mr_device *m)
 static int mr_probe(struct platform_device *pdev)
 {
 	struct pmic_glink_client_data client_data = { 0 };
-	struct power_supply_config supply_config = { 0 };
 	struct device_node *expected;
 	struct mr_device *m;
 	unsigned int i;
@@ -900,6 +955,7 @@ static int mr_probe(struct platform_device *pdev)
 	m = kzalloc(sizeof(*m), GFP_KERNEL);
 	if (!m)
 		return -ENOMEM;
+	m->dev = &pdev->dev;
 	spin_lock_init(&m->lock);
 	init_completion(&m->ack);
 	INIT_DELAYED_WORK(&m->work, mr_work);
@@ -939,14 +995,8 @@ static int mr_probe(struct platform_device *pdev)
 		goto free_device;
 	}
 	if (m->reporting) {
-		supply_config.fwnode = dev_fwnode(&pdev->dev);
-		supply_config.drv_data = m;
-		supply_config.supplied_to = mr_supplied_to;
-		supply_config.num_supplicants = ARRAY_SIZE(mr_supplied_to);
-		m->psy = power_supply_register(&pdev->dev, &mr_supply_desc,
-					      &supply_config);
-		if (IS_ERR(m->psy)) {
-			ret = PTR_ERR(m->psy);
+		ret = mr_register_supply(m);
+		if (ret) {
 			mr_stop(m);
 			sysfs_remove_group(&pdev->dev.kobj, &mr_group);
 			pmic_glink_unregister_client_sync(m->client);

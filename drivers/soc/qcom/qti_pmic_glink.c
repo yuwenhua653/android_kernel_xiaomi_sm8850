@@ -554,7 +554,10 @@ static void pmic_glink_rx_callback(struct pmic_glink_dev *pgdev,
 	mutex_unlock(&pgdev->client_lock);
 
 	if (!client) {
-		pr_err("No client present for %u\n", hdr->owner);
+		dev_warn_ratelimited(pgdev->dev,
+			"No client present: channel=%s owner=%u type=%u opcode=%u bytes=%zu\n",
+			pgdev->channel_name, hdr->owner, hdr->type, hdr->opcode,
+			pbuf->len);
 		return;
 	}
 

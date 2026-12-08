@@ -559,6 +559,42 @@ python3 "$d/test_desktop_image.py" \
 
 The guest runs the release kernel, mounts the release vendor_dlkm and a small vendor fixture read-only, and executes the PID 1 transition to `/system/bin/init`. It checks the actual file seen after the bind and verifies that the sensor configuration stays unchanged. The first boot inserts the signed modules in image order. A separate boot inserts independent modules concurrently and checks their live state. The final boot alters the original audio XML and checks that the kernel rejects the bind. The virtual machine has no physical Canoe peripherals and does not run Android's init or framework. For comparison, the v37 desktop image also passes all three guest boots when tested without the baseline comparison option, although it failed to reach the desktop on the phone.
 
+## v47 r4/r5 handset checkpoint and charging follow-up (2026-12-08)
+
+The r4 board uses the existing `swr-haptics-unsupported` machine-driver
+option and removes its `HAP_IN` route. The required `qcom,hv-haptics`
+regulator provider has not been ported, so its absent SWR codec must not
+prevent the speaker/microphone card from registering. The handset now
+completes Android boot; ALSA and the default audio HAL register, and the
+user reports Bluetooth working. This does not qualify every audio path.
+
+The r5 board reserves the WLAN IOVA exclusions on the PCIe Root Port as
+well as the endpoint. Both enter group 29, with the Root Port first;
+this kernel initializes the shared DMA allocator's reservations only on
+the first device. The endpoint-only description left MHI rings outside
+its allowed aperture. The user confirms WLAN association on r5. The
+endpoint window, MHI bounds checks and r4 audio fix are unchanged.
+WLAN suspend still logs `-EOPNOTSUPP`; standby power is not qualified.
+
+Charging remains unresolved. The read-only MCA driver and UCSI are
+loaded, and the USB power supply exists. Its GLink-child publication
+path is outside the ROM's native MCA labels. Health also logs denied
+reads of a power-supply `type`; that audit record alone does not identify
+the specific supply. The follow-up publishes USB under the existing
+`mca_business_charger` parent, matching the ROM's `vendor_sysfs_xm_power`
+rule, while the GLink child still owns polling and teardown. No SELinux
+permissions or charging setpoints are changed. Initial/terminal GET
+snapshots and channel-qualified, rate-limited unmatched-message logs
+provide the missing runtime evidence without additional transactions.
+
+The two changed charging objects compiled with the exact v47 enabled
+configuration and Android Clang r584948c. Host tests cover USB-parent
+lookup, registration failure and balanced references, plus the real DMA
+initialization function's first-device behavior. These checks are not
+module linking, signing or a physical charging test. A matched image/module
+build and handset verification are still required. Keep the known-working
+r5 DTBO, r2 camera quarantine and recovery baseline during that test.
+
 ## Rebuild and run
 
 Use Android Clang r584948c (22.0.1), Android Rust 1.93.1 with library sources, bindgen, pahole, QEMU AArch64, dtc/fdtoverlay, kmod and a host C compiler. The build used pahole 1.30 and bindgen 0.71.1. Set `LIBCLANG_PATH` and `RUST_LIB_SRC` for these toolchains. From the kernel checkout, point `MODULES_DIR` at the matching external modules and `OUT_DIR` at a separate build directory.

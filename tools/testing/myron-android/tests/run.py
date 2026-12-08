@@ -69,6 +69,7 @@ if __name__ == "__main__":
         r"static const u32 mr_properties\[.*?\};", r"static const u32 mr_extra_properties\[.*?\};",
         r"struct mr_response \{.*?\} __packed;"))
     check("charge_telemetry", mca, ["mr_property_allowed", "mr_extra_property_allowed", "mr_status", "mr_receive"], types=types)
+    check("usb_supply_parent", mca, ["mr_register_supply"])
     adc = a.kernel / "drivers/iio/adc/myron-adc5"
     scale = adc / "vadc.c"
     adc_constants = re.search(r"^#define ADC5_GEN3_EOC_CHAN_0[^\n]+", (adc / "adc5.c").read_text(), re.M)[0]
@@ -169,6 +170,7 @@ if __name__ == "__main__":
           ["myron_gpi_camera_args", "myron_gpi_board_config"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])
     check("wlan_iova", a.modules / "qcom/opensource/wlan/platform/cnss2/pci_qcom.c", ["cnss_parse_iova_window"])
+    check("dma_domain_init", a.kernel / "drivers/iommu/dma-iommu.c", ["iommu_dma_init_domain"])
     check("mhi_firmware", a.kernel / "drivers/bus/mhi/host/boot.c",
           ["mhi_fw_load_type_get", "mhi_fw_load_handler"])
     check("mhi_status", a.kernel / "drivers/bus/mhi/host/boot.c",
