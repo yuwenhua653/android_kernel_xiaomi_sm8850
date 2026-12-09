@@ -2855,12 +2855,13 @@ static unsigned long cam_lut_parent(struct clk_hw *parent, u32 pll)
 
 /* Level zero parks the RCG. The first repeated/decreasing entry ends the LUT. */
 static int cam_crm_level(struct cam_crm_clock *clock, unsigned long request,
-			 unsigned long *rounded)
+			 unsigned long *rounded, struct clk_rate_request *req)
 {
 	struct clk_rcg2 *rcg = clock->rcg;
 	struct clk_hw *hw = &rcg->clkr.hw;
 	struct device *dev = clk_hw_get_dev(hw);
-	unsigned long prev = 0;
+	unsigned long prev = 0, parent_rate = 0;
+	struct clk_hw *parent = NULL;
 	int last_level = 0;
 	int ret, level;
 
@@ -2872,7 +2873,7 @@ static int cam_crm_level(struct cam_crm_clock *clock, unsigned long request,
 		return ret;
 	for (level = 1; level < 8; level++) {
 		unsigned int index, base = clock->vcd * 0x210 + level * 0x18;
-		unsigned long rate;
+		unsigned long rate, prate;
 		struct clk_hw *p;
 		u32 cfg, pll;
 
@@ -2894,15 +2895,17 @@ static int cam_crm_level(struct cam_crm_clock *clock, unsigned long request,
 			ret = -EPROBE_DEFER;
 			break;
 		}
-		rate = cam_lut_parent(p, pll);
-		if (!rate) {
+		prate = cam_lut_parent(p, pll);
+		if (!prate) {
 			ret = -EINVAL;
 			break;
 		}
-		rate = DIV_ROUND_UP(rate * 2, ((cfg & 31) ?: 1) + 1);
+		rate = DIV_ROUND_UP(prate * 2, ((cfg & 31) ?: 1) + 1);
 		if (rate <= prev)
 			break;
 		prev = rate;
+		parent = p;
+		parent_rate = prate;
 		last_level = level;
 		if (rate >= request) {
 			*rounded = rate;
@@ -2911,11 +2914,27 @@ static int cam_crm_level(struct cam_crm_clock *clock, unsigned long request,
 		}
 	}
 	pm_runtime_put(dev);
-	if (ret < 0 || *rounded)
+	if (ret < 0)
 		return ret;
+	if (!last_level)
+		return -ERANGE;
 	/* clk_round_rate(ULONG_MAX) queries the highest usable MMRM corner. */
-	*rounded = prev;
-	return last_level ?: -ERANGE;
+	if (!*rounded)
+		*rounded = prev;
+	if (req) {
+		long prate = clk_hw_round_rate(parent, parent_rate);
+
+		if (prate < 0)
+			return prate;
+		/* CRM selects the hardware mux, but CCF must track its LUT parent
+		 * to prepare the PLL before cam_prepare() submits the active vote.
+		 * Keeping the boot XO parent can leave CAMNOC waiting for a stopped
+		 * PLL, especially at LOW_SVS_D1 where AHB clocks use PLL6.
+		 */
+		req->best_parent_hw = parent;
+		req->best_parent_rate = prate;
+	}
+	return last_level;
 }
 
 static int cam_vote_bw(enum crm_drv_type type, u32 client, u32 node, u32 state,
@@ -2964,7 +2983,7 @@ static int cam_vote(struct cam_crm_clock *clock, enum crm_drv_type type,
 	crm = crm_get_device("cam_crm");
 	if (IS_ERR_OR_NULL(crm))
 		return -EPROBE_DEFER;
-	level = cam_crm_level(clock, rate, &rounded);
+	level = cam_crm_level(clock, rate, &rounded, NULL);
 	if (level < 0)
 		return level;
 	cmd.data = level;
@@ -3060,7 +3079,7 @@ static int cam_set(struct clk_hw *hw, unsigned long rate, unsigned long parent)
 static int cam_determine(struct clk_hw *hw, struct clk_rate_request *req)
 {
 	unsigned long rate;
-	int ret = cam_crm_level(cam_crm_clock(hw), req->rate, &rate);
+	int ret = cam_crm_level(cam_crm_clock(hw), req->rate, &rate, req);
 
 	if (ret < 0)
 		return ret;
