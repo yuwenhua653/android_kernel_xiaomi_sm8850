@@ -45,6 +45,7 @@ struct cam_rsc_drv {
 	struct tcs_cmd sleep[MAX_RPMH_PAYLOAD];
 	/* A timed-out switch may still be in flight. Never reuse its bank. */
 	int pending_channel;
+	bool geometry_reported;
 };
 
 struct cam_rsc {
@@ -108,15 +109,27 @@ static int cam_rsc_check_capacity(struct cam_rsc_drv *drv)
 	u32 version = readl(drv->base + RSC_VERSION);
 	u32 config, ntcs, ncpt;
 
-	if (FIELD_GET(GENMASK(23, 16), version) != 3)
-		return -ENODEV;
+	/* Canoe/Canoep qcom,hw-channel selects this layout in the native
+	 * driver independently of the generic RSC revision. Probe already
+	 * validates the two-channel DT topology and register geometry.
+	 */
 	config = readl(drv->base + RSC_CONFIG);
 	ntcs = (config >> (6 * drv->id)) & 0x3f;
 	ncpt = FIELD_GET(GENMASK(31, 27), config);
 
 	if (ntcs < 4 || drv->count > ncpt ||
-	    CMD_DATA + (drv->count - 1) * CMD_STRIDE + sizeof(u32) > TCS_STRIDE)
+	    CMD_DATA + (drv->count - 1) * CMD_STRIDE + sizeof(u32) > TCS_STRIDE) {
+		dev_err_ratelimited(drv->dev,
+			"RSC capacity: version=%#x config=%#x drv=%u votes=%u\n",
+			version, config, drv->id, drv->count);
 		return -ENOSPC;
+	}
+	if (!drv->geometry_reported) {
+		dev_info(drv->dev,
+			 "RSC hw-channel: version=%#x config=%#x drv=%u tcs=%u ncpt=%u\n",
+			 version, config, drv->id, ntcs, ncpt);
+		drv->geometry_reported = true;
+	}
 	return 0;
 }
 

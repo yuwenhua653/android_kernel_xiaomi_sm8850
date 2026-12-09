@@ -15,6 +15,8 @@ typedef uint32_t u32;
 #define EPROBE_DEFER 517
 #define MAX_RPMH_PAYLOAD 16
 #define guard(type) (void)
+#define dev_info(...) ((void)0)
+#define dev_err_ratelimited(...) ((void)0)
 struct device { unsigned id; };
 struct tcs_cmd { u32 addr, data, wait; };
 /* DRIVER TYPES */
@@ -74,12 +76,17 @@ int main(void)
 		struct tcs_cmd wrong = { 18, 4, 1 };
 		assert(rpmh_rsc_cache_channel(&dev, hi, &wrong, 1) == -EINVAL);
 		assert(bank.count == 2 && bank.sleep[0].data == 3 && bank.wake[0].data == 42);
-		assert(cam_rsc_apply(&bank, CAM_START) == -ENODEV);
+		assert(cam_rsc_apply(&bank, CAM_START) == -ENOSPC && !writes);
 		regs[RSC_VERSION/4] = 3U << 16;
 		regs[RSC_CONFIG/4] = (4U << (6 * id)) | (1U << 27);
 		assert(cam_rsc_apply(&bank, CAM_START) == -ENOSPC && !writes);
 		regs[RSC_CONFIG/4] = (4U << (6 * id)) | (8U << 27);
 		assert(cam_rsc_apply(&bank, CAM_UPDATE) == -EAGAIN && !writes);
+		/* HW-channel layout follows verified DT, not generic revision. */
+		for (unsigned major = 0; major <= 4; major++) {
+			regs[RSC_VERSION/4] = major << 16;
+			assert(!cam_rsc_check_capacity(&bank) && !writes);
+		}
 		assert(!cam_rsc_apply(&bank, CAM_START));
 		assert(regs[CHANNEL_BUSY/4] == 1 && regs[CHANNEL_ENABLE/4] == 1);
 		for (unsigned state = 0; state < 2; state++) {

@@ -241,6 +241,8 @@ if __name__ == "__main__":
     check("canoe_access", a.kernel / "drivers/clk/qcom/clk-canoe-vdd.h", ["canoe_apply_votes", "canoe_set_access_level"])
     check("camcc_crm", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_crm_level", "cam_sw_vote", "qcom_clk_crm_set_rate", "cam_prepare", "cam_determine"])
     check("camera_pll", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_pll_prepare"])
+    check("pll_reset_latch", a.kernel / "drivers/clk/qcom/clk-alpha-pll.c",
+          ["__alpha_pll_trion_set_rate", "alpha_pll_trion_set_rate", "alpha_pll_lucid_5lpe_set_rate"])
     check("gunyah_camera", a.kernel / "drivers/virt/gunyah/rsc_mgr_rpc.c",
           ["gunyah_rm_get_msgq_pair", "gunyah_rm_lend_range"])
     check("scm_assign", a.kernel / "drivers/firmware/qcom/qcom_scm.c", ["qcom_scm_assign_mem"])

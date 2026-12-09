@@ -1781,12 +1781,14 @@ static int alpha_pll_lucid_prepare(struct clk_hw *hw)
 }
 
 static int __alpha_pll_trion_set_rate(struct clk_hw *hw, unsigned long rate,
-				      unsigned long prate, u32 latch_bit, u32 latch_ack)
+				      unsigned long prate, u32 latch_bit, u32 latch_ack,
+				      bool skip_latch_in_reset)
 {
 	struct clk_alpha_pll *pll = to_clk_alpha_pll(hw);
 	unsigned long rrate;
 	u32 val, l, alpha_width = pll_alpha_width(pll);
 	u64 a;
+	bool latch = true;
 	int ret;
 
 	rrate = alpha_pll_round_rate(rate, prate, &l, &a, alpha_width);
@@ -1795,26 +1797,46 @@ static int __alpha_pll_trion_set_rate(struct clk_hw *hw, unsigned long rate,
 	if (ret < 0)
 		return ret;
 
-	regmap_update_bits(pll->clkr.regmap, PLL_L_VAL(pll), LUCID_EVO_PLL_L_VAL_MASK,  l);
-	regmap_write(pll->clkr.regmap, PLL_ALPHA_VAL(pll), a);
-
-	/* Latch the PLL input */
-	ret = regmap_update_bits(pll->clkr.regmap, PLL_MODE(pll), latch_bit, latch_bit);
+	ret = regmap_update_bits(pll->clkr.regmap, PLL_L_VAL(pll),
+				 LUCID_EVO_PLL_L_VAL_MASK, l);
+	if (ret)
+		return ret;
+	ret = regmap_write(pll->clkr.regmap, PLL_ALPHA_VAL(pll), a);
 	if (ret)
 		return ret;
 
-	/* Wait for 2 reference cycles before checking the ACK bit. */
-	udelay(1);
-	regmap_read(pll->clkr.regmap, PLL_MODE(pll), &val);
-	if (!(val & latch_ack)) {
-		pr_err("Lucid PLL latch failed. Output may be unstable!\n");
-		return -EINVAL;
+	/* Lucid/Taycan latch inputs are disabled in RESET. L/ALPHA are
+	 * latched when RESET_N is asserted; only RUN/STANDBY need an ACK.
+	 * Keep the existing Trion latch sequence unchanged.
+	 */
+	if (skip_latch_in_reset) {
+		ret = regmap_read(pll->clkr.regmap, PLL_MODE(pll), &val);
+		if (ret)
+			return ret;
+		latch = val & PLL_RESET_N;
 	}
 
-	/* Return the latch input to 0 */
-	ret = regmap_update_bits(pll->clkr.regmap, PLL_MODE(pll), latch_bit, 0);
-	if (ret)
-		return ret;
+	if (latch) {
+		/* Latch the PLL input */
+		ret = regmap_update_bits(pll->clkr.regmap, PLL_MODE(pll), latch_bit, latch_bit);
+		if (ret)
+			return ret;
+
+		/* Wait for 2 reference cycles before checking the ACK bit. */
+		udelay(1);
+		ret = regmap_read(pll->clkr.regmap, PLL_MODE(pll), &val);
+		if (ret)
+			return ret;
+		if (!(val & latch_ack)) {
+			pr_err("Lucid PLL latch failed. Output may be unstable!\n");
+			return -EINVAL;
+		}
+
+		/* Return the latch input to 0 */
+		ret = regmap_update_bits(pll->clkr.regmap, PLL_MODE(pll), latch_bit, 0);
+		if (ret)
+			return ret;
+	}
 
 	if (clk_hw_is_enabled(hw)) {
 		ret = wait_for_pll_enable_lock(pll);
@@ -1830,7 +1852,8 @@ static int __alpha_pll_trion_set_rate(struct clk_hw *hw, unsigned long rate,
 static int alpha_pll_trion_set_rate(struct clk_hw *hw, unsigned long rate,
 				    unsigned long prate)
 {
-	return __alpha_pll_trion_set_rate(hw, rate, prate, PLL_UPDATE, ALPHA_PLL_ACK_LATCH);
+	return __alpha_pll_trion_set_rate(hw, rate, prate, PLL_UPDATE,
+					  ALPHA_PLL_ACK_LATCH, false);
 }
 
 const struct clk_ops clk_alpha_pll_trion_ops = {
@@ -2071,7 +2094,7 @@ static int alpha_pll_lucid_5lpe_set_rate(struct clk_hw *hw, unsigned long rate,
 {
 	return __alpha_pll_trion_set_rate(hw, rate, prate,
 					  LUCID_5LPE_PLL_LATCH_INPUT,
-					  LUCID_5LPE_ALPHA_PLL_ACK_LATCH);
+					  LUCID_5LPE_ALPHA_PLL_ACK_LATCH, true);
 }
 
 static int __clk_lucid_pll_postdiv_set_rate(struct clk_hw *hw, unsigned long rate,
