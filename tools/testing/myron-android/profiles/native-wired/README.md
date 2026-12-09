@@ -1,10 +1,10 @@
 # Native wired integration candidate
 
 Merge `arch/arm64/configs/vendor/myron_6_18_native-wired.config` after the
-hardware fragment. Rebuild the kernel, **all** hardware modules and recovery
+hardware fragment. Rebuild the kernel, all hardware modules and recovery
 modules with the same configuration and signing key. In particular rebuild
 `i2c_msm_geni` and `msm_gpi`; the old gauge-only QUP1 provider rejects CP
-transactions even if the native policy modules are added.
+transactions even if native policy modules are added.
 
 Build the separate `qcom/myron-native-wired.dtbo` target with
 `MYRON_NATIVE_WIRED=y`, and apply it after the existing Myron board overlay.
@@ -12,68 +12,75 @@ It withdraws wireless policy nodes and their readiness prerequisite without
 changing wired limits, JEITA tables, ADC or connector protection. Keep the
 r5 WLAN reservations. The ordinary board overlay is unchanged.
 
-Remove the two telemetry owners in `modules.remove` from both the staged
-modules and load/options metadata. Add the names in `modules.add` through
-modprobe/depmod dependency resolution, retaining the remaining hardware
-providers, including `myron_adc5_gen4` and `qti_pmic_glink`. The readonly
-client cannot coexist with the native PMIC GLink owner, and the independent
-gauge cannot coexist with native BQ27Z561 on the same I2C address.
+Remove the telemetry owners in `modules.remove` from staged modules and
+load/options metadata. Add `modules.add` through dependency resolution,
+retaining other hardware providers including `myron_adc5_gen4` and
+`qti_pmic_glink`. The readonly client cannot coexist with the native PMIC
+GLink owner; the independent gauge cannot coexist with native BQ27Z561 at
+the same I2C address. Firmware programming remains disabled.
 
-This source profile is not a flash package. Current validation covers ARM64
-objects and host regressions, not a final image/module ABI/signature graph
-or a phone. Camera remains quarantined in the deployed v48 images until its
-clock/CRM path can be tested with a matched kernel. mi_fp restores the kernel
-ABI; trusted-app initialization, enrollment and authentication still need a
-handset test. No driver reports fabricated biometric success.
+## Completed qualification, 2026-12-09
 
-The mi_fp source is ported from this repository's `myron/native-kbuild`
-commit `23e07c3b630e3ebf252a55485d5eb49f6cb9fa66`, rather than a driver with
-a different userspace ABI. The port checks power/IPC setup failures, reserves
-all three character-device minors, fixes the IPC read byte count and bounds
-netlink messages. It keeps Myron's touch-IC INTR2 routing.
+Source: `ab45d04ed1ba760ac1afbe1d2be8ca9832da8798`.
+Build recipe: `39bd7b88020e63feaa7ad2b8fb1770b8ab148ab3` in
+`yuwenhua653/oppo_oplus_realme_sm8850`, branch `codex/myron-native-qual`.
+Run: https://github.com/yuwenhua653/oppo_oplus_realme_sm8850/actions/runs/48272375976
 
-Validation on 2026-12-09:
+* Complete kernel and native in-tree modules compiled and linked with the
+  production Clang 22 toolchain. Explicit wired choices and unchanged
+  baseline configuration passed, including Rust, CFI, modversions, BTF and
+  module signing. Earlier Clang 19 object-only checks are superseded for
+  this native graph by the full production-configuration result.
+* All host driver regressions passed, including error-preserving SMEM
+  acquisition retries after provider readiness. Returning EPROBE_DEFER from
+  module_init had failed the preceding run because it has no probe retry.
+* Sixty native providers and dependencies passed 2635 imported symbol CRC
+  checks and signed insertion in both Canoe and Canoep QEMU fixtures, with
+  the unsigned negative control rejected. This validates registration and
+  linkage, not physical PMIC/CP/biometric operation.
+* Applying the wired overlay after the actual retained r5 overlay to all
+  eight base DTBs passed every-node/property comparison. Only support-wls
+  and the three wireless policy status properties changed. The enabled
+  BQ27Z561 0x55, SC8585 0x6e and HL7603 0x77 share the guarded QUP1 bus.
+  Fingerprint remains on GPIO99/INTR2, netlink25 and the L9B 3.3-V supply.
 
-* Clang 19 ARM64 compilation with warnings treated as errors: mi_fp, CRM v2,
-  and all 49 MCA module compilation units in the full native profile.
-  These are object builds, without final modpost or image linkage. The
-  qualification configuration disables Rust, CFI, modversions, BTF and
-  module signatures; it must not be substituted for the handset configuration.
-* All 69 host driver regression groups pass, including charge-interface
-  ownership, quick-charge worker shutdown, fingerprint power/read errors,
-  and CRM timeout, asynchronous ACK, late ACK and wrong-IRQ handling.
-* All 19 explicit wired configuration choices survive olddefconfig (hidden
-  disabled options may be omitted from the generated config).
-* The wired overlay applies to all eight Canoe/Canoep base variants after
-  a source-composed Myron/SDE/panel overlay. The checker compares every node
-  and property and permits only the four wireless-property changes. This is
-  not a validation of a packaged r5 DTBO image or all peripheral overlays.
+Retained r5 DTBO SHA256:
+`2948e7c3765ba0b792dcb1fa93f1f1dd6bf9a9fccd05418263e5ad713f843046`.
+Vendor boot SHA256:
+`9b98a31c4165f52037f278afe92cc87acbb61d9585ff2d407048d5888fdd1512`.
+Wired overlay source: devicetrees commit
+`f2ab3d6779fdd14b5719e041005460577dc0cd4f`.
 
-To check the overlay against prepared board inputs:
+To reproduce the retained-board property checks:
 
 ```sh
 python3 tools/testing/myron-android/tests/check_native_wired_boards.py \
-  --board-overlay "$BOARD_DTBO" --wired-overlay "$WIRED_DTBO" "$BASE_DIR"/*.dtb
+  --board-overlay "$R5_OVERLAY" --wired-overlay "$WIRED_DTBO" "$BASE_DIR"/*.dtb
 ```
 
-The follow-up adds buck/business teardown, stoppable event processing,
-queue exclusion during teardown, checked callback publication, single-owner
-power-supply lifetimes and camera HW-vote rollback. The expanded host suite
-has 73 groups, and the changed MCA and camera objects build for ARM64.
+## Remaining integration and physical gates
 
-Remaining gates: final module linkage and matched-image checks, followed by
-handset charging/thermal tests and teardown under real PMIC link loss. Reverse
-charging and the wireless paths are not qualified by this wired profile.
-The CRM change returns a real error instead of panicking and does not recycle
-an unacknowledged request; it does not establish why the handset's original
-camera transaction lacked an ACK. Keep camera quarantine until a matched
-kernel test supplies that result. The 5–6 W report is not resolved by a host
-test: adapter authentication, PPS requests, CP enable and thermal limiting
-must be observed on the phone with the newly built native stack.
+This profile and its qualification artifact are not a flash package. The
+qualification build does not export kernel images or standalone replacement
+modules. Rebuild the complete external hardware provider graph against this
+configuration, then assemble and read back matched boot, recovery and DLKM
+images plus the retained r5/wired DTBO combination. Check dependency ordering,
+module options, signatures, AVB/FEC, capacity, metadata and final-image loads.
 
-CAMCC runtime follow-up: the port now restores the native MM/MX/MXC
-RETENTION floor and cam-to-DDR access bandwidth before enabling the
-interface clock. The expanded suite has 75 passing groups; five affected
-clock-controller objects plus CRM v2 compile for ARM64. This fixes a
-source-level omission, not a proven handset ACK failure. Timeout logs now
-put request/IRQ state ahead of the larger dump for the next matched test.
+The v50 camera test package uses the v48 charging configuration and does not
+enable this native stack or mi_fp. Its CAMNOC parent and SMMU observer fixes
+still require a camera handset result. Do not mix v50 modules with a native
+configuration build or treat the native qualification archive as an update.
+
+The mi_fp source was ported from this repository's `myron/native-kbuild`
+commit `23e07c3b630e3ebf252a55485d5eb49f6cb9fa66`. It checks power/IPC setup
+failures, reserves all three character-device minors, fixes the IPC read
+byte count and bounds netlink messages while retaining Myron's touch-IC
+INTR2 routing. Trusted-app startup, enrollment and authentication require a
+handset test; no fabricated biometric success is reported.
+
+A successful native graph load does not resolve the reported 5-6 W charging
+rate. Observe adapter authentication, PPS requests, CP enable, current and
+thermal limits on the handset after matched-image qualification. Verify
+shutdown and PMIC link-loss teardown under real conditions. Reverse charging
+and wireless charging are not qualified by this wired profile.
