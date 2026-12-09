@@ -4,13 +4,13 @@
  */
 
 #include <linux/clk-provider.h>
+#include <linux/interconnect.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/clk/qcom.h>
 #include <linux/mfd/syscon.h>
-#include <linux/pm_clock.h>
 #include <linux/pm_runtime.h>
 #include <soc/qcom/tcs.h>
 #include <linux/regmap.h>
@@ -3108,9 +3108,79 @@ static const struct of_device_id cam_cc_canoe_match_table[] = {
 };
 MODULE_DEVICE_TABLE(of, cam_cc_canoe_match_table);
 
+struct cam_cc_runtime {
+	struct clk *iface;
+	struct icc_path *path;
+	bool iface_enabled;
+};
+
+static int cam_cc_runtime_resume(struct device *dev)
+{
+	struct cam_cc_runtime *access = dev_get_drvdata(dev);
+	int ret;
+
+	ret = canoe_set_access_level(RPMH_REGULATOR_LEVEL_RETENTION);
+	if (ret)
+		return ret;
+	ret = icc_set_bw(access->path, 0, 1);
+	if (ret)
+		goto drop_voltage;
+	ret = clk_prepare_enable(access->iface);
+	if (!ret) {
+		access->iface_enabled = true;
+		return 0;
+	}
+	if (icc_set_bw(access->path, 0, 0))
+		dev_err(dev, "failed to unwind access bandwidth\n");
+drop_voltage:
+	if (canoe_set_access_level(0))
+		dev_err(dev, "failed to unwind access voltage\n");
+	return ret;
+}
+
+static int cam_cc_runtime_suspend(struct device *dev)
+{
+	struct cam_cc_runtime *access = dev_get_drvdata(dev);
+	int ret;
+
+	clk_disable_unprepare(access->iface);
+	access->iface_enabled = false;
+	ret = icc_set_bw(access->path, 0, 0);
+	if (ret)
+		goto restore_clock;
+	ret = canoe_set_access_level(0);
+	if (!ret)
+		return 0;
+	if (icc_set_bw(access->path, 0, 1))
+		dev_err(dev, "failed to restore access bandwidth\n");
+restore_clock:
+	if (clk_prepare_enable(access->iface))
+		dev_err(dev, "failed to restore interface clock\n");
+	else
+		access->iface_enabled = true;
+	return ret;
+}
+
+static void cam_cc_runtime_cleanup(void *data)
+{
+	struct device *dev = data;
+	struct cam_cc_runtime *access = dev_get_drvdata(dev);
+
+	pm_runtime_disable(dev);
+	if (access->iface_enabled) {
+		clk_disable_unprepare(access->iface);
+		access->iface_enabled = false;
+	}
+	if (icc_set_bw(access->path, 0, 0))
+		dev_err(dev, "failed to release access bandwidth\n");
+	if (canoe_set_access_level(0))
+		dev_err(dev, "failed to release access voltage\n");
+}
+
 static int cam_cc_canoe_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct cam_cc_runtime *access;
 	struct regmap *regmap;
 	int ret;
 
@@ -3121,19 +3191,16 @@ static int cam_cc_canoe_probe(struct platform_device *pdev)
 	cam_crmc = syscon_regmap_lookup_by_phandle(dev->of_node, "qcom,cam_crm-crmc");
 	if (IS_ERR(cam_crmc))
 		return dev_err_probe(dev, PTR_ERR(cam_crmc), "CRM clock table\n");
-	ret = devm_pm_clk_create(dev);
-	if (ret)
-		return ret;
-	ret = pm_clk_add(dev, "iface");
-	if (ret)
-		return dev_err_probe(dev, ret, "interface clock\n");
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return ret;
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0)
-		return ret;
-
+	access = devm_kzalloc(dev, sizeof(*access), GFP_KERNEL);
+	if (!access)
+		return -ENOMEM;
+	access->path = devm_of_icc_get(dev, "cam-to-ddr");
+	if (IS_ERR(access->path))
+		return dev_err_probe(dev, PTR_ERR(access->path), "CAMCC access interconnect\n");
+	access->iface = devm_clk_get(dev, "iface");
+	if (IS_ERR(access->iface))
+		return dev_err_probe(dev, PTR_ERR(access->iface), "interface clock\n");
+	dev_set_drvdata(dev, access);
 	cam_reset_pll_ops = clk_alpha_pll_reset_lucid_evo_ops;
 	cam_reset_pll_ops.prepare = cam_pll_prepare;
 	/* PLL0 must keep running from prepare until unprepare. */
@@ -3144,7 +3211,15 @@ static int cam_cc_canoe_probe(struct platform_device *pdev)
 
 	ret = canoe_init_voltage(dev, regmap);
 	if (ret)
-		goto err;
+		return ret;
+	pm_runtime_enable(dev);
+	ret = devm_add_action_or_reset(dev, cam_cc_runtime_cleanup, dev);
+	if (ret)
+		return ret;
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
 	for (size_t i = 0; i < ARRAY_SIZE(cam_crm_clocks); i++)
 		cam_crm_clocks[i].rate = 0;
 
@@ -3191,7 +3266,7 @@ err:
 }
 
 static const struct dev_pm_ops cam_cc_canoe_pm_ops = {
-	SET_RUNTIME_PM_OPS(pm_clk_suspend, pm_clk_resume, NULL)
+	SET_RUNTIME_PM_OPS(cam_cc_runtime_suspend, cam_cc_runtime_resume, NULL)
 	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
 				pm_runtime_force_resume)
 };

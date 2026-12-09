@@ -60,6 +60,7 @@ static struct {
 
 static DEFINE_MUTEX(canoe_vdd_lock);
 static bool canoe_handoff;
+static unsigned int canoe_access_level;
 
 static int canoe_rate_level(const struct canoe_vdd_clock *vote, unsigned long rate)
 {
@@ -131,6 +132,7 @@ static int canoe_apply_votes(void)
 			continue;
 		if (canoe_handoff)
 			wanted[id] = canoe_supplies.handoff_rail[id] ?: canoe_supplies.handoff_level;
+		wanted[id] = max(wanted[id], canoe_access_level);
 		for (i = 0; i < canoe_supplies.nvotes; i++)
 			if (canoe_supplies.votes[i].rails & BIT(id))
 				wanted[id] = max(wanted[id], canoe_supplies.votes[i].level);
@@ -139,6 +141,25 @@ static int canoe_apply_votes(void)
 			return ret;
 	}
 	return 0;
+}
+
+/* Register access needs a floor independent of prepared functional clocks. */
+static int __maybe_unused canoe_set_access_level(unsigned int level)
+{
+	unsigned int previous;
+	int ret;
+
+	mutex_lock(&canoe_vdd_lock);
+	previous = canoe_access_level;
+	canoe_access_level = level;
+	ret = canoe_apply_votes();
+	if (ret) {
+		canoe_access_level = previous;
+		if (canoe_apply_votes())
+			pr_err_ratelimited("canoe-cc: failed to restore access voltage\n");
+	}
+	mutex_unlock(&canoe_vdd_lock);
+	return ret;
 }
 
 static int canoe_set_vote(struct canoe_vdd_clock *vote, unsigned int level)
@@ -265,6 +286,7 @@ static void canoe_restore_clocks(void *data)
 		canoe_supplies.votes[i].pending = false;
 	}
 	canoe_handoff = false;
+	canoe_access_level = 0;
 	if (canoe_apply_votes())
 		dev_err(saved->dev, "failed to drop rail votes on detach\n");
 	mutex_unlock(&canoe_vdd_lock);

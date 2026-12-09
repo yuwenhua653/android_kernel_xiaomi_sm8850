@@ -17,7 +17,7 @@ typedef int irqreturn_t;
 #define MAX_VCD_TYPE 3
 enum { PERF_OL_VCD, BW_VOTE_VCD, BW_PT_VOTE_VCD };
 enum { CRM_ACTIVE_STATE, CRM_SLEEP_STATE, CRM_WAKE_STATE };
-enum { PWR_ST0, PWR_ST1, PWR_ST2, IRQ_STATUS, IRQ_CLEAR, CRMB_PT_TRIGGER };
+enum { PWR_ST0, PWR_ST1, PWR_ST2, IRQ_STATUS, IRQ_CLEAR, CRMB_PT_TRIGGER, IRQ_ENABLE };
 struct mutex { int held; };
 struct completion { int done; };
 struct crm_cmd { u32 resource_idx; union { u32 hw, sw; } pwr_state; u32 data; bool wait; };
@@ -46,7 +46,8 @@ static void init_completion(struct completion *c) { c->done=0; }
 static void complete(struct completion *c) { c->done=1; }
 static u32 crm_get_pwr_state(struct crm_drv *d, const struct crm_cmd *c) { return c->pwr_state.sw; }
 static u32 read_crm_reg(struct crm_drv *d, int reg, int ch, int vcd, int idx)
-{ assert(d->lock && d->initialized && reg==IRQ_STATUS); return d->irq == 17 ? statuses[vcd][idx] : 0; }
+{ assert(d->lock && d->initialized && (reg==IRQ_STATUS || reg==IRQ_ENABLE));
+  return reg==IRQ_ENABLE ? 1 : d->irq == 17 ? statuses[vcd][idx] : 0; }
 static void write_crm_reg(struct crm_drv *d, int reg, int ch, int vcd, int idx, u32 data)
 {
  assert(d->lock);

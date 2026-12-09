@@ -1176,11 +1176,23 @@ static int crm_send_cmd(struct crm_drv_top *crm, struct crm_drv *drv,
 	if (compl && wait) {
 		time_left = wait_for_completion_timeout(compl, CRM_TIMEOUT_MS);
 		if (!time_left) {
+			u32 pending, enabled;
+			bool in_progress;
+
+			spin_lock_irqsave(&drv->lock, flags);
+			pending = read_crm_reg(drv, IRQ_STATUS, 0, vcd_type, irq_idx);
+			enabled = read_crm_reg(drv, IRQ_ENABLE, 0, vcd_type, irq_idx);
+			in_progress = votes->in_progress;
+			spin_unlock_irqrestore(&drv->lock, flags);
+			/* Preserve the failing transaction before the large register dump.
+			 * A pending ACK and an absent ACK require different investigations.
+			 */
+			dev_err_ratelimited(crm->dev,
+				"%s active vote timed out: type=%u resource=%u data=%#x irq=%d enabled=%#x pending=%#x in_progress=%u\n",
+				drv->name, vcd_type, resource_idx, data, drv->irq,
+				enabled, pending, in_progress);
 			_crm_dump_drv_regs(drv, crm);
 			_crm_dump_regs(crm);
-			dev_err_ratelimited(crm->dev,
-				"%s active vote timed out: type=%u resource=%u data=%#x\n",
-				drv->name, vcd_type, resource_idx, data);
 			ret = -ETIMEDOUT;
 		}
 	}

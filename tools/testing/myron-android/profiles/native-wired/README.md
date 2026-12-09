@@ -70,3 +70,10 @@ camera transaction lacked an ACK. Keep camera quarantine until a matched
 kernel test supplies that result. The 5–6 W report is not resolved by a host
 test: adapter authentication, PPS requests, CP enable and thermal limiting
 must be observed on the phone with the newly built native stack.
+
+CAMCC runtime follow-up: the port now restores the native MM/MX/MXC
+RETENTION floor and cam-to-DDR access bandwidth before enabling the
+interface clock. The expanded suite has 75 passing groups; five affected
+clock-controller objects plus CRM v2 compile for ARM64. This fixes a
+source-level omission, not a proven handset ACK failure. Timeout logs now
+put request/IRQ state ahead of the larger dump for the next matched test.

@@ -1,5 +1,45 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## Camera controller runtime dependencies (2026-12-09)
+
+Comparison against the native 6.12 tree at
+`23e07c3b630e3ebf252a55485d5eb49f6cb9fa66` found a missing runtime-PM
+sequence in the 6.18 CAMCC port. Native `qcom_cc_runtime_resume()` votes
+regulator level 1 (RETENTION on this tree), requests peak interconnect
+bandwidth 1, then enables the interface clock. The port only used
+`pm_clk_resume()`. A TITAN GDSC vote does not cover accesses before the
+functional power domain is enabled, and clock Fmax votes do not represent
+controller register access after handoff.
+
+CAMCC now obtains the named `cam-to-ddr` path, keeps an independent
+RETENTION floor on MM/MX/MXC while runtime-active, and explicitly prepares
+and enables `iface` after voltage and bandwidth succeed. The access floor
+is aggregated with functional/handoff votes, so it cannot lower a live
+clock's corner. Resume unwinds in reverse order; failed suspend restores
+the active prerequisites and returns the original failure. Explicit clock
+acquisition also propagates supplier deferral instead of retaining an
+error entry in the PM-clock list. PLL operation tables are initialized
+before the voltage wrappers copy them.
+
+CRM timeout output now records the failed request and its IRQ enable,
+pending and in-progress snapshot before the full register dump. It leaves
+the outstanding transaction protected; a timeout does not claim success
+or permit unsafe slot reuse.
+
+Validation: 75 host regression groups pass, including runtime access
+ordering, partial rail failures, Fmax/handoff aggregation and suspend
+rollback. ARM64 WERROR object compilation passes for CAMCC, GCC, DISPCC,
+GPUCC, CAMBISTMCLKCC and CRM v2. These are object builds under the existing
+qualification configuration, not full image/module-linkage validation.
+
+The runtime sequence omission is confirmed in source; its causal role in
+the original handset CRM timeout remains unconfirmed. Recovered v47
+unblock captures were taken with the camera quarantined and do not contain
+that original request/IRQ snapshot. Keep the deployed camera quarantine
+until a matched kernel test establishes ACK and camera bring-up behavior.
+Charging and fingerprint handset validation remain outstanding under the
+native-wired profile; this change does not establish either as working.
+
 ## Wired teardown and camera enable rollback (2026-12-09)
 
 Camera module pairing: `android_kernel_xiaomi_sm8850-modules` commit
