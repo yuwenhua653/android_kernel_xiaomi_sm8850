@@ -235,7 +235,6 @@ struct qcom_flash_data {
 	struct device		*dev;
 	struct v4l2_flash	**v4l2_flash;
 	struct regmap_field     *r_fields[REG_MAX_COUNT];
-	struct power_supply	*batt_psy;
 	struct iio_channel	**iio_channels;
 	spinlock_t              lock;
 	enum hw_type		hw_type;
@@ -844,14 +843,11 @@ static int qcom_flash_led_voltage_headroom_get(struct qcom_flash_data *flash_dat
 }
 
 /*
- * Myron's stock MCA proxy implements BATTERY_RESISTANCE as a fixed 100 mOhm
- * model (100000 uOhm), not a live gauge reading.  The generic QTI provider
- * correctly rejects MCA-owned supplies; do not remove its ownership check or
- * export the same symbol from a second module.  Keep this compatibility model
- * local to the observed PMH0101 + MCA battery pairing.  Voltage/current reads,
- * dynamic budgeting and PMIC protections below still apply.
+ * The Myron and Nezha 407 MCA proxies return 100 mOhm for BATTERY_RESISTANCE.
+ * The Nezha battery strategy also uses measured pack voltage for both voltage
+ * properties. Its standalone BQ27Z561 supplies only VOLTAGE_NOW.
  */
-#define MYRON_MCA_RBATT_MODEL_UOHM 100000
+#define MCA_RBATT_MODEL_UOHM 100000
 
 static bool qcom_flash_is_pmh0101(struct qcom_flash_data *flash_data)
 {
@@ -860,29 +856,39 @@ static bool qcom_flash_is_pmh0101(struct qcom_flash_data *flash_data)
 					"qcom,pmh0101-flash-led");
 }
 
-static bool qcom_flash_uses_mca_model(struct qcom_flash_data *flash_data)
+static bool qcom_flash_is_nezha_bq_pack(struct power_supply *psy)
 {
-	struct power_supply *psy = flash_data->batt_psy;
+	struct power_supply *bms;
+	bool match;
 
-	return qcom_flash_is_pmh0101(flash_data) && psy &&
-		psy->dev.parent &&
-		of_device_is_compatible(psy->dev.parent->of_node,
-					"mca,business_battery");
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return false;
+	if (psy->of_node)
+		return of_device_is_compatible(psy->of_node, "ti,bq27z561");
+
+	/* The board-level pack and its I2C BMS share the same gauge instance. */
+	bms = power_supply_get_by_name("bms");
+	if (!bms)
+		return false;
+	match = of_device_is_compatible(bms->of_node, "ti,bq27z561") &&
+		power_supply_get_drvdata(bms) &&
+		power_supply_get_drvdata(bms) == power_supply_get_drvdata(psy);
+	power_supply_put(bms);
+	return match;
 }
 
 static int __qcom_flash_led_get_max_avail_current(
-		struct qcom_flash_data *flash_data, int *max_current_ma)
+		struct qcom_flash_data *flash_data, struct power_supply *psy,
+		int *max_current_ma)
 {
 	int rbatt_uohm, ocv_uv, ibatt_now_ua, voltage_hdrm_mv;
 	int64_t ibatt_safe_ua, i_flash_ua, i_avail_ua, vflash_vdip,
 		vph_flash_uv, vin_flash_uv, p_flash_fw;
 	union power_supply_propval prop = {};
+	bool nezha_bq = false;
 	int rc;
 
-	if (!flash_data->batt_psy)
-		flash_data->batt_psy = power_supply_get_by_name("battery");
-
-	if (!flash_data->batt_psy) {
+	if (!psy) {
 		/* The production PMH0101 board requires battery data. */
 		if (qcom_flash_is_pmh0101(flash_data))
 			return -ENODEV;
@@ -890,10 +896,14 @@ static int __qcom_flash_led_get_max_avail_current(
 		return 0;
 	}
 
+	if (!flash_data->use_smb_battery_interface && qcom_flash_is_pmh0101(flash_data))
+		nezha_bq = qcom_flash_is_nezha_bq_pack(psy);
+
 	if (flash_data->use_smb_battery_interface) {
 		rc = qcom_flash_iio_getprop(flash_data, RBATT, &rbatt_uohm);
-	} else if (qcom_flash_uses_mca_model(flash_data)) {
-		rbatt_uohm = MYRON_MCA_RBATT_MODEL_UOHM;
+	} else if (nezha_bq || (qcom_flash_is_pmh0101(flash_data) && psy->dev.parent &&
+		   of_device_is_compatible(psy->dev.parent->of_node, "mca,business_battery"))) {
+		rbatt_uohm = MCA_RBATT_MODEL_UOHM;
 		rc = 0;
 		dev_info_once(flash_data->dev,
 			"using OEM MCA battery model: %d uOhm\n", rbatt_uohm);
@@ -921,18 +931,19 @@ static int __qcom_flash_led_get_max_avail_current(
 			return rc;
 		}
 	} else {
-		rc = power_supply_get_property(flash_data->batt_psy,
-					POWER_SUPPLY_PROP_VOLTAGE_OCV, &prop);
+		rc = power_supply_get_property(psy, nezha_bq ? POWER_SUPPLY_PROP_VOLTAGE_NOW :
+					       POWER_SUPPLY_PROP_VOLTAGE_OCV, &prop);
 		if (rc < 0) {
 			dev_err(flash_data->dev,
 					"Failed to get battery OCV, rc=%d\n", rc);
 			return rc;
 		}
 		ocv_uv = prop.intval;
+		if (nezha_bq && ocv_uv <= 0)
+			return -ERANGE;
 	}
 
-	rc = power_supply_get_property(flash_data->batt_psy,
-		POWER_SUPPLY_PROP_CURRENT_NOW, &prop);
+	rc = power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_NOW, &prop);
 	if (rc < 0) {
 		pr_err("Failed to get battery current, rc=%d\n", rc);
 		return rc;
@@ -979,8 +990,14 @@ int qcom_flash_led_get_max_avail_current(
 {
 	struct led_classdev_flash *fled_cdev = lcdev_to_flcdev(led_cdev);
 	struct qcom_flash_led *led = flcdev_to_qcom_fled(fled_cdev);
+	struct power_supply *psy;
+	int rc;
 
-	return __qcom_flash_led_get_max_avail_current(led->flash_data, max_current_ma);
+	psy = power_supply_get_by_name("battery");
+	rc = __qcom_flash_led_get_max_avail_current(led->flash_data, psy, max_current_ma);
+	if (psy)
+		power_supply_put(psy);
+	return rc;
 }
 EXPORT_SYMBOL_GPL(qcom_flash_led_get_max_avail_current);
 
