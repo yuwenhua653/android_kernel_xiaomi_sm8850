@@ -2913,28 +2913,39 @@ static int cam_crm_level(struct cam_crm_clock *clock, unsigned long request,
 			break;
 		}
 	}
-	pm_runtime_put(dev);
 	if (ret < 0)
-		return ret;
-	if (!last_level)
-		return -ERANGE;
+		goto out;
+	if (!last_level) {
+		ret = -ERANGE;
+		goto out;
+	}
 	/* clk_round_rate(ULONG_MAX) queries the highest usable MMRM corner. */
 	if (!*rounded)
 		*rounded = prev;
 	if (req) {
-		long prate = clk_hw_round_rate(parent, parent_rate);
+		struct clk_rate_request parent_req;
 
-		if (prate < 0)
-			return prate;
+		/* clk_hw_round_rate() hides provider errors by returning zero. */
+		clk_hw_init_rate_request(parent, &parent_req, parent_rate);
+		ret = __clk_determine_rate(parent, &parent_req);
+		if (ret)
+			goto out;
+		if (!parent_req.rate) {
+			ret = -ERANGE;
+			goto out;
+		}
 		/* CRM selects the hardware mux, but CCF must track its LUT parent
 		 * to prepare the PLL before cam_prepare() submits the active vote.
 		 * Keeping the boot XO parent can leave CAMNOC waiting for a stopped
 		 * PLL, especially at LOW_SVS_D1 where AHB clocks use PLL6.
 		 */
 		req->best_parent_hw = parent;
-		req->best_parent_rate = prate;
+		req->best_parent_rate = parent_req.rate;
 	}
-	return last_level;
+	ret = last_level;
+out:
+	pm_runtime_put(dev);
+	return ret;
 }
 
 static int cam_vote_bw(enum crm_drv_type type, u32 client, u32 node, u32 state,

@@ -32,3 +32,12 @@ Observers start after all camera components bind, and stop/drain before any
 component teardown. Tests cover callback holes, OOM, fault budgets, partial
 registration rollback, snapshot ordering and stop/restart; camera objects build.
 Fast charge and fingerprint enablement are unchanged by this patch.
+
+Final CCF contract correction: Linux 6.18 clk_hw_round_rate() returns an
+unsigned rate and folds provider errors into zero. Use an initialized parent
+request with __clk_determine_rate() instead, preserve its error, reject a zero
+parent rate and retain controller runtime access through the parent query.
+The regression now uses the actual int-returning API contract, checks that
+failed/zero-rate queries leave the caller's parent selection untouched and
+requires active runtime PM throughout the query. The earlier host stub's
+negative return from clk_hw_round_rate() was not a valid 6.18 API model.

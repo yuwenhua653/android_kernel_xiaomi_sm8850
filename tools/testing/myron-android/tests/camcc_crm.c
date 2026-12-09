@@ -40,7 +40,7 @@ static int cam_crmc[8], pm_err, reg_err, missing;
 static struct device dev;
 static struct clk_hw parent, xo;
 static unsigned fixture_vcd = 6;
-static int parent_round_error;
+static int parent_round_error, parent_zero_rate;
 static struct device *clk_hw_get_dev(struct clk_hw *hw)
 {
 	return &dev;
@@ -112,10 +112,21 @@ static int cam_vote_bw(enum crm_drv_type t, u32 client, u32 node, u32 state,
 	peak = ib;
 	return 0;
 }
-static long clk_hw_round_rate(struct clk_hw *p, unsigned long rate)
+static void clk_hw_init_rate_request(const struct clk_hw *p,
+				     struct clk_rate_request *req, unsigned long rate)
 {
 	assert(p == &parent || p == &xo);
-	return parent_round_error ? parent_round_error : (long)rate;
+	*req = (struct clk_rate_request) { .rate = rate, .max_rate = ULONG_MAX };
+}
+static int __clk_determine_rate(struct clk_hw *p, struct clk_rate_request *req)
+{
+	assert((p == &parent || p == &xo) && dev.active);
+	assert(req->rate && !req->min_rate && req->max_rate == ULONG_MAX);
+	if (parent_round_error)
+		return parent_round_error;
+	if (parent_zero_rate)
+		req->rate = 0;
+	return 0;
 }
 /* DRIVER FUNCTIONS */
 int main(void)
@@ -180,10 +191,17 @@ int main(void)
 	assert(req.best_parent_hw == &parent && req.best_parent_rate == 900000000);
 	parent_round_error = -EIO;
 	req.rate = 200000000;
+	req.best_parent_hw = &xo;
+	req.best_parent_rate = 19200000;
 	assert(cam_determine(clk.hw, &req) == -EIO && !dev.active);
+	assert(req.best_parent_hw == &xo && req.best_parent_rate == 19200000);
 	parent_round_error = 0;
+	parent_zero_rate = 1;
+	assert(cam_determine(clk.hw, &req) == -ERANGE && !dev.active);
+	assert(req.best_parent_hw == &xo && req.best_parent_rate == 19200000);
+	parent_zero_rate = 0;
 	req.max_rate = 100000000;
 	assert(cam_determine(clk.hw, &req) == -ERANGE && !dev.active);
-	puts("PASS CAMCC LUT selects 600 MHz PLL parent for 200 MHz CAMNOC; maximum query, parent errors and bounds");
+	puts("PASS CAMCC LUT selects 600 MHz PLL parent for 200 MHz CAMNOC; maximum query, real determine errors, zero-rate rejection, active runtime PM and bounds");
 	puts("PASS CAMCC bandwidth votes, zero bandwidth on prepare, firmware LUT rounding, MMRM maximum corner, supplier errors, three-state vote rollback");
 }
