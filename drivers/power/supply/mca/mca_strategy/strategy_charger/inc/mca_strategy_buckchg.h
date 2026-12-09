@@ -127,6 +127,12 @@ struct mca_smartchg_data {
 struct strategy_buckchg_dev {
 	struct device *dev;
 	int strategy_init_done;
+	spinlock_t work_lock;
+	bool stopping, owns_controls;
+	bool strategy_registered, charge_if_registered, smartchg_registered;
+	bool thermal_registered, panel_registered;
+	struct mca_charge_if_ops *charge_if_ops;
+	struct mca_smartchg_if_ops *smartchg_ops;
 	/* dt config */
 	int support_multi_buck;
 	int batt_type;

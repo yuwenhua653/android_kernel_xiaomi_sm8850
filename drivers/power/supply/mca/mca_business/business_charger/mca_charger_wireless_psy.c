@@ -39,12 +39,11 @@
 
 static bool is_batt_available(struct wireless_psy_info *info)
 {
-	if (!info->batt_psy)
-		info->batt_psy = power_supply_get_by_name("battery");
+	struct power_supply *battery = power_supply_get_by_name("battery");
 
-	if (!info->batt_psy)
+	if (!battery)
 		return false;
-
+	power_supply_put(battery);
 	return true;
 }
 
@@ -172,11 +171,12 @@ static struct power_supply_desc _wireless_psy_desc = {
 void business_charger_update_wireless_psy(struct wireless_psy_info *info)
 {
 	power_supply_changed(info->wireless_psy);
-	if (!info->batt_psy)
-		info->batt_psy = power_supply_get_by_name("battery");
+	struct power_supply *battery = power_supply_get_by_name("battery");
 
-	if (info->batt_psy)
-		power_supply_changed(info->batt_psy);
+	if (battery) {
+		power_supply_changed(battery);
+		power_supply_put(battery);
+	}
 }
 
 static int charger_wireless_psy_init(struct wireless_psy_info *info)
@@ -186,7 +186,7 @@ static int charger_wireless_psy_init(struct wireless_psy_info *info)
 
 	wireless_cfg.drv_data = info;
 	wireless_cfg.fwnode = dev_fwnode(info->dev);
-	info->wireless_psy = devm_power_supply_register(
+	info->wireless_psy = power_supply_register(
 		info->dev, &_wireless_psy_desc, &wireless_cfg);
 	if (IS_ERR(info->wireless_psy)) {
 		mca_log_err("Couldn't register wireless power supply\n");
@@ -214,17 +214,15 @@ struct wireless_psy_info *business_charger_wireless_psy_init(struct device *dev)
 		return NULL;
 	}
 
-	info->batt_psy = power_supply_get_by_name("battery");
-	if (!info->batt_psy)
-		mca_log_err("get batt psy fail\n");
 
 	return info;
 }
 
 void business_charger_wireless_psy_deinit(struct wireless_psy_info *info)
 {
-	if (!info || !info->wireless_psy)
+	if (!info || IS_ERR_OR_NULL(info->wireless_psy))
 		return;
 
 	power_supply_unregister(info->wireless_psy);
+	info->wireless_psy = NULL;
 }

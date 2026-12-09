@@ -56,8 +56,14 @@ python3 tools/testing/myron-android/tests/check_native_wired_boards.py \
   --board-overlay "$BOARD_DTBO" --wired-overlay "$WIRED_DTBO" "$BASE_DIR"/*.dtb
 ```
 
-Remaining gates: the buck policy and business-charger teardown still need
-qualification before native MCA is promoted to the ordinary handset profile.
+The follow-up adds buck/business teardown, stoppable event processing,
+queue exclusion during teardown, checked callback publication, single-owner
+power-supply lifetimes and camera HW-vote rollback. The expanded host suite
+has 73 groups, and the changed MCA and camera objects build for ARM64.
+
+Remaining gates: final module linkage and matched-image checks, followed by
+handset charging/thermal tests and teardown under real PMIC link loss. Reverse
+charging and the wireless paths are not qualified by this wired profile.
 The CRM change returns a real error instead of panicking and does not recycle
 an unacknowledged request; it does not establish why the handset's original
 camera transaction lacked an ACK. Keep camera quarantine until a matched

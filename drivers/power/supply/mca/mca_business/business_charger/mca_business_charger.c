@@ -124,6 +124,15 @@ static int business_charger_parse_dt(struct business_charger *charger)
 	return 0;
 }
 
+static void business_charger_queue(struct business_charger *charger,
+	struct delayed_work *work, unsigned long delay)
+{
+	spin_lock(&charger->list_lock);
+	if (!charger->stopping)
+		schedule_delayed_work(work, delay);
+	spin_unlock(&charger->list_lock);
+}
+
 static void business_charger_add_event_node(unsigned long event, void *data,
 					    int size,
 					    struct business_charger *charger)
@@ -150,9 +159,15 @@ static void business_charger_add_event_node(unsigned long event, void *data,
 		}
 	}
 	spin_lock(&charger->list_lock);
+	if (charger->stopping) {
+		spin_unlock(&charger->list_lock);
+		kfree(event_node->data);
+		kfree(event_node);
+		return;
+	}
 	list_add_tail(&event_node->lnode, &charger->header);
 	spin_unlock(&charger->list_lock);
-	charger->thread_active = BUSINESS_CHARGER_THREAD_ACTIVE;
+	WRITE_ONCE(charger->thread_active, BUSINESS_CHARGER_THREAD_ACTIVE);
 	wake_up_interruptible(&charger->wait_que);
 }
 
@@ -385,12 +400,12 @@ business_charger_process_cap_change(struct business_charger *charger,
 	if (charger->real_type == XM_CHARGER_TYPE_PPS) {
 		cancel_delayed_work_sync(
 			&charger->report_quick_charge_type_work);
-		schedule_delayed_work(&charger->report_quick_charge_type_work,
+		business_charger_queue(charger, &charger->report_quick_charge_type_work,
 				      0);
 	} else {
 		cancel_delayed_work_sync(
 			&charger->report_quick_charge_type_work);
-		schedule_delayed_work(&charger->report_quick_charge_type_work,
+		business_charger_queue(charger, &charger->report_quick_charge_type_work,
 				      msecs_to_jiffies(250));
 	}
 
@@ -574,7 +589,7 @@ static void business_charger_process_wireless_online_change(
 		mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE, event,
 					  wls_active_flag);
 	} else
-		schedule_delayed_work(&charger->delay_report_status_work,
+		business_charger_queue(charger, &charger->delay_report_status_work,
 				      msecs_to_jiffies(500));
 
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_REV_WIRELESS, event,
@@ -610,7 +625,7 @@ business_charger_process_usb_sns_func(struct business_charger *charger,
 
 	if (!usb_present) {
 		if (!fw_update)
-			schedule_delayed_work(&charger->delay_enable_rx_work,
+			business_charger_queue(charger, &charger->delay_enable_rx_work,
 					      msecs_to_jiffies(375));
 	} else {
 		platform_class_wireless_set_enable_mode(WIRELESS_ROLE_MASTER,
@@ -862,7 +877,7 @@ business_charger_process_pmic_init_done(struct business_charger *charger)
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 				  MCA_EVENT_PMIC_INIT_DONE, 1);
 	if (charger->wls_support)
-		schedule_delayed_work(&charger->pmic_init_done_notify_work, 0);
+		business_charger_queue(charger, &charger->pmic_init_done_notify_work, 0);
 }
 
 static unsigned int business_charger_pmic_retry_ms(unsigned int retries)
@@ -904,7 +919,7 @@ business_charger_pmic_init_done_notify_work(struct work_struct *work)
 				    strategy_class_fg_ops_is_init_ok(), delay_ms);
 		if (charger->pmic_init_retries < 58)
 			charger->pmic_init_retries++;
-		schedule_delayed_work(&charger->pmic_init_done_notify_work,
+		business_charger_queue(charger, &charger->pmic_init_done_notify_work,
 				      msecs_to_jiffies(delay_ms));
 		return;
 	}
@@ -1062,7 +1077,7 @@ business_charger_process_batt_health_change(struct business_charger *charger,
 {
 	business_charger_update_wired_quick_charge_type(charger);
 	if (charger->real_type == XM_CHARGER_TYPE_PPS)
-		schedule_delayed_work(&charger->report_quick_charge_type_work,
+		business_charger_queue(charger, &charger->report_quick_charge_type_work,
 				      0);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS, event, 0);
 }
@@ -1233,15 +1248,19 @@ business_charger_process_sbu_lpd_status_change(struct business_charger *charger,
 
 static void business_charger_process_event(struct business_charger *charger)
 {
-	struct charger_event_lis_node *event_node, *temp_node;
+	struct charger_event_lis_node *event_node;
 	int data[2] = { 0 };
 
-	while (!list_empty(&charger->header)) {
+	for (;;) {
 		spin_lock(&charger->list_lock);
-		list_for_each_entry_safe(event_node, temp_node,
-					 &charger->header, lnode) {
-			list_del(&event_node->lnode);
+		if (charger->stopping || list_empty(&charger->header)) {
 			spin_unlock(&charger->list_lock);
+			break;
+		}
+		event_node = list_first_entry(&charger->header,
+					     struct charger_event_lis_node, lnode);
+		list_del(&event_node->lnode);
+		spin_unlock(&charger->list_lock);
 
 			mca_log_info("event_node->event: %d\n",
 				     event_node->event);
@@ -1434,12 +1453,9 @@ static void business_charger_process_event(struct business_charger *charger)
 				break;
 			}
 			}
-			spin_lock(&charger->list_lock);
-			kfree(event_node->data);
-			kfree(event_node);
-		}
-		spin_unlock(&charger->list_lock);
-	};
+		kfree(event_node->data);
+		kfree(event_node);
+	}
 }
 
 /* Standard usb_type definitions similar to power_supply_sysfs.c */
@@ -1798,18 +1814,25 @@ static void business_charger_sysfs_remove_group(struct device *dev)
 static int business_charger_event_thread(void *args)
 {
 	struct business_charger *charger = args;
+	int ret;
 
+	if (kthread_should_stop())
+		return 0;
 	business_charger_process_online_change(charger, MCA_EVENT_USB_CONNECT);
-	business_charger_process_wireless_online_change(
-		charger, MCA_EVENT_WIRELESS_CONNECT);
+	if (charger->wls_support)
+		business_charger_process_wireless_online_change(
+			charger, MCA_EVENT_WIRELESS_CONNECT);
 
-	while (1) {
-		wait_event_interruptible(charger->wait_que,
-					 (charger->thread_active ==
-					  BUSINESS_CHARGER_THREAD_ACTIVE));
-		charger->thread_active = 0;
+	for (;;) {
+		ret = wait_event_interruptible(charger->wait_que,
+			kthread_should_stop() || READ_ONCE(charger->thread_active));
+		if (kthread_should_stop())
+			break;
+		if (ret)
+			continue;
+		WRITE_ONCE(charger->thread_active, 0);
 		business_charger_process_event(charger);
-	};
+	}
 	return 0;
 }
 
@@ -1960,42 +1983,95 @@ static struct mca_log_charge_log_ops g_business_charger_log_ops = {
 	.dump_log_context = business_charge_dump_log_context,
 };
 
+/* Stop producers before draining events and delayed work. Can run twice. */
+static void business_charger_quiesce(struct business_charger *charger)
+{
+	struct charger_event_lis_node *event, *next;
+
+	spin_lock(&charger->list_lock);
+	WRITE_ONCE(charger->stopping, true);
+	spin_unlock(&charger->list_lock);
+	if (charger->notifiers_registered & BIT(5)) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_SUBPMIC_INFO,
+						  &charger->debug_nb);
+		charger->notifiers_registered &= ~BIT(5);
+	}
+	if (charger->notifiers_registered & BIT(4)) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CP_INFO,
+						  &charger->cp_info_nb);
+		charger->notifiers_registered &= ~BIT(4);
+	}
+	if (charger->notifiers_registered & BIT(3)) {
+		mca_event_block_notify_unregister(MCA_EVENT_CHARGE_STATUS,
+						  &charger->chg_sts_nb);
+		charger->notifiers_registered &= ~BIT(3);
+	}
+	if (charger->notifiers_registered & BIT(2)) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_HW_INFO,
+						  &charger->hw_info_nb);
+		charger->notifiers_registered &= ~BIT(2);
+	}
+	if (charger->notifiers_registered & BIT(1)) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGE_TYPE,
+						  &charger->type_change_nb);
+		charger->notifiers_registered &= ~BIT(1);
+	}
+	if (charger->notifiers_registered & BIT(0)) {
+		mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT,
+						  &charger->connect_nb);
+		charger->notifiers_registered &= ~BIT(0);
+	}
+	if (charger->sysfs_registered) {
+		business_charger_sysfs_remove_group(charger->dev);
+		charger->sysfs_registered = false;
+	}
+	if (charger->debugfs_registered) {
+		mca_debugfs_remove_group("business_charger", charger);
+		charger->debugfs_registered = false;
+	}
+	if (charger->log_registered) {
+		mca_log_charge_log_unregister(MCA_CHARGE_LOG_ID_BUSINESS_CHG,
+					    &g_business_charger_log_ops, charger);
+		charger->log_registered = false;
+	}
+	if (charger->event_task) {
+		kthread_stop(charger->event_task);
+		charger->event_task = NULL;
+	}
+	cancel_delayed_work_sync(&charger->delay_report_status_work);
+	cancel_delayed_work_sync(&charger->delay_enable_rx_work);
+	cancel_delayed_work_sync(&charger->reset_rx_work);
+	cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
+	cancel_delayed_work_sync(&charger->wireless_rerun_usb_sns_work);
+	cancel_delayed_work_sync(&charger->pmic_init_done_notify_work);
+	/* No producer or consumer can touch this list now. */
+	list_for_each_entry_safe(event, next, &charger->header, lnode) {
+		list_del(&event->lnode);
+		kfree(event->data);
+		kfree(event);
+	}
+	if (charger->online_wake_lock) {
+		wakeup_source_unregister(charger->online_wake_lock);
+		charger->online_wake_lock = NULL;
+	}
+}
+
 static int business_charger_probe(struct platform_device *pdev)
 {
 	struct business_charger *charger;
-	static int probe_cnt;
-	int rc = 0;
+	int rc;
 
-	mca_log_err("probe begin cnt %d\n", ++probe_cnt);
 	charger = devm_kzalloc(&pdev->dev, sizeof(*charger), GFP_KERNEL);
 	if (!charger)
 		return -ENOMEM;
-
 	charger->dev = &pdev->dev;
 	platform_set_drvdata(pdev, charger);
 	rc = business_charger_parse_dt(charger);
-	if (rc < 0) {
-		mca_log_err(" Couldn't parse device tree rc=%d\n", rc);
+	if (rc)
 		return rc;
-	}
-
-	charger->usb_psy_info = business_charger_usb_psy_init(charger->dev);
-	if (!charger->usb_psy_info) {
-		mca_log_err("Couldn't init usb psy rc=%d\n", rc);
-		return -EINVAL;
-	}
-
-	charger->wls_psy_info =
-		business_charger_wireless_psy_init(charger->dev);
-	if (!charger->wls_psy_info) {
-		mca_log_err("Couldn't init wireless psy rc=%d\n", rc);
-		return -EINVAL;
-	}
-
 	INIT_LIST_HEAD(&charger->header);
 	spin_lock_init(&charger->list_lock);
 	init_waitqueue_head(&charger->wait_que);
-	charger->usb_psy_info->charge_enable = 1;
 	charger->abnormal_info.asuint32 = 0;
 	charger->abnormal_info.batt_auth_failed = 1;
 	INIT_DELAYED_WORK(&charger->delay_report_status_work,
@@ -2011,108 +2087,108 @@ static int business_charger_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&charger->pmic_init_done_notify_work,
 			  business_charger_pmic_init_done_notify_work);
 
-	charger->connect_nb.notifier_call =
-		business_charger_notifier_connect_cb;
-	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT,
-					     &charger->connect_nb);
+	charger->usb_psy_info = business_charger_usb_psy_init(charger->dev);
+	if (!charger->usb_psy_info) {
+		rc = -ENODEV;
+		goto fail;
+	}
+	charger->usb_psy_info->charge_enable = 1;
+	charger->wls_psy_info = business_charger_wireless_psy_init(charger->dev);
+	if (!charger->wls_psy_info) {
+		rc = -ENODEV;
+		goto fail;
+	}
+	charger->online_wake_lock = wakeup_source_register(charger->dev, "charger_wakelock");
+	if (!charger->online_wake_lock) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	charger->connect_nb.notifier_call = business_charger_notifier_connect_cb;
+	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT, &charger->connect_nb);
 	if (rc) {
 		rc = -EPROBE_DEFER;
-		goto reg_notify_fail2;
+		goto fail;
 	}
-
-	charger->type_change_nb.notifier_call =
-		business_charger_notifier_type_cb;
-	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGE_TYPE,
-					     &charger->type_change_nb);
+	charger->notifiers_registered |= BIT(0);
+	charger->type_change_nb.notifier_call = business_charger_notifier_type_cb;
+	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGE_TYPE, &charger->type_change_nb);
 	if (rc) {
 		rc = -EPROBE_DEFER;
-		goto reg_notify_fail1;
+		goto fail;
 	}
-
+	charger->notifiers_registered |= BIT(1);
 	charger->hw_info_nb.notifier_call = business_charger_notifier_hw_cb;
-	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_HW_INFO,
-					     &charger->hw_info_nb);
+	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_HW_INFO, &charger->hw_info_nb);
 	if (rc) {
 		rc = -EPROBE_DEFER;
-		goto reg_notify_fail3;
+		goto fail;
 	}
-
-	charger->chg_sts_nb.notifier_call =
-		business_charger_notifier_chg_sts_cb;
-	rc = mca_event_block_notify_register(MCA_EVENT_CHARGE_STATUS,
-					     &charger->chg_sts_nb);
+	charger->notifiers_registered |= BIT(2);
+	charger->chg_sts_nb.notifier_call = business_charger_notifier_chg_sts_cb;
+	rc = mca_event_block_notify_register(MCA_EVENT_CHARGE_STATUS, &charger->chg_sts_nb);
 	if (rc) {
 		rc = -EPROBE_DEFER;
-		goto reg_notify_fail4;
+		goto fail;
 	}
-
-	charger->cp_info_nb.notifier_call =
-		business_charger_notifier_cp_info_cb;
-	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CP_INFO,
-					     &charger->cp_info_nb);
+	charger->notifiers_registered |= BIT(3);
+	charger->cp_info_nb.notifier_call = business_charger_notifier_cp_info_cb;
+	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_CP_INFO, &charger->cp_info_nb);
 	if (rc) {
 		rc = -EPROBE_DEFER;
-		goto reg_notify_fail5;
+		goto fail;
 	}
-
+	charger->notifiers_registered |= BIT(4);
 	charger->debug_nb.notifier_call = business_charger_notifier_debug_cb;
-	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_SUBPMIC_INFO,
-					     &charger->debug_nb);
+	rc = mca_event_block_notify_register(MCA_EVENT_TYPE_SUBPMIC_INFO, &charger->debug_nb);
 	if (rc) {
 		rc = -EPROBE_DEFER;
-		goto reg_notify_fail6;
+		goto fail;
 	}
-
-	schedule_delayed_work(&charger->wireless_rerun_usb_sns_work,
-			      msecs_to_jiffies(2500));
-	schedule_delayed_work(&charger->pmic_init_done_notify_work, 0);
-
-	charger->online_wake_lock =
-		wakeup_source_register(charger->dev, "charger_wakelock");
-	if (!charger->online_wake_lock)
-		mca_log_err("reg wakelock failed\n");
-	kthread_run(business_charger_event_thread, charger,
-		    "charger_event_thread");
-	if (business_charger_sysfs_create_group(charger))
-		mca_log_err("create sysfs failed\n");
-	mca_debugfs_create_group("business_charger",
-				 g_business_charge_debugfs_field_tbl,
-				 BUSINESS_CHARGER_DEBUGFS_ATTRS_SIZE, charger);
+	charger->notifiers_registered |= BIT(5);
+	rc = business_charger_sysfs_create_group(charger);
+	if (rc)
+		goto fail;
+	charger->sysfs_registered = true;
+	rc = mca_debugfs_create_group("business_charger",
+		g_business_charge_debugfs_field_tbl, BUSINESS_CHARGER_DEBUGFS_ATTRS_SIZE, charger);
+	if (!rc)
+		charger->debugfs_registered = true;
+	else
+		dev_warn(charger->dev, "optional debugfs unavailable: %d\n", rc);
 	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_BUSINESS_CHG,
-				    &g_business_charger_log_ops, charger);
-	mca_log_err("probe success\n");
+				  &g_business_charger_log_ops, charger);
+	charger->log_registered = true;
+	charger->event_task = kthread_run(business_charger_event_thread, charger,
+					 "charger_event_thread");
+	if (IS_ERR(charger->event_task)) {
+		rc = PTR_ERR(charger->event_task);
+		charger->event_task = NULL;
+		goto fail;
+	}
+	business_charger_queue(charger, &charger->wireless_rerun_usb_sns_work,
+			       msecs_to_jiffies(2500));
+	business_charger_queue(charger, &charger->pmic_init_done_notify_work, 0);
 	return 0;
 
-reg_notify_fail6:
-	(void)mca_event_block_notify_unregister(MCA_EVENT_TYPE_CP_INFO,
-						&charger->cp_info_nb);
-reg_notify_fail5:
-	(void)mca_event_block_notify_unregister(MCA_EVENT_CHARGE_STATUS,
-						&charger->chg_sts_nb);
-reg_notify_fail4:
-	(void)mca_event_block_notify_unregister(MCA_EVENT_TYPE_HW_INFO,
-						&charger->hw_info_nb);
-reg_notify_fail3:
-	(void)mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGE_TYPE,
-						&charger->type_change_nb);
-reg_notify_fail1:
-	(void)mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT,
-						&charger->connect_nb);
-reg_notify_fail2:
+fail:
+	business_charger_quiesce(charger);
+	business_charger_wireless_psy_deinit(charger->wls_psy_info);
 	business_charger_usb_psy_deinit(charger->usb_psy_info);
-	mca_log_info("%s !!\n",
-		     rc == -EPROBE_DEFER ? "Over probe cnt max" : "OK");
-
 	return rc;
 }
 
 static void business_charger_remove(struct platform_device *pdev)
 {
-	business_charger_sysfs_remove_group(&pdev->dev);
+	struct business_charger *charger = platform_get_drvdata(pdev);
+
+	business_charger_quiesce(charger);
+	business_charger_wireless_psy_deinit(charger->wls_psy_info);
+	business_charger_usb_psy_deinit(charger->usb_psy_info);
 }
 
 static void business_charger_shutdown(struct platform_device *pdev)
 {
+	business_charger_quiesce(platform_get_drvdata(pdev));
 }
 
 static const struct of_device_id match_table[] = {

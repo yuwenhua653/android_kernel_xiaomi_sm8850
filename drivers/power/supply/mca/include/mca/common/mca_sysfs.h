@@ -111,4 +111,6 @@ int mca_debugfs_create_group(const char *dir_name,
 			     struct mca_debugfs_attr_info *attr_info,
 			     const int attr_size, void *dev_data);
 
+int mca_debugfs_remove_group(const char *dir_name, void *dev_data);
+
 #endif /* _MCA_COMMON_MCA_SYSFS_H_ */

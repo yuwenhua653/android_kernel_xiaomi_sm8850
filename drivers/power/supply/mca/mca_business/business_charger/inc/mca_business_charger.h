@@ -59,6 +59,10 @@ union charger_abnormal_info {
 struct business_charger {
 	struct device *dev;
 	struct chg_dt_props dt;
+	struct task_struct *event_task;
+	bool stopping;
+	bool sysfs_registered, debugfs_registered, log_registered;
+	unsigned int notifiers_registered;
 	struct usb_psy_info *usb_psy_info;
 	struct wireless_psy_info *wls_psy_info;
 	struct notifier_block connect_nb;

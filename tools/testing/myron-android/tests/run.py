@@ -92,6 +92,17 @@ if __name__ == "__main__":
     check("charge_guard", a.kernel / "drivers/power/supply/mca/include/mca/common/mca_charge_guard.h",
           ["mca_charge_require_thermal", "mca_charge_allow_power_path", "mca_charge_allow_enable"])
     native = a.kernel / "drivers/power/supply/mca"
+    check("charge_debugfs", native / "mca_common/mca_sysfs.c",
+          ["mca_debugfs_create_group", "mca_debugfs_remove_group"],
+          ["-I", str(a.kernel / "tools/include")])
+    check("business_shutdown", native / "mca_business/business_charger/mca_business_charger.c",
+          ["business_charger_queue", "business_charger_add_event_node",
+           "business_charger_quiesce", "business_charger_event_thread"],
+          ["-I", str(a.kernel / "tools/include")])
+    check("buck_shutdown", native / "mca_strategy/strategy_charger/mca_strategy_buckchg.c",
+          ["strategy_buckchg_queue", "strategy_buckchg_quiesce"])
+    check("camera_clk_enable", a.modules / "qcom/opensource/camera-kernel/drivers/cam_utils/cam_soc_util.c",
+          ["cam_soc_util_clk_enable"])
     check("charge_if_owners", native / "mca_common/mca_charge_interface.c",
           ["mca_charge_if_ops_register", "mca_charge_if_ops_unregister"])
     check("wireless_owners", native / "mca_platform/mca_platform_wireless_class.c",

@@ -198,11 +198,12 @@ void business_charger_update_usb_psy(int real_type, struct usb_psy_info *info)
 	}
 
 	power_supply_changed(info->usb_psy);
-	if (!info->batt_psy)
-		info->batt_psy = power_supply_get_by_name("battery");
+	struct power_supply *battery = power_supply_get_by_name("battery");
 
-	if (info->batt_psy)
-		power_supply_changed(info->batt_psy);
+	if (battery) {
+		power_supply_changed(battery);
+		power_supply_put(battery);
+	}
 }
 
 void business_usb_psy_event_process(struct usb_psy_info *info)
@@ -221,7 +222,7 @@ static int charger_usb_psy_init(struct usb_psy_info *info)
 	usb_cfg.drv_data = info;
 	usb_cfg.fwnode = dev_fwnode(info->dev);
 	info->usb_psy =
-		devm_power_supply_register(info->dev, &_usb_psy_desc, &usb_cfg);
+		power_supply_register(info->dev, &_usb_psy_desc, &usb_cfg);
 	if (IS_ERR(info->usb_psy)) {
 		mca_log_err("Couldn't register usb power supply\n");
 		return PTR_ERR(info->usb_psy);
@@ -247,9 +248,6 @@ struct usb_psy_info *business_charger_usb_psy_init(struct device *dev)
 		return NULL;
 	}
 
-	info->batt_psy = power_supply_get_by_name("battery");
-	if (!info->batt_psy)
-		mca_log_err("get batt psy fail\n");
 
 	mca_log_err("usb psy success\n");
 	return info;
@@ -257,8 +255,9 @@ struct usb_psy_info *business_charger_usb_psy_init(struct device *dev)
 
 void business_charger_usb_psy_deinit(struct usb_psy_info *info)
 {
-	if (!info || !info->usb_psy)
+	if (!info || IS_ERR_OR_NULL(info->usb_psy))
 		return;
 
 	power_supply_unregister(info->usb_psy);
+	info->usb_psy = NULL;
 }

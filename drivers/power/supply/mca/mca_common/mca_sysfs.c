@@ -399,11 +399,14 @@ static int mca_debugfs_template_show(struct seq_file *s, void *d)
 		return -ENOMEM;
 
 	ret = pattr->attr_info->show(pattr, buf);
-	seq_write(s, buf, ret);
+	if (ret >= 0 && ret <= PAGE_SIZE)
+		seq_write(s, buf, ret);
+	else if (ret > PAGE_SIZE)
+		ret = -EOVERFLOW;
 	kfree(buf);
 
 	pr_err("show:%s ret=%d\n", pattr->attr_info->file, ret);
-	return 0;
+	return ret < 0 ? ret : 0;
 }
 
 static ssize_t mca_debugfs_template_write(struct file *file,
@@ -450,64 +453,100 @@ static int mca_debugfs_template_open(struct inode *inode, struct file *file)
 }
 
 static const struct file_operations mca_debugfs_template_fops = {
+	.owner = THIS_MODULE,
 	.open = mca_debugfs_template_open,
 	.read = seq_read,
 	.write = mca_debugfs_template_write,
 	.release = single_release,
 };
 
-static struct dentry *mca_debugfs_get_or_create_dir(const char *dir_name)
-{
-	struct dentry *dir = NULL;
-
-	if (!g_mca_dbg_dir) {
-		pr_err("root directory is null");
-		return NULL;
-	}
-
-	mutex_lock(&g_mca_debugfs_dir_lock);
-	dir = debugfs_lookup(dir_name, g_mca_dbg_dir);
-	if (IS_ERR_OR_NULL(dir))
-		dir = debugfs_create_dir(dir_name, g_mca_dbg_dir);
-	if (IS_ERR_OR_NULL(dir)) {
-		pr_err("%s dir create fail", dir_name);
-		dir = NULL;
-	}
-	mutex_unlock(&g_mca_debugfs_dir_lock);
-	return dir;
-}
+struct mca_debugfs_group {
+	struct list_head node;
+	struct dentry *dir;
+	struct mca_debugfs_attr_data *attrs;
+	char *name;
+	void *owner;
+};
+static LIST_HEAD(mca_debugfs_groups);
 
 int mca_debugfs_create_group(const char *dir_name,
-			     struct mca_debugfs_attr_info *attr_info,
-			     const int attr_size, void *dev_data)
+	struct mca_debugfs_attr_info *attr_info, const int attr_size, void *dev_data)
 {
-	struct dentry *dir = NULL;
-	struct dentry *file = NULL;
-	struct mca_debugfs_attr_data *attr_data = NULL;
+	struct mca_debugfs_group *group, *entry;
+	struct dentry *file;
+	int i, ret = -ENOMEM;
 
-	dir = mca_debugfs_get_or_create_dir(dir_name);
-	if (!dir)
-		return -1;
-
-	attr_data = kcalloc(attr_size, sizeof(*attr_data), GFP_KERNEL);
-	if (!attr_data)
-		return -1;
-
-	for (int i = 0; i < attr_size; i++) {
-		attr_data[i].attr_info = &attr_info[i];
-		attr_data[i].private = dev_data;
-		file = debugfs_create_file(attr_info[i].file, attr_info[i].mode,
-					   dir, &attr_data[i],
-					   &mca_debugfs_template_fops);
-		if (file == NULL) {
-			pr_err("%s file create fail", attr_info[i].file);
-			kfree(attr_data);
-			return -1;
+	if (!dir_name || !attr_info || attr_size <= 0 || !dev_data)
+		return -EINVAL;
+	if (IS_ERR_OR_NULL(g_mca_dbg_dir))
+		return -ENODEV;
+	group = kzalloc(sizeof(*group), GFP_KERNEL);
+	if (!group)
+		return -ENOMEM;
+	group->name = kstrdup(dir_name, GFP_KERNEL);
+	group->attrs = kcalloc(attr_size, sizeof(*group->attrs), GFP_KERNEL);
+	group->owner = dev_data;
+	if (!group->name || !group->attrs)
+		goto free_group;
+	mutex_lock(&g_mca_debugfs_dir_lock);
+	list_for_each_entry(entry, &mca_debugfs_groups, node) {
+		if (!strcmp(entry->name, dir_name)) {
+			ret = -EEXIST;
+			goto unlock;
 		}
 	}
+	group->dir = debugfs_create_dir(dir_name, g_mca_dbg_dir);
+	if (IS_ERR_OR_NULL(group->dir)) {
+		ret = group->dir ? PTR_ERR(group->dir) : -ENOMEM;
+		goto unlock;
+	}
+	for (i = 0; i < attr_size; i++) {
+		group->attrs[i].attr_info = &attr_info[i];
+		group->attrs[i].private = dev_data;
+		file = debugfs_create_file(attr_info[i].file, attr_info[i].mode,
+			group->dir, &group->attrs[i], &mca_debugfs_template_fops);
+		if (IS_ERR_OR_NULL(file)) {
+			ret = file ? PTR_ERR(file) : -ENOMEM;
+			debugfs_remove_recursive(group->dir);
+			goto unlock;
+		}
+	}
+	list_add_tail(&group->node, &mca_debugfs_groups);
+	mutex_unlock(&g_mca_debugfs_dir_lock);
 	return 0;
+unlock:
+	mutex_unlock(&g_mca_debugfs_dir_lock);
+free_group:
+	kfree(group->attrs);
+	kfree(group->name);
+	kfree(group);
+	return ret;
 }
 EXPORT_SYMBOL(mca_debugfs_create_group);
+
+int mca_debugfs_remove_group(const char *dir_name, void *dev_data)
+{
+	struct mca_debugfs_group *group;
+
+	if (!dir_name || !dev_data)
+		return -EINVAL;
+	mutex_lock(&g_mca_debugfs_dir_lock);
+	list_for_each_entry(group, &mca_debugfs_groups, node) {
+		if (strcmp(group->name, dir_name) || group->owner != dev_data)
+			continue;
+		list_del(&group->node);
+		mutex_unlock(&g_mca_debugfs_dir_lock);
+		/* debugfs proxies drain active operations before attrs are freed. */
+		debugfs_remove_recursive(group->dir);
+		kfree(group->attrs);
+		kfree(group->name);
+		kfree(group);
+		return 0;
+	}
+	mutex_unlock(&g_mca_debugfs_dir_lock);
+	return -ENOENT;
+}
+EXPORT_SYMBOL_GPL(mca_debugfs_remove_group);
 
 static int mca_debugfs_init(void)
 {
@@ -529,6 +568,12 @@ int mca_debugfs_create_group(const char *dir_name,
 	return 0;
 }
 EXPORT_SYMBOL(mca_debugfs_create_group);
+
+int mca_debugfs_remove_group(const char *dir_name, void *dev_data)
+{
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_debugfs_remove_group);
 
 static int mca_debugfs_init(void)
 {

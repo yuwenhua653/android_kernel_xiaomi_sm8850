@@ -1,5 +1,43 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## Wired teardown and camera enable rollback (2026-12-09)
+
+Camera module pairing: `android_kernel_xiaomi_sm8850-modules` commit
+`ebc03b6955a4b0b6184f67c31915c54ba5911e76` (`myron-6.18`).
+
+The native buck policy now initializes all nine work items before publishing
+callbacks, checks each registration, retains per-device callback data and
+withdraws providers before draining work. All its queue paths share a stop
+gate, including the dedicated MCA queue and monitor rescheduling. Detach
+stable votables rather than freeing objects cached by consumers. Stop the
+owned buck/ADC paths after the workers drain, attempt ADC cleanup even when
+the charging stop fails, and permit a later cleanup call to retry failed
+stops. A duplicate probe that never acquired controls cannot stop the owner.
+
+The business-charger thread is retained and stoppable. Both shutdown and
+remove close the event/work gates, unregister six notifier subscriptions,
+withdraw sysfs/debugfs/log callbacks, join the thread, drain six delayed
+works and free pending events. Failed probe stages use the same cleanup.
+USB/wireless supplies have one explicit registration owner, avoiding the old
+manual-unregister/devres double release. Battery notifications use temporary
+references. Debugfs groups track their owner and release partial creations.
+
+The matching camera module change restores the previous CESTA hardware votes
+if a hardware vote, channel commit, subsequent software vote or CCF prepare
+fails after hardware voting was attempted. It preserves the original error, reports failed
+rollback and only advances the OPP level after successful clock enable.
+Clock indices and negative vote levels are bounded before indexing arrays.
+This does not identify the cause of the original CRM ACK timeout; camera
+quarantine in the deployed profile is retained.
+
+Validation: 73 host regression groups pass, including fault-injected buck and
+business teardown, partial debugfs publication and camera-clock rollback.
+ARM64 WERROR object builds pass for native MCA, mi_fp, CRM v2, Canoe CAMCC and
+the changed camera utility. This is still compile-only qualification with
+the configuration limits listed in the native-wired profile; final modpost,
+matched partition images, power-cycle/charger tests and biometric operation
+are not qualified by these results. No new flash package is included.
+
 ## Native wired, fingerprint and CRM candidate (2026-12-09)
 
 The opt-in [native-wired profile](profiles/native-wired/README.md) replaces
