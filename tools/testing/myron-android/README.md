@@ -1,5 +1,20 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## Native wired, fingerprint and CRM candidate (2026-12-09)
+
+The opt-in [native-wired profile](profiles/native-wired/README.md) replaces
+the v48 telemetry owners with the native wired stack and restores Xiaomi's
+mi_fp kernel interface. Its companion device-tree overlay removes the
+wireless-policy readiness dependency while preserving wired and thermal
+limits. Quick-charge removal now withdraws callbacks and drains its workers.
+CRM active requests no longer panic on timeout or reuse an unacknowledged
+slot, and asynchronous completions retire their slot correctly.
+
+ARM64 object builds, 69 host regressions, wired Kconfig resolution and the
+eight-base overlay property checks pass. No new matched boot/vendor_dlkm
+image or handset result is included. See the profile for the remaining
+charging lifecycle and camera qualification gates; deployed v48 is unchanged.
+
 ## v48 charging follow-up (2026-12-09)
 
 The handset reaches Android and Health discovers the `usb` supply at the

@@ -128,7 +128,8 @@ int mca_strategy_ops_register(unsigned int type, mca_strategy_func func,
 	entry->set_config = set_config;
 	entry->data = data;
 	mutex_lock(&strategy_ops_lock);
-	if (type == STRATEGY_FUNC_TYPE_JEITA &&
+	if ((type == STRATEGY_FUNC_TYPE_JEITA ||
+	     type == STRATEGY_FUNC_TYPE_QUICK_CHARGE) &&
 	    rcu_access_pointer(g_mca_stg_func[type])) {
 		mutex_unlock(&strategy_ops_lock);
 		kfree(entry);

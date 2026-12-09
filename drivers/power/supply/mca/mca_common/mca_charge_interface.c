@@ -17,6 +17,8 @@
  *
  */
 #include <linux/slab.h>
+#include <linux/srcu.h>
+#include <linux/mutex.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
@@ -81,7 +83,9 @@ static const char *const
 		[MCA_CHARGE_IF_CHG_TYPE_ALL] = "all",
 	};
 
-static struct mca_charge_if_ops *g_mca_charge_if_ops[MCA_CHARGE_IF_CHG_TYPE_END];
+static struct mca_charge_if_ops __rcu *g_mca_charge_if_ops[MCA_CHARGE_IF_CHG_TYPE_END];
+static DEFINE_MUTEX(charge_if_lock);
+DEFINE_STATIC_SRCU(charge_if_srcu);
 
 static int mca_charge_if_get_op_type(const char *type_name)
 {
@@ -102,7 +106,7 @@ static struct mca_charge_if_ops *mca_charge_if_get_ops(unsigned int type)
 	if (type >= ARRAY_SIZE(g_mca_charge_if_ops))
 		return NULL;
 
-	return g_mca_charge_if_ops[type];
+	return srcu_dereference(g_mca_charge_if_ops[type], &charge_if_srcu);
 }
 
 static const char *mca_charge_if_get_type_name(unsigned int type)
@@ -113,7 +117,7 @@ static const char *mca_charge_if_get_type_name(unsigned int type)
 	return g_mca_charge_if_op_type_table[type];
 }
 
-static int mca_charge_if_op_set(char *user, unsigned int type,
+static int __mca_charge_if_op_set(char *user, unsigned int type,
 				unsigned int sysfs_type, char *value)
 {
 	struct mca_charge_if_ops *if_ops = mca_charge_if_get_ops(type);
@@ -172,6 +176,15 @@ static int mca_charge_if_op_set(char *user, unsigned int type,
 	return ret;
 }
 
+static int mca_charge_if_op_set(char *user, unsigned int type, unsigned int sysfs_type, char *value)
+{
+	int idx = srcu_read_lock(&charge_if_srcu);
+	int ret = __mca_charge_if_op_set(user, type, sysfs_type, value);
+
+	srcu_read_unlock(&charge_if_srcu, idx);
+	return ret;
+}
+
 static int mca_charge_if_common_sysfs_set(char *user, unsigned int type,
 					  unsigned int sysfs_type, char *value)
 {
@@ -206,7 +219,7 @@ static int mca_charge_if_common_sysfs_set(char *user, unsigned int type,
 	return ret;
 }
 
-static int mca_charge_if_op_get(unsigned int sys_type, int chg_type, char *buf)
+static int __mca_charge_if_op_get(unsigned int sys_type, int chg_type, char *buf)
 {
 	struct mca_charge_if_ops *if_ops = NULL;
 	int ret = -1;
@@ -257,6 +270,15 @@ static int mca_charge_if_op_get(unsigned int sys_type, int chg_type, char *buf)
 	return 0;
 }
 
+static int mca_charge_if_op_get(unsigned int sys_type, int chg_type, char *buf)
+{
+	int idx = srcu_read_lock(&charge_if_srcu);
+	int ret = __mca_charge_if_op_get(sys_type, chg_type, buf);
+
+	srcu_read_unlock(&charge_if_srcu, idx);
+	return ret;
+}
+
 static int mca_charge_suspend_state_show(bool *suspend_sts)
 {
 	int ret = 0;
@@ -288,7 +310,7 @@ static int mca_charge_suspend_state_show(bool *suspend_sts)
 	return ret;
 }
 
-static int mca_charge_ship_mode_show(bool *pdata)
+static int __mca_charge_ship_mode_show(bool *pdata)
 {
 	struct mca_charge_if_ops *if_ops =
 		mca_charge_if_get_ops(MCA_CHARGE_IF_CHG_TYPE_BUCK);
@@ -300,6 +322,15 @@ static int mca_charge_ship_mode_show(bool *pdata)
 	if (if_ops->get_ship_mode_status)
 		ret = if_ops->get_ship_mode_status(pdata, if_ops->data);
 
+	return ret;
+}
+
+static int mca_charge_ship_mode_show(bool *pdata)
+{
+	int idx = srcu_read_lock(&charge_if_srcu);
+	int ret = __mca_charge_ship_mode_show(pdata);
+
+	srcu_read_unlock(&charge_if_srcu, idx);
 	return ret;
 }
 
@@ -467,11 +498,39 @@ int mca_charge_if_ops_register(struct mca_charge_if_ops *ops)
 		return -1;
 	}
 
-	g_mca_charge_if_ops[type] = ops;
+	mutex_lock(&charge_if_lock);
+	if (rcu_access_pointer(g_mca_charge_if_ops[type])) {
+		mutex_unlock(&charge_if_lock);
+		return -EBUSY;
+	}
+	rcu_assign_pointer(g_mca_charge_if_ops[type], ops);
+	mutex_unlock(&charge_if_lock);
 
 	return 0;
 }
 EXPORT_SYMBOL(mca_charge_if_ops_register);
+
+int mca_charge_if_ops_unregister(struct mca_charge_if_ops *ops)
+{
+	int type;
+
+	if (!ops || !ops->type_name)
+		return -EINVAL;
+	type = mca_charge_if_get_op_type(ops->type_name);
+	if (type < 0)
+		return -EINVAL;
+	mutex_lock(&charge_if_lock);
+	if (rcu_access_pointer(g_mca_charge_if_ops[type]) != ops) {
+		mutex_unlock(&charge_if_lock);
+		return -ENOENT;
+	}
+	RCU_INIT_POINTER(g_mca_charge_if_ops[type], NULL);
+	mutex_unlock(&charge_if_lock);
+	synchronize_srcu(&charge_if_srcu);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mca_charge_if_ops_unregister);
+
 
 static int mca_charge_if_probe(struct platform_device *pdev)
 {

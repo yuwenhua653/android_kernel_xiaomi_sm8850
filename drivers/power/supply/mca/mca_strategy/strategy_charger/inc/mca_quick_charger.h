@@ -449,6 +449,11 @@ struct mca_quick_charge_smartchg_data {
 };
 
 struct mca_quick_charge_info {
+	bool stopping;
+	bool strategy_registered, charge_if_registered, smartchg_registered;
+	bool reboot_registered;
+	struct mca_charge_if_ops *charge_if_ops;
+	struct mca_smartchg_if_ops *smartchg_ops;
 	struct device *dev;
 	struct mca_votable *input_suspend_voter;
 	struct mca_votable *buck_input_voter;

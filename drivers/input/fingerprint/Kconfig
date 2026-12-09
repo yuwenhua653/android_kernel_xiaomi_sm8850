@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config FINGERPRINT_MI_FP
+	tristate "Xiaomi Myron ultrasonic fingerprint interface"
+	depends on TARGET_PRODUCT_MYRON && INPUT && OF && GPIOLIB && REGULATOR
+	depends on NET && QCOM_PANEL_EVENT_NOTIFIER && DRM_PANEL
+	help
+	  Xiaomi mi_fp userspace ABI, GPIO IPC, power and panel notifications.
+	  The biometric HAL and trusted application remain responsible for
+	  enrollment and authentication. The module is named mi_fp.

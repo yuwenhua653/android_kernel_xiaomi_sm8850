@@ -92,6 +92,8 @@ if __name__ == "__main__":
     check("charge_guard", a.kernel / "drivers/power/supply/mca/include/mca/common/mca_charge_guard.h",
           ["mca_charge_require_thermal", "mca_charge_allow_power_path", "mca_charge_allow_enable"])
     native = a.kernel / "drivers/power/supply/mca"
+    check("charge_if_owners", native / "mca_common/mca_charge_interface.c",
+          ["mca_charge_if_ops_register", "mca_charge_if_ops_unregister"])
     check("wireless_owners", native / "mca_platform/mca_platform_wireless_class.c",
           ["platform_wireless_class_get_ic_ops",
            "platform_class_wireless_register_ops",
@@ -212,6 +214,13 @@ if __name__ == "__main__":
     check("crm_channel", a.kernel / "drivers/soc/qcom/crm-v2.c",
           ["crm_channel_switch_complete", "crm_write_pwr_states"])
     check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
+    fp = a.kernel / "drivers/input/fingerprint/mi_fp"
+    check("fingerprint_power", fp / "fp_platform.c", ["fp_power_on", "fp_power_off"])
+    check("fingerprint_read", fp / "fp_driver.c", ["fp_read"])
+    check("charge_quiesce", native / "mca_strategy/strategy_charger/mca_strategy_quickchg.c",
+          ["mca_quick_charge_quiesce"])
+    check("crm_active", a.kernel / "drivers/soc/qcom/crm-v2.c",
+          ["crm_vote_completion", "crm_vote_complete_irq", "crm_fill_cmd", "crm_send_cmd"])
     check_camera_rsc(a.kernel)
     check("camcc_crm", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_crm_level", "cam_sw_vote", "qcom_clk_crm_set_rate", "cam_prepare"])
     check("camera_pll", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_pll_prepare"])

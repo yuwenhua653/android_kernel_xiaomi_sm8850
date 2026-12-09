@@ -228,7 +228,7 @@ static int mca_quick_charge_msleep(int ms, struct mca_quick_charge_info *info)
 		(void)mca_strategy_func_get_status(
 			STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 			STRATEGY_STATUS_TYPE_ONLINE, &buck_online);
-		if (!info->online || info->force_stop ||
+		if (READ_ONCE(info->stopping) || !info->online || info->force_stop ||
 		    info->proc_data.type_chg || !buck_online) {
 			mca_log_err(
 				"sleep fast return, online: %d, force_stop: %d, type_chg: %d, buck_online: %d\n",
@@ -3335,7 +3335,11 @@ static void mca_quick_charge_try2_multi_path(struct mca_quick_charge_info *info)
 		mca_log_err("open path set cp mode fail\n");
 		return;
 	}
-	(void)platform_class_cp_set_charging_enable(cp_role, true);
+	ret = platform_class_cp_set_charging_enable(cp_role, true);
+	if (ret) {
+		platform_class_cp_enable_adc(cp_role, false);
+		return;
+	}
 	ret = mca_quick_charge_msleep(500, info);
 	if (ret)
 		return;
@@ -3511,6 +3515,9 @@ static void mca_quick_charge_pps_ptf_work(struct work_struct *work)
 		work, struct mca_quick_charge_info, pps_ptf_work.work);
 	static int check_mum;
 
+	if (READ_ONCE(info->stopping))
+		return;
+
 	if ((info->proc_data.adp_type == XM_CHARGER_TYPE_PD_VERIFY &&
 	     info->is_eu_model) ||
 	    info->fake_pps_ptf) {
@@ -3573,6 +3580,9 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 		work, struct mca_quick_charge_info, monitor_work.work);
 	int ret;
 	bool need_goto_taper = false;
+
+	if (READ_ONCE(info->stopping))
+		return;
 
 	if (!strategy_class_fg_is_chip_ok()) {
 		mca_log_info("fg i2c error, exit quick charging\n");
@@ -3652,6 +3662,9 @@ static void mca_quick_charge_vfc_work(struct work_struct *work)
 		container_of(work, struct mca_quick_charge_info, vfc_work.work);
 	int fsw_target;
 
+	if (READ_ONCE(info->stopping))
+		return;
+
 	if (!info->vfc_para.support_cp_vfc)
 		return;
 
@@ -3682,7 +3695,7 @@ static int mca_quick_charge_process_event(int event, int value, void *data)
 	struct mca_quick_charge_info *info = data;
 	int ret;
 
-	if (!data)
+	if (!data || READ_ONCE(info->stopping))
 		return -1;
 
 	mca_log_info("event: %d, value: %d\n", event, value);
@@ -5219,25 +5232,35 @@ static void mca_quick_charge_init_data(struct mca_quick_charge_info *info)
 	}
 }
 
+static void mca_quick_charge_quiesce(struct mca_quick_charge_info *info)
+{
+	int ret;
+
+	WRITE_ONCE(info->stopping, true);
+	WRITE_ONCE(info->force_stop, true);
+	WRITE_ONCE(info->online, false);
+	cancel_delayed_work_sync(&info->monitor_work);
+	cancel_delayed_work_sync(&info->pps_ptf_work);
+	cancel_delayed_work_sync(&info->vfc_work);
+	ret = platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
+	if (ret)
+		mca_log_err("master CP stop failed: %d\n", ret);
+	if (info->proc_data.cur_work_cp == MCA_QUICK_CHG_CP_DUAL ||
+	    info->proc_data.cur_work_cp == MCA_QUICK_CHG_CP_SLAVE) {
+		ret = platform_class_cp_set_charging_enable(CP_ROLE_SLAVE, false);
+		if (ret)
+			mca_log_err("slave CP stop failed: %d\n", ret);
+	}
+}
+
 static int mca_quick_charge_shutdown(struct notifier_block *nb,
 				     unsigned long action, void *data)
 {
 	struct mca_quick_charge_info *info = container_of(
 		nb, struct mca_quick_charge_info, shutdown_notifier);
-	struct mca_event_notify_data n_data = { 0 };
 
-	mca_log_err("receive shutdown\n");
-
-	if (info->online)
-		mca_vote(info->chg_disable_voter, "shutdown", true, 1);
-
-	n_data.event = "MCA_LOG_FULL_EVENT";
-	n_data.event_len = 18;
-	mca_event_report_uevent(&n_data);
-	msleep(20); // wait log dump
-
-	mca_log_err("end shutdown\n");
-	return 0;
+	mca_quick_charge_quiesce(info);
+	return NOTIFY_DONE;
 }
 
 static int mca_quick_charge_div1_single_voter_cb(struct mca_votable *votable,
@@ -5247,8 +5270,8 @@ static int mca_quick_charge_div1_single_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal effective_result :%d\n", effective_result);
 	info->thermal_cur[CHG_MODE_DIV1][MCA_QUICK_CHG_CH_SINGLE] =
@@ -5263,8 +5286,8 @@ static int mca_quick_charge_div1_multi_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal effective_result :%d\n", effective_result);
 	info->thermal_cur[CHG_MODE_DIV1][MCA_QUICK_CHG_CH_MULTI] =
@@ -5279,8 +5302,8 @@ static int mca_quick_charge_div2_single_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal effective_result :%d\n", effective_result);
 	info->thermal_cur[CHG_MODE_DIV2][MCA_QUICK_CHG_CH_SINGLE] =
@@ -5295,8 +5318,8 @@ static int mca_quick_charge_div2_multi_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal effective_result :%d\n", effective_result);
 	info->thermal_cur[CHG_MODE_DIV2][MCA_QUICK_CHG_CH_MULTI] =
@@ -5311,8 +5334,8 @@ static int mca_quick_charge_div4_single_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal effective_result :%d\n", effective_result);
 	info->thermal_cur[CHG_MODE_DIV4][MCA_QUICK_CHG_CH_SINGLE] =
@@ -5327,8 +5350,8 @@ static int mca_quick_charge_div4_multi_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal effective_result :%d\n", effective_result);
 	info->thermal_cur[CHG_MODE_DIV4][MCA_QUICK_CHG_CH_MULTI] =
@@ -5343,8 +5366,8 @@ static int mca_quick_charge_chg_disable_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->force_stop = effective_result;
 	mca_log_info("force_stop: %d\n", info->force_stop);
@@ -5361,8 +5384,8 @@ static int mca_quick_charge_chg_en_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->sysfs_data.chg_enable = effective_result;
 	if (!info->sysfs_data.chg_enable)
@@ -5379,8 +5402,8 @@ mca_quick_charge_single_chg_cur_voter_cb(struct mca_votable *votable,
 	struct mca_quick_charge_info *info = data;
 	int i;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->sysfs_data.chg_limit[MCA_QUICK_CHG_CH_SINGLE] = effective_result;
 	for (i = 0; i < MCA_QUICK_CHG_CH_MAX * CHG_MODE_MAX; i = i + 2) {
@@ -5401,8 +5424,8 @@ static int mca_quick_charge_thermal_flip_voter_cb(struct mca_votable *votable,
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_info("target thermal flip effective_result :%d\n",
 		     effective_result);
@@ -5419,8 +5442,8 @@ static int mca_quick_charge_multi_chg_cur_voter_cb(struct mca_votable *votable,
 	struct mca_quick_charge_info *info = data;
 	int i;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->sysfs_data.chg_limit[MCA_QUICK_CHG_CH_MULTI] = effective_result;
 	for (i = 1; i < MCA_QUICK_CHG_CH_MAX * CHG_MODE_MAX; i = i + 2) {
@@ -5434,62 +5457,92 @@ static int mca_quick_charge_multi_chg_cur_voter_cb(struct mca_votable *votable,
 	return 0;
 }
 
+static void mca_quick_charge_detach_voters(struct mca_quick_charge_info *info)
+{
+	struct mca_votable *extra[] = {
+		info->thermal_flip_voter, info->chg_disable_voter,
+		info->chg_en_voter, info->single_chg_cur_voter,
+		info->multi_chg_cur_voter,
+	};
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(info->voter); i++)
+		if (!IS_ERR_OR_NULL(info->voter[i]))
+			mca_votable_detach_callback(info->voter[i], info);
+	for (i = 0; i < ARRAY_SIZE(extra); i++)
+		if (!IS_ERR_OR_NULL(extra[i]))
+			mca_votable_detach_callback(extra[i], info);
+}
+
+static struct mca_votable *mca_quick_charge_voter(const char *name, int type,
+	int (*callback)(struct mca_votable *, void *, int, const char *),
+	int initial, void *data)
+{
+	struct mca_votable *voter = mca_find_votable(name);
+	int ret;
+
+	if (!voter)
+		return mca_create_votable(name, type, callback, initial, data);
+	ret = mca_votable_attach_callback(voter, callback, data);
+	return ret ? ERR_PTR(ret) : voter;
+}
+
 static int mca_quick_charge_create_voter(struct mca_quick_charge_info *info)
 {
 	struct mca_votable *smartchg_ichg_voter = NULL;
 
-	info->voter[0] = mca_create_votable(
+	info->voter[0] = mca_quick_charge_voter(
 		"div1_single", MCA_VOTE_MIN,
 		mca_quick_charge_div1_single_voter_cb, 0, info);
 	if (IS_ERR(info->voter[0]))
 		goto error;
-	info->voter[1] = mca_create_votable(
+	info->voter[1] = mca_quick_charge_voter(
 		"div1_multi", MCA_VOTE_MIN,
 		mca_quick_charge_div1_multi_voter_cb, 0, info);
 	if (IS_ERR(info->voter[1]))
 		goto error;
-	info->voter[2] = mca_create_votable(
+	info->voter[2] = mca_quick_charge_voter(
 		"div2_single", MCA_VOTE_MIN,
 		mca_quick_charge_div2_single_voter_cb, 0, info);
 	if (IS_ERR(info->voter[2]))
 		goto error;
-	info->voter[3] = mca_create_votable(
+	info->voter[3] = mca_quick_charge_voter(
 		"div2_multi", MCA_VOTE_MIN,
 		mca_quick_charge_div2_multi_voter_cb, 0, info);
 	if (IS_ERR(info->voter[3]))
 		goto error;
-	info->voter[4] = mca_create_votable(
+	info->voter[4] = mca_quick_charge_voter(
 		"div4_single", MCA_VOTE_MIN,
 		mca_quick_charge_div4_single_voter_cb, 0, info);
 	if (IS_ERR(info->voter[4]))
 		goto error;
-	info->voter[5] = mca_create_votable(
+	info->voter[5] = mca_quick_charge_voter(
 		"div4_multi", MCA_VOTE_MIN,
 		mca_quick_charge_div4_multi_voter_cb, 0, info);
 	if (IS_ERR(info->voter[5]))
 		goto error;
-	info->thermal_flip_voter = mca_create_votable(
+	info->thermal_flip_voter = mca_quick_charge_voter(
 		"thermal_flip", MCA_VOTE_MIN,
 		mca_quick_charge_thermal_flip_voter_cb, 0, info);
 	if (IS_ERR(info->thermal_flip_voter))
 		goto error;
 
-	info->chg_disable_voter = mca_create_votable(
+	info->chg_disable_voter = mca_quick_charge_voter(
 		"quick_chg_disable", MCA_VOTE_OR,
 		mca_quick_charge_chg_disable_voter_cb, 0, info);
 	if (IS_ERR(info->chg_disable_voter))
 		goto error;
 	info->chg_en_voter =
-		mca_create_votable("quick_chg_en", MCA_VOTE_AND,
+		mca_quick_charge_voter("quick_chg_en", MCA_VOTE_AND,
 				   mca_quick_charge_chg_en_voter_cb, 1, info);
 	if (IS_ERR(info->chg_en_voter))
 		goto error;
-	info->single_chg_cur_voter = mca_create_votable(
+	info->single_chg_cur_voter = mca_quick_charge_voter(
 		"single_chg_cur", MCA_VOTE_MIN,
 		mca_quick_charge_single_chg_cur_voter_cb, 0, info);
 	if (IS_ERR(info->single_chg_cur_voter))
 		goto error;
-	info->multi_chg_cur_voter = mca_create_votable(
+	info->multi_chg_cur_voter = mca_quick_charge_voter(
 		"multi_chg_cur", MCA_VOTE_MIN,
 		mca_quick_charge_multi_chg_cur_voter_cb, 0, info);
 	if (IS_ERR(info->multi_chg_cur_voter))
@@ -5504,6 +5557,7 @@ static int mca_quick_charge_create_voter(struct mca_quick_charge_info *info)
 
 error:
 	mca_log_err("init voter failed\n");
+	mca_quick_charge_detach_voters(info);
 	return -1;
 }
 
@@ -5715,8 +5769,8 @@ static int strategy_quickchg_smartchg_delta_fv_callback(void *data,
 	struct mca_quick_charge_info *info =
 		(struct mca_quick_charge_info *)data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_err("effective_result: %d\n", effective_result);
 	info->smartchg_data.delta_fv = effective_result;
@@ -5729,8 +5783,8 @@ static int strategy_quickchg_smartchg_delta_ichg_callback(void *data,
 	struct mca_quick_charge_info *info =
 		(struct mca_quick_charge_info *)data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_err("effective_result: %d\n", effective_result);
 	info->smartchg_data.delta_ichg = effective_result;
@@ -5741,8 +5795,8 @@ static int strategy_quickchg_smartchg_set_fcc_callback(void *data, int val)
 {
 	struct mca_quick_charge_info *info = data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->smartchg_data.fcc = val;
 
@@ -5755,8 +5809,8 @@ static int strategy_quickchg_smartchg_soc_limit_callback(void *data,
 	struct mca_quick_charge_info *info =
 		(struct mca_quick_charge_info *)data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	mca_log_err("effective_result: %d\n", effective_result);
 	mca_vote(info->chg_disable_voter, "soc_limit", true, effective_result);
@@ -5874,8 +5928,8 @@ static int strategy_quickchg_smartchg_pwr_boost_sts_callback(void *data,
 	struct mca_quick_charge_info *info =
 		(struct mca_quick_charge_info *)data;
 
-	if (!data)
-		return -1;
+	if (!data || READ_ONCE(info->stopping))
+		return -ESHUTDOWN;
 
 	info->smartchg_data.pwr_boost_state = enable;
 
@@ -5892,6 +5946,21 @@ static struct mca_smartchg_if_ops g_quickchg_smartchg_if_ops = {
 	.update_baa_para = strategy_quickchg_smartchg_update_baa_para,
 	.set_pwr_boost_sts = strategy_quickchg_smartchg_pwr_boost_sts_callback,
 };
+
+static void mca_quick_charge_withdraw(struct mca_quick_charge_info *info)
+{
+	WRITE_ONCE(info->stopping, true);
+	if (info->reboot_registered)
+		unregister_reboot_notifier(&info->shutdown_notifier);
+	if (info->strategy_registered)
+		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_QUICK_CHARGE, info);
+	if (info->charge_if_registered)
+		mca_charge_if_ops_unregister(info->charge_if_ops);
+	if (info->smartchg_registered)
+		mca_smartchg_if_ops_unregister(info->smartchg_ops);
+	mca_quick_charge_detach_voters(info);
+	mca_quick_charge_quiesce(info);
+}
 
 static int mca_quick_charge_probe(struct platform_device *pdev)
 {
@@ -5962,38 +6031,66 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 		return mca_quick_charge_diag_finish(NULL,
 				ret != -1 ? -EPROBE_DEFER : ret, ret);
 	}
-	ret = mca_quick_charge_create_voter(info);
-	if (ret)
-		return mca_quick_charge_diag_finish("create_voter", -EPROBE_DEFER, ret);
-	mca_quick_charge_init_data(info);
-	mca_quick_charge_create_group(info->dev);
 	mutex_init(&info->data_lock);
-
 	INIT_DELAYED_WORK(&info->monitor_work, mca_quick_charge_monitor_work);
 	INIT_DELAYED_WORK(&info->pps_ptf_work, mca_quick_charge_pps_ptf_work);
 	INIT_DELAYED_WORK(&info->vfc_work, mca_quick_charge_vfc_work);
-
-	(void)mca_strategy_ops_register(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
-					mca_quick_charge_process_event,
-					mca_quick_charge_get_status, NULL,
-					info);
-	g_strategy_quickchg_if_ops.data = info;
-	mca_charge_if_ops_register(&g_strategy_quickchg_if_ops);
-	g_quickchg_smartchg_if_ops.data = info;
-	mca_smartchg_if_ops_register(&g_quickchg_smartchg_if_ops);
+	info->charge_if_ops = devm_kmemdup(info->dev, &g_strategy_quickchg_if_ops,
+					 sizeof(g_strategy_quickchg_if_ops), GFP_KERNEL);
+	info->smartchg_ops = devm_kmemdup(info->dev, &g_quickchg_smartchg_if_ops,
+					 sizeof(g_quickchg_smartchg_if_ops), GFP_KERNEL);
+	if (!info->charge_if_ops || !info->smartchg_ops)
+		return -ENOMEM;
+	info->charge_if_ops->data = info;
+	info->smartchg_ops->data = info;
+	mca_quick_charge_init_data(info);
+	ret = mca_quick_charge_create_voter(info);
+	if (ret)
+		return mca_quick_charge_diag_finish("create_voter", -EPROBE_DEFER, ret);
+	ret = mca_quick_charge_create_group(info->dev);
+	if (ret)
+		goto fail_voters;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
+		mca_quick_charge_process_event, mca_quick_charge_get_status, NULL, info);
+	if (ret)
+		goto fail_group;
+	info->strategy_registered = true;
+	ret = mca_charge_if_ops_register(info->charge_if_ops);
+	if (ret)
+		goto fail_callbacks;
+	info->charge_if_registered = true;
+	ret = mca_smartchg_if_ops_register(info->smartchg_ops);
+	if (ret)
+		goto fail_callbacks;
+	info->smartchg_registered = true;
 	info->shutdown_notifier.notifier_call = mca_quick_charge_shutdown;
 	info->shutdown_notifier.priority = 255;
 	ret = register_reboot_notifier(&info->shutdown_notifier);
-	if (ret < 0)
-		mca_log_err("register reboot notify failed\n");
+	if (ret)
+		goto fail_callbacks;
+	info->reboot_registered = true;
 	mca_log_err("probe end\n");
 
 	return mca_quick_charge_diag_finish("bound", 0, 0);
+
+fail_callbacks:
+	mca_quick_charge_withdraw(info);
+fail_group:
+	mca_quick_charge_remove_group(info->dev);
+fail_voters:
+	mca_quick_charge_detach_voters(info);
+	mca_quick_charge_quiesce(info);
+	return mca_quick_charge_diag_finish("publish", ret, ret);
 }
 
 static void mca_quick_charge_remove(struct platform_device *pdev)
 {
+	struct mca_quick_charge_info *info = platform_get_drvdata(pdev);
+
+	WRITE_ONCE(info->stopping, true);
 	mca_quick_charge_remove_group(&pdev->dev);
+	mca_quick_charge_withdraw(info);
+	platform_set_drvdata(pdev, NULL);
 }
 
 static const struct of_device_id mca_quick_charge_info_of_match[] = {

@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
@@ -241,15 +242,15 @@ struct crm_desc {
  * @compl:              Wait for completion if the cmd->wait is set.
  *                      Applicable only for ACTIVE_VOTEs.
  * @in_progress:        Indicates if the cmd is in flight.
- * @wait:               Wait queue used to wait for @in_progress to be false.
- *                      This is needed because HW do not keep a record of new
- *                      requests issued until current one is completed.
+ * @submit_lock:        Serializes a synchronous submitter with its completion
+ *                      waiter. A timed-out hardware request remains in flight
+ *                      until its real IRQ arrives; it must not be overwritten.
  */
 struct crm_sw_votes {
 	struct crm_cmd cmd;
 	struct completion compl;
 	bool in_progress;
-	wait_queue_head_t wait;
+	struct mutex submit_lock;
 };
 
 /**
@@ -1039,7 +1040,7 @@ static irqreturn_t crm_vote_complete_irq(int irq, void *p)
 
 	for (i = 0; i < crm->num_sw_drvs; i++) {
 		drv = &crm->sw_drvs[i];
-		if (!drv->initialized && drv->irq != irq)
+		if (!drv->initialized || drv->irq != irq)
 			continue;
 
 		spin_lock(&drv->lock);
@@ -1070,8 +1071,7 @@ static irqreturn_t crm_vote_complete_irq(int irq, void *p)
 					continue;
 				}
 
-				if (votes->cmd.wait)
-					crm_vote_completion(votes);
+				crm_vote_completion(votes);
 			}
 		}
 		spin_unlock(&drv->lock);
@@ -1117,21 +1117,29 @@ static int crm_send_cmd(struct crm_drv_top *crm, struct crm_drv *drv,
 	struct completion *compl = NULL;
 	u32 time_left;
 	u32 irq_idx;
+	struct crm_sw_votes *votes;
+	int ret = 0;
+
+	irq_idx = vcd_type == BW_PT_VOTE_VCD ? 0 : resource_idx;
+	votes = &vcd->sw_votes[irq_idx];
+	if (pwr_state == CRM_ACTIVE_STATE)
+		mutex_lock(&votes->submit_lock);
 
 	spin_lock_irqsave(&drv->lock, flags);
 
-	/* Note: Set BIT(31) for RESP_REQ */
-	if ((vcd_type != PERF_OL_VCD) && wait)
+	/* Every active vote needs an ACK before the hardware slot is reused,
+	 * including callers which do not wait for that ACK themselves.
+	 */
+	if (vcd_type != PERF_OL_VCD && (wait || pwr_state == CRM_ACTIVE_STATE))
 		data |= BW_VOTE_RESP_REQ;
-
-	irq_idx = vcd_type == BW_PT_VOTE_VCD ? 0 : resource_idx;
 
 	switch (pwr_state) {
 	case CRM_ACTIVE_STATE:
-		/* Wait forever for a previous request to complete */
-		wait_event_lock_irq(vcd->sw_votes[irq_idx].wait,
-			    !vcd->sw_votes[irq_idx].in_progress,
-			    drv->lock);
+		if (votes->in_progress) {
+			spin_unlock_irqrestore(&drv->lock, flags);
+			mutex_unlock(&votes->submit_lock);
+			return -EBUSY;
+		}
 
 		compl = &vcd->sw_votes[irq_idx].compl;
 		init_completion(compl);
@@ -1170,14 +1178,16 @@ static int crm_send_cmd(struct crm_drv_top *crm, struct crm_drv *drv,
 		if (!time_left) {
 			_crm_dump_drv_regs(drv, crm);
 			_crm_dump_regs(crm);
-			BUG_ON(1);
-			return -ETIMEDOUT;
+			dev_err_ratelimited(crm->dev,
+				"%s active vote timed out: type=%u resource=%u data=%#x\n",
+				drv->name, vcd_type, resource_idx, data);
+			ret = -ETIMEDOUT;
 		}
-		/* Unblock new requests for same VCD */
-		wake_up(&vcd->sw_votes[irq_idx].wait);
 	}
 
-	return 0;
+	if (pwr_state == CRM_ACTIVE_STATE)
+		mutex_unlock(&votes->submit_lock);
+	return ret;
 }
 
 static void crm_cache_vcd_votes(struct crm_drv *drv, u32 vcd_type, const struct crm_cmd *cmd)
@@ -1471,11 +1481,6 @@ static int crm_probe_get_irqs(struct crm_drv_top *crm)
 		if (irq < 0)
 			return irq;
 
-		ret = devm_request_irq(crm->dev, irq, crm_vote_complete_irq,
-					   IRQF_TRIGGER_RISING, drvs[i].name, crm);
-		if (ret)
-			return ret;
-
 		drvs[i].irq = irq;
 		/* SW DRV do not have any channels */
 		drvs[i].num_channels = 0;
@@ -1492,11 +1497,24 @@ static int crm_probe_get_irqs(struct crm_drv_top *crm)
 			if (!vcd->sw_votes)
 				return -ENOMEM;
 
-			/* Enable IRQs for all VCDs */
+			/* Initialize all slots before installing the interrupt handler. */
 			for (k = 0; k < vcd->num_resources; k++) {
-				init_waitqueue_head(&vcd->sw_votes[k].wait);
-				write_crm_reg(&drvs[i], IRQ_ENABLE, 0, j, k, IRQ_ENABLE_BIT);
+				init_completion(&vcd->sw_votes[k].compl);
+				mutex_init(&vcd->sw_votes[k].submit_lock);
+				write_crm_reg(&drvs[i], IRQ_ENABLE, 0, j, k, 0);
+				write_crm_reg(&drvs[i], IRQ_CLEAR, 0, j, k, IRQ_CLEAR_BIT);
 			}
+		}
+		ret = devm_request_irq(crm->dev, irq, crm_vote_complete_irq,
+					   IRQF_TRIGGER_RISING, drvs[i].name, crm);
+		if (ret)
+			return ret;
+		for (j = 0; j < MAX_VCD_TYPE; j++) {
+			if (!(crm->desc->crm_capability & BIT(j)))
+				continue;
+			vcd = &drvs[i].vcd[j];
+			for (k = 0; k < vcd->num_resources; k++)
+				write_crm_reg(&drvs[i], IRQ_ENABLE, 0, j, k, IRQ_ENABLE_BIT);
 		}
 	}
 
