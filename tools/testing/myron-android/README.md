@@ -1,5 +1,54 @@
 # Redmi K90 Pro Max Linux 6.18 driver checks
 
+## v48 charging follow-up (2026-12-09)
+
+The handset reaches Android and Health discovers the `usb` supply at the
+native `mca_business_charger` parent. The six core MCA GETs receive successful
+replies. The unclaimed owner `0x800a`, opcode `0x53` messages belong to
+`PMIC_LOGS_SOCCP_APPS`, not the client's charging-query channel. These facts
+qualify reporting and transport; they do not qualify fast charging.
+
+The deployed v48 inventory retains `myron_mca_readonly` and the independent
+`myron_bq27z561` gauge. It does not load `mca_adsp_glink`,
+`mca_qcom_subpmic_proxy`, `qcom_adsp_pd_protocol`, `mca_strategy_buckchg`,
+`mca_buckchg_jeita` or `mca_strategy_quickchg`. The corresponding MCA devices
+have no bound driver in the capture. The native quick-charge source performs
+adapter voltage/current requests and CP control; that code is not executing
+in this profile. A reported 5–6 W measurement therefore must not be marked
+as successful fast-charge adaptation merely because Android shows charging.
+The capture does not establish the exact negotiated contract at the meter.
+
+Native integration also requires replacing the independent gauge/readonly
+clients, selecting the native shared-I2C path for the actual CP and boost
+addresses, and bringing up JEITA/ADC/connector protection. Appending policy
+modules to the current load list does not satisfy these dependencies. The
+business-charger PMIC-ready worker also waits for wireless strategy readiness
+when the board's `support-wls` is set; a wired-only trial must explicitly
+account for that dependency. The existing native fragment remains a
+qualification profile, not a qualified handset image.
+
+The optional readonly PPS diagnostic table had three old generic-map IDs:
+
+| GET | Previous ID | Myron native provider ID |
+| --- | --- | --- |
+| Maximum PPS current | `0x21013` | `0x21014` |
+| Maximum APDO value | `0x21014` | `0x21015` |
+| PPS status | `0x21019` | `0x2101a` |
+
+The native map includes keep-PDO at `0x2100b`; `0x21019` is its fixed-voltage
+selector. Correct the optional table to match the existing Myron native
+provider. This is a GET-only diagnostics correction, not a voltage-setting
+change or a fix for the missing native charging stack. Extra diagnostics
+remain opt-in and are absent from the v48 module options.
+
+The `pd_telemetry` regression compiles the actual native getters and fixed-PD
+setter alongside the readonly allowlist. It fails on the old table, verifies
+the three IDs and PPS unit decoding after correction, excludes voltage/PPS
+selectors from the diagnostic GET list, and checks failed status reads leave
+outputs unchanged. The existing telemetry and USB-parent regressions also
+pass. This source follow-up has not undergone a new ARM64 build or handset
+charge test.
+
 ## v46 firmware and kernel pairing (2026-12-08)
 
 The target uses firmware extracted from `OS3.0.306.0.WPMCNXM` and a ROM-built

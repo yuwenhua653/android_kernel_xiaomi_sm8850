@@ -56,14 +56,16 @@ static const u32 mr_properties[MR_PROPERTIES] = {
 	0x2001,  /* CHG_STATUS */
 	0x2008,  /* INPUT_CURR_LIMIT */
 };
-/* Verified scalar READ callers. These raw historical values are never power
- * supply capabilities; notably 0x2101b is a WRITE and is not allowed here. */
+/* Match the native Myron PD provider's scalar GETs. Its keep-PDO entry at
+ * 0x2100b shifts the later properties relative to the older generic map.
+ * These raw historical values are never power supply capabilities. In
+ * particular, 0x21019 selects fixed voltage; it is not PPS status. */
 static const u32 mr_extra_properties[MR_EXTRA_PROPERTIES] = {
 	0x2002,  /* CHG_TYPE */
 	0x2029,  /* AICL_STATUS */
-	0x21013, /* PPS_MAX_CUR */
-	0x21014, /* PPS_APDO_MAX */
-	0x21019, /* PPS_STATUS */
+	0x21014, /* PPS_MAX_CUR */
+	0x21015, /* PPS_APDO_MAX */
+	0x2101a, /* PPS_STATUS */
 };
 
 struct mr_request {

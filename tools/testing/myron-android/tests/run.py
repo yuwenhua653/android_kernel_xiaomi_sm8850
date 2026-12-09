@@ -70,6 +70,14 @@ if __name__ == "__main__":
         r"struct mr_response \{.*?\} __packed;"))
     check("charge_telemetry", mca, ["mr_property_allowed", "mr_extra_property_allowed", "mr_status", "mr_receive"], types=types)
     check("usb_supply_parent", mca, ["mr_register_supply"])
+    pd = a.kernel / "drivers/power/supply/mca/mca_protocol/protocol_pd/qcom_tcpc/qcom_adsp_pd_protocol.c"
+    pd_types = re.search(r"enum adsp_pd_prop \{.*?\};", pd.read_text(), re.S)[0]
+    pd_types += "\n" + re.search(r"static const u32 mr_extra_properties\[.*?\};", mca_text, re.S)[0]
+    pd_types += "\n" + definitions(mca, ["mr_extra_property_allowed"])
+    check("pd_telemetry", pd, ["adsp_pd_protocol_get_pps_max_cur",
+          "adsp_pd_protocol_get_pps_status", "adsp_pd_protocol_get_pps_apdo_max",
+          "adsp_pd_protocol_set_fixed_pd_volt"], types=pd_types)
+
     adc = a.kernel / "drivers/iio/adc/myron-adc5"
     scale = adc / "vadc.c"
     adc_constants = re.search(r"^#define ADC5_GEN3_EOC_CHAN_0[^\n]+", (adc / "adc5.c").read_text(), re.M)[0]
