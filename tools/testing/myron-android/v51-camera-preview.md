@@ -17,7 +17,9 @@ its fixed hw-channel register table from qcom,hw-channel after checking
 TCS capacity, independently of the generic revision. Follow that contract
 only in the existing Canoe/Canoep, cam_rsc, hw-channel path, whose probe
 already verifies three DRVs, two channels and exact DT offsets/strides.
-Keep TCS count, command capacity, bank limits and all completion errors.
+Match the native per-channel capacity check (one wake plus one sleep TCS),
+while the mapped-resource bound still covers both banks/four slots. Keep
+command capacity, bank limits and all completion errors.
 Print raw revision/capacity once per DRV, and on capacity errors, so a further
 failure is distinguishable. The capture does not reveal the raw revision;
 do not infer a particular revision value or claim physical recovery yet.

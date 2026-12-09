@@ -78,9 +78,12 @@ int main(void)
 		assert(bank.count == 2 && bank.sleep[0].data == 3 && bank.wake[0].data == 42);
 		assert(cam_rsc_apply(&bank, CAM_START) == -ENOSPC && !writes);
 		regs[RSC_VERSION/4] = 3U << 16;
-		regs[RSC_CONFIG/4] = (4U << (6 * id)) | (1U << 27);
+		regs[RSC_CONFIG/4] = (2U << (6 * id)) | (1U << 27);
 		assert(cam_rsc_apply(&bank, CAM_START) == -ENOSPC && !writes);
-		regs[RSC_CONFIG/4] = (4U << (6 * id)) | (8U << 27);
+		regs[RSC_CONFIG/4] = (2U << (6 * id)) | (8U << 27);
+		regs[RSC_CONFIG/4] = (1U << (6 * id)) | (8U << 27);
+		assert(cam_rsc_apply(&bank, CAM_START) == -ENOSPC && !writes);
+		regs[RSC_CONFIG/4] = (2U << (6 * id)) | (8U << 27);
 		assert(cam_rsc_apply(&bank, CAM_UPDATE) == -EAGAIN && !writes);
 		/* HW-channel layout follows verified DT, not generic revision. */
 		for (unsigned major = 0; major <= 4; major++) {
