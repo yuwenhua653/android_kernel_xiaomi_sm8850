@@ -22,7 +22,7 @@ struct device { int kobj; };
 struct timespec64 { long tv_sec; };
 static struct { bool state, shutdown_state; int open_cnt; } g_dev;
 enum resource { V4L2, MEDIA, VIDEO, UTIL, CORE, COMPONENTS, VM_INFO,
-	VM_CALLBACK, ATTRIBUTE, WORKER, RESOURCE_COUNT };
+	VM_CALLBACK, ATTRIBUTE, WORKER, FAULTS, RESOURCE_COUNT };
 static enum resource failure;
 static bool owned[RESOURCE_COUNT];
 static void *g_cam_req_mgr_timer_cachep;
@@ -41,6 +41,8 @@ static int acquire(enum resource res)
 static int release(enum resource res)
 {
 	assert(owned[res]);
+	if (res == VM_CALLBACK || res == COMPONENTS)
+		assert(!owned[FAULTS]);
 	owned[res] = false;
 	return 0;
 }
@@ -78,6 +80,15 @@ static void unbind_all(void)
 #define cam_media_device_cleanup() release(MEDIA)
 #define cam_v4l2_device_cleanup() release(V4L2)
 
+static int cam_smmu_start_faults(void)
+{
+	assert(owned[COMPONENTS] && owned[WORKER] && owned[VM_CALLBACK]);
+	return acquire(FAULTS);
+}
+static void cam_smmu_stop_faults(void)
+{
+	owned[FAULTS] = false;
+}
 /* DRIVER FUNCTIONS */
 
 static void assert_empty(void)
@@ -96,7 +107,7 @@ int main(void)
 		assert_empty();
 		failure = RESOURCE_COUNT;
 		assert(!cam_req_mgr_component_master_bind(&dev));
-		assert(g_dev.state && owned[COMPONENTS] && owned[VM_CALLBACK] && owned[WORKER]);
+		assert(g_dev.state && owned[COMPONENTS] && owned[VM_CALLBACK] && owned[WORKER] && owned[FAULTS]);
 		cam_req_mgr_component_master_unbind(&dev);
 		assert_empty();
 	}

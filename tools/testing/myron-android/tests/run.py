@@ -240,6 +240,12 @@ if __name__ == "__main__":
     check("gunyah_camera", a.kernel / "drivers/virt/gunyah/rsc_mgr_rpc.c",
           ["gunyah_rm_get_msgq_pair", "gunyah_rm_lend_range"])
     check("scm_assign", a.kernel / "drivers/firmware/qcom/qcom_scm.c", ["qcom_scm_assign_mem"])
+    check("camera_smmu_dispatch", a.modules / "qcom/opensource/camera-kernel/drivers/cam_smmu/cam_smmu_api.c",
+          ["cam_smmu_process_fault"])
+    check("camera_smmu_fault", a.modules / "qcom/opensource/camera-kernel/drivers/cam_smmu/cam_smmu_api.c",
+          ["cam_smmu_queue_fault", "cam_smmu_page_fault_work", "cam_smmu_fault_notify",
+           "cam_smmu_start_fault_observer", "cam_smmu_stop_fault_observer",
+           "cam_smmu_stop_faults", "cam_smmu_start_faults"])
     proxy = a.modules / "qcom/opensource/securemsm-kernel/smmu-proxy/qti-smmu-proxy-canoe.c"
     check("camera_acl", proxy.with_name("canoe-membuf.c"), ["camera_region_for_acl"])
     check("camera_permissions", proxy, ["camera_set_acl", "camera_preview_buffer"])

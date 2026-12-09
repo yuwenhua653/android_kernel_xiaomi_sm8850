@@ -25,5 +25,10 @@ remain separate gates; this source fix does not yet prove camera recovery.
 
 Additional observed issue: cam_smmu calls iommu_set_fault_handler() on the
 existing DMA domain, which is rejected by Linux 6.18's cookie ownership check.
-It is not the CPAS timeout above and remains to be adapted separately.
+It is distinct from the CPAS timeout. The follow-up v50 revision replaces it
+with the existing ARM SMMU DMA-safe observer API. IRQ delivery only saves a
+syndrome snapshot and queues work; the worker drains all coalesced arrivals.
+Observers start after all camera components bind, and stop/drain before any
+component teardown. Tests cover callback holes, OOM, fault budgets, partial
+registration rollback, snapshot ordering and stop/restart; camera objects build.
 Fast charge and fingerprint enablement are unchanged by this patch.
