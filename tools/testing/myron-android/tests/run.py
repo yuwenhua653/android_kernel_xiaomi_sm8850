@@ -92,6 +92,10 @@ if __name__ == "__main__":
     check("charge_guard", a.kernel / "drivers/power/supply/mca/include/mca/common/mca_charge_guard.h",
           ["mca_charge_require_thermal", "mca_charge_allow_power_path", "mca_charge_allow_enable"])
     native = a.kernel / "drivers/power/supply/mca"
+    smem = native / "mca_common/mca_qcom_smem.c"
+    check("charge_smem", smem, ["mca_qcom_smem_acquire",
+          "mca_qcom_smem_is_zero_speed", "mca_qcom_smem_init", "mca_qcom_smem_exit"],
+          types=re.search(r"struct mca_smem_battery_info \{.*?\};", smem.read_text(), re.S)[0])
     check("charge_debugfs", native / "mca_common/mca_sysfs.c",
           ["mca_debugfs_create_group", "mca_debugfs_remove_group"],
           ["-I", str(a.kernel / "tools/include")])
