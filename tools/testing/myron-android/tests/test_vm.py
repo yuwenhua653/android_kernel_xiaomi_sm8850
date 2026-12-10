@@ -281,6 +281,10 @@ def main():
                        for heap in ("system", "display")):
                     raise RuntimeError("missing secure heap userspace regression")
                 print("PASS gralloc allocation/mmap, VM fd validation, ownership and failed loan isolation")
+        if "msm_eva" in ordered:
+            if "MYRON_EVA_DRIVER_OK" not in output:
+                raise RuntimeError("EVA platform registration or unbind lifetime gate missing")
+            print("PASS signed EVA module load, platform registration and unbind lifetime gate")
         if a.fixtures and "bt_fm_swr" in ordered:
             if "MYRON_VM_WCN_CARD_OK" not in output:
                 raise RuntimeError("WCN SoundWire codec and ASoC card did not bind twice")

@@ -432,6 +432,16 @@ void _start(void)
 #endif
 		say("MYRON_CAMERA_DRIVERS_OK\n");
 	}
+	fd = op("/sys/module/msm_eva", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/msm_cvp", 0);
+		require(fd, "EVA platform driver registration");
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/msm_cvp/unbind", 0);
+		require(fd == -2 ? 0 : -22, "EVA unsafe manual unbind exposed");
+		say("MYRON_EVA_DRIVER_OK\n");
+	}
 	fd = op("/sys/module/btpower", 0);
 	if (fd >= 0) {
 		closefd(fd);
