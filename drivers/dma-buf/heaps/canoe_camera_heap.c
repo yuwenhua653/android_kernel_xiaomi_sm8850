@@ -12,6 +12,7 @@ struct canoe_heap_buffer {
 	struct dma_buf *backing;
 	struct dma_buf *secure;
 	unsigned int attachments;
+	unsigned int import_pins;
 	bool host_used;
 };
 
@@ -189,12 +190,23 @@ int qcom_camera_heap_transaction(struct dma_buf *buf, enum qcom_camera_heap_op o
 		return -EXDEV;
 	b = buf->priv;
 	mutex_lock(&b->lock);
-	if (op == QCOM_HEAP_LEND && (b->host_used || b->secure || b->attachments))
+	if (op == QCOM_HEAP_LEND && (b->host_used || b->secure || b->attachments || b->import_pins))
 		ret = -EBUSY;
-	else if (op == QCOM_HEAP_RECLAIM && b->attachments)
+	else if (op == QCOM_HEAP_RECLAIM && (b->attachments || b->import_pins))
 		ret = -EBUSY;
-	else
+	else if (op == QCOM_HEAP_UNPIN) {
+		ret = b->import_pins ? 0 : -EINVAL;
+		if (!ret)
+			b->import_pins--;
+	} else if (op == QCOM_HEAP_PIN && b->import_pins == UINT_MAX) {
+		ret = -EOVERFLOW;
+	} else if (!fn) {
+		ret = -EINVAL;
+	} else {
 		ret = fn(&b->backing, &b->secure, data);
+		if (!ret && op == QCOM_HEAP_PIN)
+			b->import_pins++;
+	}
 	mutex_unlock(&b->lock);
 	return ret;
 }

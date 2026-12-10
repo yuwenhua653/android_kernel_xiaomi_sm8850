@@ -6,6 +6,7 @@
 #include <stdio.h>
 typedef uint16_t u16;
 #define CANOE_VMID_CP_NON_PIXEL 11
+#define CANOE_VMID_CP_PIXEL 10
 #define CANOE_VMID_CP_CAMERA 13
 #define CANOE_VMID_CP_CAMERA_PREVIEW 29
 #define CANOE_VMID_CP_CDSP 42
@@ -14,7 +15,7 @@ typedef uint16_t u16;
 #define cpu_to_le16(x) (x)
 #define le16_to_cpu(x) (x)
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
-enum { QCOM_CAM_TRUSTED, QCOM_CAM_LEGACY, QCOM_CAM_CDSP, QCOM_CAM_EVA, QCOM_CAM_PREVIEW };
+enum { QCOM_CAM_TRUSTED, QCOM_CAM_LEGACY, QCOM_CAM_CDSP, QCOM_CAM_EVA, QCOM_CAM_PREVIEW, QCOM_CAM_EVA_PIXEL, QCOM_CAM_HOST };
 struct csf_version { unsigned arch_ver, max_ver, min_ver; };
 struct camera_loan { int region; u16 vmids[2]; unsigned count; };
 struct camera_buffer { bool peripheral; unsigned count; struct { u16 vmid; unsigned perms; } acl[2]; };
@@ -42,5 +43,12 @@ int main(void)
 	assert(camera_set_acl(&b, &trusted, &ver) == -EACCES);
 	ver.arch_ver = 3;
 	assert(camera_set_acl(&b, &trusted, &ver) == -EOPNOTSUPP);
+	b = (struct camera_buffer){};
+	struct camera_loan eva = {.region = QCOM_CAM_EVA_PIXEL};
+	assert(!camera_set_acl(&b, &eva, &ver));
+	assert(b.peripheral && b.count == 1 && b.acl[0].vmid == 10 && b.acl[0].perms == 6);
+	eva.region = QCOM_CAM_EVA;
+	assert(!camera_set_acl(&b, &eva, &ver));
+	assert(b.count == 1 && b.acl[0].vmid == 11 && b.acl[0].perms == 6);
 	puts("PASS ROM preview read-only permission, paired camera writer and separate CSF 2.5 ACLs");
 }
