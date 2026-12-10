@@ -4,6 +4,7 @@
 #define _CLK_CANOE_VDD_H
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/regulator/consumer.h>
 #include <linux/units.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
@@ -256,6 +257,11 @@ static void canoe_release_handoff(struct device *dev)
 {
 	int ret;
 
+	/* CCF owns a separate reference for clocks left enabled by firmware.
+	 * Drop it while the voltage handoff floor still protects register access.
+	 * Do not hold canoe_vdd_lock: unprepare can update a clock's rail vote.
+	 */
+	clk_sync_state(dev);
 	mutex_lock(&canoe_vdd_lock);
 	canoe_handoff = false;
 	ret = canoe_apply_votes();

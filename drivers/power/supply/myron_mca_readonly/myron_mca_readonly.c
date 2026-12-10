@@ -183,7 +183,7 @@ static u64 mr_now_ms(void)
 static void mr_queue_notify(struct mr_device *m)
 {
 	if (m->notify_ready && !m->stopping && m->notify_pending)
-		mod_delayed_work(system_wq, &m->notify_work, 0);
+		mod_delayed_work(system_freezable_wq, &m->notify_work, 0);
 }
 
 /* Caller holds lock. Once started, extras can only complete or stop, never
@@ -474,7 +474,7 @@ static void mr_notify_work(struct work_struct *work)
 	changed = m->notify_pending;
 	m->notify_pending = false;
 	if (!m->stopping && !m->finished)
-		schedule_delayed_work(&m->notify_work,
+		queue_delayed_work(system_freezable_wq, &m->notify_work,
 				      msecs_to_jiffies(MR_NOTIFY_MS));
 	spin_unlock_irqrestore(&m->lock, flags);
 	/* remove drains this work before unregistering the supply. */
@@ -826,7 +826,7 @@ static void mr_work(struct work_struct *work)
 	spin_lock_irqsave(&m->lock, flags);
 	if (!m->stopping && !m->finished)
 		/* Queue while stop is excluded; remove cancels after setting stop. */
-		schedule_delayed_work(&m->work, msecs_to_jiffies(m->reporting ?
+		queue_delayed_work(system_freezable_wq, &m->work, msecs_to_jiffies(m->reporting ?
 				      MR_REPORT_INTERVAL_MS : MR_INTERVAL_MS));
 	spin_unlock_irqrestore(&m->lock, flags);
 }
@@ -962,6 +962,10 @@ static int mr_probe(struct platform_device *pdev)
 	init_completion(&m->ack);
 	INIT_DELAYED_WORK(&m->work, mr_work);
 	INIT_DELAYED_WORK(&m->notify_work, mr_notify_work);
+	/* Both workers, including callback-triggered notifications, must freeze
+	 * before devices suspend. BOOTTIME expiry still rejects stale readings
+	 * immediately after thaw; no cached sample is extended across suspend.
+	 */
 	m->reporting = enable_power_supply;
 	m->extra_enabled = enable_extra_diagnostics;
 	m->generation = 1;
@@ -1006,10 +1010,10 @@ static int mr_probe(struct platform_device *pdev)
 		}
 		spin_lock_irqsave(&m->lock, flags);
 		m->notify_ready = true;
-		schedule_delayed_work(&m->notify_work, 0);
+		queue_delayed_work(system_freezable_wq, &m->notify_work, 0);
 		spin_unlock_irqrestore(&m->lock, flags);
 	}
-	schedule_delayed_work(&m->work, 0);
+	queue_delayed_work(system_freezable_wq, &m->work, 0);
 	return 0;
 free_device:
 	platform_set_drvdata(pdev, NULL);

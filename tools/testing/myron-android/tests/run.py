@@ -63,8 +63,28 @@ if __name__ == "__main__":
     p.add_argument("modules", type=Path)
     p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
+    cc = a.kernel / "drivers/clk/qcom"
+    clock_core = definitions(a.kernel / "drivers/clk/clk.c",
+        ["clk_core_hold_state", "clk_unprepare_disable_dev_subtree", "clk_sync_state"])
+    clock_callbacks = "".join(definitions(cc / f, [fn]) for f, fn in (
+        ("gcc-canoe.c", "gcc_canoe_sync_state"),
+        ("dispcc-canoe.c", "disp_cc_canoe_sync_state"),
+        ("gpucc-canoe.c", "gpu_cc_canoe_sync_state")))
+    check("clock_handoff", cc / "clk-canoe-vdd.h", ["canoe_release_handoff"],
+          types=clock_core + "\nstatic void canoe_release_handoff(struct device *);\n" + clock_callbacks)
+    cpucp = a.kernel / "drivers/mailbox/qcom-cpucp-v2.c"
+    cpucp_text = cpucp.read_text()
+    cpucp_types = cpucp_text[cpucp_text.index("#define CPUCP_V2_CHANNELS"):cpucp_text.index("static void cpucp_v2_update")]
+    check("cpucp_v2", cpucp, ["cpucp_v2_update", "cpucp_v2_irq", "cpucp_v2_startup", "cpucp_v2_shutdown", "cpucp_v2_send"], types=cpucp_types)
+    scmi = a.kernel / "drivers/firmware/arm_scmi/transports/mailbox.c"
+    scmi_types = re.search(r"struct scmi_mailbox \{.*?\n\};", scmi.read_text(), re.S)[0]
+    check("scmi_mailbox_setup", scmi, ["mailbox_chan_setup"], types=scmi_types)
+    check("ocp_events", a.kernel / "drivers/regulator/qti-ocp-notifier.c",
+          ["ocp_decode", "ocp_process_entry", "ocp_read_log"])
     mca = a.kernel / "drivers/power/supply/myron_mca_readonly/myron_mca_readonly.c"
     mca_text = mca.read_text()
+    check("charge_freeze", mca,
+          ["mr_queue_notify", "mr_invalidate", "mr_supply_fresh", "mr_notify_work"])
     types = "\n".join(re.search(pattern, mca_text, re.S)[0] for pattern in (
         r"static const u32 mr_properties\[.*?\};", r"static const u32 mr_extra_properties\[.*?\};",
         r"struct mr_response \{.*?\} __packed;"))

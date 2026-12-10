@@ -3740,7 +3740,6 @@ static int gcc_canoe_probe(struct platform_device *pdev)
 
 static void gcc_canoe_sync_state(struct device *dev)
 {
-	clk_sync_state(dev);
 	canoe_release_handoff(dev);
 }
 
