@@ -256,12 +256,12 @@ config QCOM_MYRON_PAS_MODEM
 	  the modem to Android's remote processor loader.
 
 config QCOM_MYRON_PAS_CDSP
-	bool "Myron demand-started compute DSP"
+	bool "Myron compute DSP with deferred firmware boot"
 	depends on QCOM_MYRON_PAS_MODEM
 	help
-	  Expose the Canoe CDSP to Android through remoteproc. In this profile
-	  only a client request starts it, using the matching cdsp and cdsp_dtb
-	  firmware images.
+	  Expose the Canoe CDSP to Android through remoteproc and start it once
+	  after the platform firmware-mount delay. FastRPC clients wait for the
+	  channel and do not boot it. Use matching cdsp and cdsp_dtb firmware.
 
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"

@@ -1735,11 +1735,12 @@ static const struct qcom_pas_data canoe_adsp = {
 #if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_ADSP_ONLY) && !defined(MYRON_PAS_ADSP_ONLY)
 #if !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_MODEM) || IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP)
 static const struct qcom_pas_data canoe_cdsp = {
-	.canoe_rails = 3, .boot_delay = IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP) ? 0 : 36,
+	.canoe_rails = 3, .boot_delay = 36,
 	.crash_reason_smem = 601, .smem_host_id = 5, .minidump_id = 7,
 	.firmware_name = "cdsp.mdt", .dtb_firmware_name = "cdsp_dtb.mdt",
 	.pas_id = 18, .dtb_pas_id = 0x25,
-	.auto_boot = !IS_ENABLED(CONFIG_QCOM_MYRON_PAS_CDSP),
+	/* FastRPC waits for the CDSP channel; it does not start remoteproc. */
+	.auto_boot = true,
 	.load_state = "cdsp", .ssr_name = "cdsp", .sysmon_name = "cdsp", .ssctl_id = 0x17,
 };
 
