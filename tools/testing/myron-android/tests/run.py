@@ -63,6 +63,13 @@ if __name__ == "__main__":
     p.add_argument("modules", type=Path)
     p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
+    check("suspend_context", a.kernel / "arch/arm64/kernel/suspend.c", ["cpu_suspend"])
+    check("cpufreq_cache", a.kernel / "drivers/cpufreq/cpufreq.c",
+          ["__resolve_freq", "cpufreq_driver_resolve_freq", "__cpufreq_driver_target", "cpufreq_set_policy"])
+    check("rpmh_pm_cleanup", a.kernel / "drivers/soc/qcom/rpmh-rsc.c",
+          ["rpmh_rsc_pd_detach", "rpmh_rsc_pd_attach", "rpmh_rsc_cpu_pm_unregister"])
+    check("icc_path_cleanup", a.kernel / "drivers/interconnect/core.c",
+          ["of_icc_get_by_index", "icc_get"])
     cc = a.kernel / "drivers/clk/qcom"
     clock_core = definitions(a.kernel / "drivers/clk/clk.c",
         ["clk_core_hold_state", "clk_unprepare_disable_dev_subtree", "clk_sync_state"])
