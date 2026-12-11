@@ -4,4 +4,4 @@
 # Platform drivers reference private in-tree headers by source-root paths.
 ccflags-y += -I$(srctree)
 ccflags-y += -I$(srctree)/drivers/misc/hwid -I$(srctree)/drivers/power/supply/mca/include -I$(srctree)/drivers/power/supply/mca/mca_smart_charge -I$(srctree)/include
-obj-$(CONFIG_MYRON_MCA_COMPLETE_SERVICES) += mca_smart_charge.o
+obj-$(CONFIG_XIAOMI_MCA_WIRED_STRATEGIES) += mca_smart_charge.o

@@ -29,8 +29,7 @@ typedef uint32_t u32;
 #define ARRAY_SIZE(x) (sizeof(x)/sizeof((x)[0]))
 #define mca_log_err(...) ((void)0)
 #define min(a,b) ((a)<(b)?(a):(b))
-static int test_vbat,voltage_error;
-static int strategy_class_fg_ops_get_voltage(int *v) {*v=test_vbat;return voltage_error;}
+
 struct voltage {int voltage,max_current;};
 struct mca_buckchg_jeita_data {int iterm,vterm,max_current; struct {int size; struct voltage *volt_data;} volt_para;};
 struct mca_buckchg_jeita_para {struct mca_buckchg_jeita_data *jeita_data,*jeita_ffc_data; int size,fcc_size;};
@@ -66,12 +65,10 @@ int main(void) {
     assert(mca_jeita_above_lower_step(&normal,1,4001));
     assert(!mca_jeita_above_lower_step(&normal,2,4500));
     int index=99;
-    normal.max_current=1200;test_vbat=4100;
-    assert(mca_buckchg_jeita_get_curr(&normal,&index)==900 && index==1);
-    test_vbat=4500;
-    assert(mca_buckchg_jeita_get_curr(&normal,&index)==900 && index==-1);
-    index=1;voltage_error=-EIO;
-    assert(mca_buckchg_jeita_get_curr(&normal,&index)==1200 && index==-1);
+    normal.max_current=1200;
+    assert(mca_buckchg_jeita_get_curr(&normal,4100,&index)==900 && index==1);
+    assert(mca_buckchg_jeita_get_curr(&normal,4500,&index)==900 && index==-1);
+    assert(mca_buckchg_jeita_get_curr(&normal,3900,&index)==1000 && index==0);
     node.count=1;assert(mca_jeita_parse_weak(&node,&d)==-EINVAL && !d.weak_iterm_ma);
     node.count=2;node.cfg[1]=0;assert(mca_jeita_parse_weak(&node,&d)==-EINVAL);
     node.cfg[1]=200;node.cfg[0]=UINT_MAX;assert(mca_jeita_parse_weak(&node,&d)==-EINVAL);
@@ -102,7 +99,7 @@ int main(void) {
 }
 """
 decls = ("static int mca_buckchg_jeita_get_curr(", "static bool mca_jeita_above_lower_step(", "static unsigned int mca_jeita_weak_limits(",
-         "static void mca_jeita_vote_termination(", "static bool mca_jeita_delta_valid(",
+         "static int mca_jeita_vote_termination(", "static bool mca_jeita_delta_valid(",
          "static int mca_jeita_parse_weak(")
 program = (body(protocol, "enum adapter_protocol_type {").rstrip() + ";\n"
            + body(protocol, "enum xm_charger_type {").rstrip() + ";\n" + pre

@@ -107,6 +107,7 @@ static const struct mca_smartchg_if_ops g_thermal_smartchg_if_ops={0};
 static struct mca_log_charge_log_ops g_mca_thermal_log_ops;
 '''
 reg=s[s.index('static struct mca_thermal_info __rcu'):s.index('static void mca_charger_thermal_update_chg_curr')]
+reg+='\n#define STRATEGY_STATUS_TYPE_ENABLE 42\n'+fn('mca_charger_thermal_get_status')
 body=reg+''.join(fn(n) for n in ['mca_thermal_record_error','mca_thermal_retry','mca_charger_thermal_poweroff_clear_voter','mca_wireless_charger_thermal_poweroff_clear_voter','mca_wireless_charger_thermal_flip_handle_limit','mca_wireless_charger_thermal_handle_limit','mca_set_wls_charger_thermal_remove','mca_get_wls_charger_thermal_remove','mca_charger_thermal_init_voter_work','mca_charger_thermal_get_max_level','mca_charger_thermal_get_cur_level','mca_charger_thermal_set_cur_level'])
 body+=s[s.index('static const struct thermal_cooling_device_ops g_mca_charger_tcd_ops'):s.index('static int mca_charger_thermal_wls_super_sts_callback')]
 body+=''.join(fn(n) for n in ['mca_charger_thermal_stop','mca_charger_thermal_probe','mca_charger_thermal_remove','mca_charger_thermal_shutdown'])

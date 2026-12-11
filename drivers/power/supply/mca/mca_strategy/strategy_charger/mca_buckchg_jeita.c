@@ -55,20 +55,12 @@
 #define JEITA_COLD_ZONE_INDEX 1
 
 static int mca_buckchg_jeita_get_curr(struct mca_buckchg_jeita_data *jeita_data,
-				      int *vbat_index)
+				      int vbat, int *vbat_index)
 {
 	int i;
-	int ret;
-	int vbat = 0;
 	int min_cur = jeita_data->max_current;
 
 	*vbat_index = -1;
-	ret = strategy_class_fg_ops_get_voltage(&vbat);
-	if (ret) {
-		mca_log_err("get vbat failed\n");
-		return min_cur;
-	}
-
 	if (!jeita_data->volt_para.size)
 		return min_cur;
 
@@ -109,7 +101,7 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 	static bool runswocp;
 	static int base_over_curr_count;
 	int vbat_index = -1;
-	int vbat = 0;
+	int vbat = 0, pack_mv;
 
 	if (!info->base_jeita_para.jeita_data || !info->voter_ok) {
 		mca_log_err("jeita data not ready\n");
@@ -127,7 +119,10 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 	temp /= 10;
 	fastcharge_mode = strategy_class_fg_get_fastcharge();
 	mca_log_err("fastcharge_mode is %d\n", fastcharge_mode);
-	platform_fg_ops_get_volt(FG_IC_MASTER, &vbat);
+	/* These tables use pack voltage; per-cell voltage controls hysteresis. */
+	if (fastcharge_mode < 0 || platform_fg_ops_get_volt(FG_IC_MASTER, &vbat) ||
+	    strategy_class_fg_ops_get_voltage(&pack_mv) || vbat <= 0 || pack_mv <= 0)
+		return;
 	mca_log_info("vbat is %d\n", vbat);
 
 	if (!fastcharge_mode) {
@@ -159,7 +154,7 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 	if (proc->cur_jeita_index == -1) {
 		jeita_data = cur_jeita_data;
 		proc->last_chg_curr =
-			mca_buckchg_jeita_get_curr(cur_jeita_data, &vbat_index);
+			mca_buckchg_jeita_get_curr(cur_jeita_data, pack_mv, &vbat_index);
 	} else {
 		if (proc->cur_jeita_index == i ||
 		    fastcharge_mode != proc->last_fastcharge_mode)
@@ -201,7 +196,7 @@ static void mca_buckchg_base_jeita_update(struct mca_buckchg_jeita_dev *info)
 	proc->last_fastcharge_mode = fastcharge_mode;
 
 	proc->max_chg_curr =
-		mca_buckchg_jeita_get_curr(jeita_data, &vbat_index);
+		mca_buckchg_jeita_get_curr(jeita_data, pack_mv, &vbat_index);
 	if (proc->cur_jeita_index != i && !hys_affect) {
 		data_change = 1;
 		mca_log_info(
@@ -270,7 +265,7 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 	int data_change = 0;
 	struct mca_buckchg_jeita_proc_data *proc = &info->flip_proc_data;
 	int vbat_index = -1;
-	int vbat = 0;
+	int vbat = 0, pack_mv;
 
 	if (!info->flip_jeita_para.jeita_data || !info->voter_ok) {
 		mca_log_err("jeita data not ready\n");
@@ -286,7 +281,10 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 	temp /= 10;
 	fastcharge_mode = strategy_class_fg_get_fastcharge();
 	mca_log_err("fastcharge_mode is %d\n", fastcharge_mode);
-	platform_fg_ops_get_volt(FG_IC_SLAVE, &vbat);
+	/* These tables use pack voltage; per-cell voltage controls hysteresis. */
+	if (fastcharge_mode < 0 || platform_fg_ops_get_volt(FG_IC_SLAVE, &vbat) ||
+	    strategy_class_fg_ops_get_voltage(&pack_mv) || vbat <= 0 || pack_mv <= 0)
+		return;
 	mca_log_info("vbat is %d\n", vbat);
 
 	if (!fastcharge_mode) {
@@ -318,7 +316,7 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 	if (proc->cur_jeita_index == -1) {
 		jeita_data = cur_jeita_data;
 		proc->last_chg_curr =
-			mca_buckchg_jeita_get_curr(cur_jeita_data, &vbat_index);
+			mca_buckchg_jeita_get_curr(cur_jeita_data, pack_mv, &vbat_index);
 	} else {
 		if (proc->cur_jeita_index == i ||
 		    fastcharge_mode != proc->last_fastcharge_mode)
@@ -360,7 +358,7 @@ static void mca_buckchg_flip_jeita_update(struct mca_buckchg_jeita_dev *info)
 	proc->last_fastcharge_mode = fastcharge_mode;
 
 	proc->max_chg_curr =
-		mca_buckchg_jeita_get_curr(jeita_data, &vbat_index);
+		mca_buckchg_jeita_get_curr(jeita_data, pack_mv, &vbat_index);
 	if (proc->cur_jeita_index != i && !hys_affect) {
 		data_change = 1;
 		mca_log_info(
@@ -421,20 +419,21 @@ static unsigned int mca_jeita_weak_limits(struct mca_buckchg_jeita_dev *info,
 	return adapter;
 }
 
-static void mca_jeita_vote_termination(struct mca_buckchg_jeita_dev *info, unsigned int adapter,
+static int mca_jeita_vote_termination(struct mca_buckchg_jeita_dev *info, unsigned int adapter,
 				      int vterm, int iterm)
 {
 	int vret = mca_vote(info->vterm_voter, "jeita", true, vterm);
 	int iret;
 
 	if (info->support_base_flip || info->base_flip_same)
-		return;
+		return vret;
 	iret = mca_vote(info->iterm_voter, "jeita", true, iterm);
 	if (info->weak_iterm_ma) {
 		info->weak_vote_retry = vret || iret;
 		if (!info->weak_vote_retry)
 			info->weak_adapter = adapter;
 	}
+	return vret ? vret : iret;
 }
 
 static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
@@ -459,16 +458,24 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 	ret = strategy_class_fg_ops_get_temperature(&temp);
 	if (ret) {
 		mca_log_err("get battery temp failed\n");
-		return;
+		goto inhibit;
 	}
 
 	temp /= 10;
 	fastcharge_mode = strategy_class_fg_get_fastcharge();
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && fastcharge_mode == -ENODATA) {
+		/* Establish normal mode after boot or an unacknowledged bus write. */
+		if (strategy_class_fg_set_fastcharge(false))
+			goto inhibit;
+		fastcharge_mode = strategy_class_fg_get_fastcharge();
+	}
+	if (fastcharge_mode < 0)
+		goto inhibit;
 
 	ret = strategy_class_fg_ops_get_voltage(&vbat);
-	if (ret) {
+	if (ret || vbat <= 0) {
 		mca_log_err("get battery volt failed\n");
-		return;
+		goto inhibit;
 	}
 
 	if (!fastcharge_mode) {
@@ -480,7 +487,7 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 		}
 		if (i == info->jeita_para.size) {
 			mca_log_err("can not find jeita para\n");
-			return;
+			goto inhibit;
 		}
 	} else {
 		for (i = 0; i < info->jeita_para.fcc_size; i++) {
@@ -491,18 +498,19 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 		}
 		if (i == info->jeita_para.fcc_size) {
 			mca_log_err("can not find jeita fcc para\n");
-			return;
+			goto inhibit;
 		}
 	}
 
 	/* select cur jeita_data */
-	if (proc->cur_jeita_index == -1 || info->baacfg_update) {
+	if (proc->cur_jeita_index == -1 || info->baacfg_update ||
+	    fastcharge_mode != proc->last_fastcharge_mode) {
 		jeita_data = cur_jeita_data;
+		data_change = 1;
 		proc->last_chg_curr =
-			mca_buckchg_jeita_get_curr(cur_jeita_data, &vbat_index);
+			mca_buckchg_jeita_get_curr(cur_jeita_data, vbat, &vbat_index);
 	} else {
-		if (proc->cur_jeita_index == i ||
-		    fastcharge_mode != proc->last_fastcharge_mode)
+		if (proc->cur_jeita_index == i)
 			jeita_data = cur_jeita_data;
 		else {
 			if (!fastcharge_mode || info->jeita_para.fcc_size == 0)
@@ -540,7 +548,7 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 
 	/* select whether vote */
 	proc->max_chg_curr =
-		mca_buckchg_jeita_get_curr(jeita_data, &vbat_index);
+		mca_buckchg_jeita_get_curr(jeita_data, vbat, &vbat_index);
 	if (info->baacfg_update) {
 		data_change = 1;
 		info->baacfg_update = false;
@@ -590,16 +598,21 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 
 	if (vterm > ABNORMAL_BATT_FV_MAX) {
 		vterm -= info->smartchg_data.delta_fv;
-		mca_vote(info->en_voter, "jeita-hot", true, 1);
+		if (mca_vote(info->en_voter, "jeita-hot", true, 1))
+			goto inhibit;
 		if (vterm != info->vterm) {
-			if (!mca_vote(info->vterm_voter, "jeita", true, vterm))
-				info->vterm = vterm;
+			if (mca_vote(info->vterm_voter, "jeita", true, vterm))
+				goto inhibit;
+			info->vterm = vterm;
 		}
 	} else {
+		ret = 0;
 		if (vbat >= vterm - info->jeita_hot_termination_hyst)
-			mca_vote(info->en_voter, "jeita-hot", true, 0);
+			ret = mca_vote(info->en_voter, "jeita-hot", true, 0);
 		else if (vbat < vterm - JEITA_HOT_RECHARGE_VBAT_HYS)
-			mca_vote(info->en_voter, "jeita-hot", true, 1);
+			ret = mca_vote(info->en_voter, "jeita-hot", true, 1);
+		if (ret)
+			goto inhibit;
 	}
 
 	if (info->dtpt_status)
@@ -616,17 +629,15 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 		info->smartchg_data.delta_fv, hys_affect);
 
 	proc->last_fastcharge_mode = fastcharge_mode;
-	if (chg_curr)
-		mca_vote(info->en_voter, "jeita", true, 1);
-	else
-		mca_vote(info->en_voter, "jeita", true, 0);
-
 	if (data_change) {
+		if (mca_vote(info->fcc_voter, "jeita", true, chg_curr) ||
+		    mca_jeita_vote_termination(info, adapter, vterm, iterm))
+			goto inhibit;
 		if (!hys_affect)
 			proc->cur_jeita_index = i;
-		mca_vote(info->fcc_voter, "jeita", true, chg_curr);
-		mca_jeita_vote_termination(info, adapter, vterm, iterm);
 	}
+	if (mca_vote(info->en_voter, "jeita", true, !!chg_curr))
+		goto inhibit;
 
 	if (!fastcharge_mode && info->base_flip_same) {
 		info->cold_zone =
@@ -636,6 +647,11 @@ static void mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 			proc->cur_jeita_index, proc->last_chg_curr,
 			info->cold_zone);
 	}
+	return;
+
+inhibit:
+	proc->cur_jeita_index = -1;
+	mca_vote(info->en_voter, "jeita", true, 0);
 }
 
 static int mca_buckchg_jeita_flip_charge_limit(struct mca_votable *votable,

@@ -8,6 +8,18 @@ base=root/'drivers/power/supply/mca'
 s=(base/'mca_strategy/strategy_fg/mca_strategy_fg_class.c').read_text()
 s=s[s.index('struct mca_fg_entry {'):s.index('static int __init')]
 h=(base/'include/mca/strategy/strategy_fg_class.h').read_text().replace('#include <linux/types.h>','')
+status_header=(base/'include/mca/strategy/strategy_class.h').read_text().replace('#include <linux/types.h>','')
+status_registry=(base/'mca_strategy/mca_strategy_class.c').read_text()
+status_registry=status_registry[status_registry.index('struct mca_strategy_func_data {'):
+                                status_registry.index('static struct platform_driver')]
+ic_header=(base/'include/mca/platform/platform_fg_ic_ops.h').read_text().replace(
+    '#include <linux/types.h>', '').replace('#include <linux/stddef.h>', '#include <stddef.h>')
+ic_source=(base/'mca_platform/mca_platform_fg_ic_ops.c').read_text()
+ic_registry=ic_source[ic_source.index('struct fuelguage_info {'):
+                      ic_source.index('EXPORT_SYMBOL(platform_fg_ic_ops_unregister);')]
+for api in ('get_batt_cell_info', 'get_temp', 'get_curr', 'get_volt', 'get_cyclecount', 'get_error_state'):
+    index=ic_source.index('int platform_fg_ops_'+api+'(')
+    ic_registry+='\n'+ic_source[index:ic_source.index('\n}',index)+2]
 b=(base/'mca_strategy/strategy_fg/mca_nezha_fg_psy.c').read_text()
 b=b[b.index('enum nezha_fg_mode {'):b.index('static const struct of_device_id')]
 # Reuse the documented pthread SRCU model, without executing its test.
@@ -17,20 +29,26 @@ props=sorted(set(re.findall(r'POWER_SUPPLY_PROP_\w+',b)))
 pre+='\n#include <limits.h>\n#include <string.h>\nenum power_supply_property {'+','.join(props)+',PROP_COUNT};\n'
 pre+=r'''
 #define POWER_SUPPLY_STATUS_FULL 4
+#define POWER_SUPPLY_HEALTH_GOOD 1
 #define EPROBE_DEFER 517
 #define ERR_PTR(x) ((void *)(long)(x))
 #define PTR_ERR(x) ((long)(x))
 #define IS_ERR(x) ((unsigned long)(x) >= (unsigned long)-4095)
-union power_supply_propval {int intval;};
+union power_supply_propval {int intval; const char *strval;};
 struct bq27xxx_device_info;
 struct power_supply {struct {void *parent;} dev; struct bq27xxx_device_info *di;struct {void *get_property;} *desc;};
 static struct power_supply psy;
 static int values[PROP_COUNT], errors[PROP_COUNT];
-static int power_supply_get_property(struct power_supply *p,enum power_supply_property prop,union power_supply_propval *v){assert(p==&psy);if(errors[prop])return errors[prop];v->intval=values[prop];return 0;}
+static const char *cell_vendor;
+static int power_supply_get_property(struct power_supply *p,enum power_supply_property prop,union power_supply_propval *v){
+ assert(p==&psy); if(errors[prop])return errors[prop];
+ if(prop==POWER_SUPPLY_PROP_MANUFACTURER)v->strval=cell_vendor;else v->intval=values[prop];
+ return 0;
+}
 struct device {void *data,*of_node;};struct platform_device {struct device dev;};
 static int supplier_error,action_error,refs,nactions;
 static void *allocation;
-static struct {void (*fn)(void*);void *data;} actions[4];
+static struct {void (*fn)(void*);void *data;} actions[8];
 static void release_mem(void *p){assert(!refs);kfree(p);allocation=NULL;}
 static void release_psy(void *p){assert(!rcu_access_pointer(fg_entry));assert(refs==1);refs--;}
 static void add_action(void (*fn)(void*),void *data){actions[nactions].fn=fn;actions[nactions++].data=data;}
@@ -45,7 +63,7 @@ typedef uint32_t u32;
 #define BQ27Z561 1
 #define DL_FLAG_AUTOREMOVE_CONSUMER 1
 #define ARRAY_SIZE(a) (sizeof(a)/sizeof(*(a)))
-#define device_property_present(d,k) board_watts
+#define device_property_present(d,k) (board_watts && !strcmp(k,"adapt_power"))
 #define device_property_read_u32(d,k,n) (*(n)=board_watts, 0)
 #define device_link_add(d,p,f) ((p)?(p):NULL)
 #define platform_set_drvdata(p,v) ((p)->dev.data=v)
@@ -73,6 +91,28 @@ struct attribute_group {struct attribute **attrs;};
 #define MCA_EVENT_BATT_AUTH_PASS 7
 static int notices,board_watts;
 static void mca_event_block_notify(int t,int e,void *p){assert(t==3&&e==7);notices++;}
+#include <stddef.h>
+typedef int64_t s64;
+#define div_s64(n,d) ((n)/(d))
+struct work_struct {int dummy;};
+struct delayed_work {struct work_struct work;};
+struct mca_votable {int dummy;};
+struct notifier_block {int (*notifier_call)(struct notifier_block *,unsigned long,void *);};
+#define container_of(p,t,f) ((t *)((char *)(p)-offsetof(t,f)))
+#define to_delayed_work(p) container_of(p,struct delayed_work,work)
+#define INIT_DELAYED_WORK(...) ((void)0)
+#define cancel_delayed_work_sync(...) ((void)0)
+#define mod_delayed_work(...) ((void)0)
+#define mca_event_block_notify_register(...) 0
+#define mca_event_block_notify_unregister(...) ((void)0)
+#define MAIN_BUCK_CHARGER 0
+#define MCA_EVENT_USB_DISCONNECT 0
+#define NOTIFY_DONE 0
+#define NOTIFY_OK 1
+#define mca_is_client_vote_enabled(v,n) false
+static struct mca_votable *mca_find_votable(const char *name){return NULL;}
+static int mca_vote(struct mca_votable *v,const char *n,bool on,int val){return -ENODEV;}
+static int platform_class_buckchg_ops_get_online(int role,int *value){return -ENODEV;}
 static int kstrtouint(const char*s,int base,unsigned int *out){
  char *end;unsigned long v=strtoul(s,&end,base);if(s==end||(*end&&strcmp(end,"\n")))return -EINVAL;*out=v;return 0;}
 static int hex2bin(u8 *out,const char *in,size_t n){
@@ -104,6 +144,14 @@ static int put_block(struct bq27xxx_device_info*d,u8 reg,u8 *buf,int len){
 split=pre.index('struct device {')
 pre,stubs=pre[:split],pre[split:]
 pre = '#include <stdint.h>\n#include <ctype.h>\n' + pre
+ic_preamble = """
+typedef uint8_t u8;
+typedef uint32_t u32;
+#define kmalloc(n,f) kzalloc(n,f)
+#ifndef rcu_dereference_protected
+#define rcu_dereference_protected(p,c) rcu_access_pointer(p)
+#endif
+"""
 gauge=(root/'drivers/power/supply/bq27xxx_battery.c').read_text()
 gauge=gauge[gauge.index('static struct bq27xxx_device_info *bq27z561_nezha_supplier'):
             gauge.index('EXPORT_SYMBOL_GPL(bq27z561_nezha_fastcharge);')]
@@ -115,6 +163,11 @@ bridge_locks = """\n#undef mutex_lock
 """
 test=r'''
 static int a=3,bdata=4;
+static int pack_match(int *out)
+{
+ return mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+                                     STRATEGY_STATUS_TYPE_FG_BATT_MATCH, out);
+}
 static atomic_int entered,leave,removed;
 static int block(void *p,int*out){atomic_store(&entered,1);while(!atomic_load(&leave))sched_yield();*out=*(int*)p;return 0;}
 static void *reader(void*p){int v;assert(!strategy_class_fg_ops_get_voltage(&v)&&v==3);return NULL;}
@@ -155,6 +208,14 @@ int main(void){
  values[POWER_SUPPLY_PROP_CURRENT_NOW]=INT_MIN;assert(strategy_class_fg_ops_get_current(&v)==-ERANGE&&v==77);
  values[POWER_SUPPLY_PROP_CAPACITY]=101;assert(strategy_class_fg_ops_get_soc()==-ERANGE);
  assert(strategy_class_fg_set_fastcharge(true)==-EOPNOTSUPP);
+ assert(pack_match(&v)==-ENODEV);
+ assert(strategy_class_fg_is_chip_ok()==-EIO);
+ errors[POWER_SUPPLY_PROP_VOLTAGE_NOW]=0;values[POWER_SUPPLY_PROP_VOLTAGE_NOW]=0;
+ assert(strategy_class_fg_is_chip_ok()==-ERANGE);
+ values[POWER_SUPPLY_PROP_VOLTAGE_NOW]=4400000;assert(strategy_class_fg_is_chip_ok()==1);
+ assert(!strategy_class_fg_ops_get_thermal_temperature(&v)&&v==-50);
+ errors[POWER_SUPPLY_PROP_TEMP]=-EIO;v=77;
+ assert(strategy_class_fg_ops_get_thermal_temperature(&v)==-EIO&&v==77);
  assert(strategy_class_fg_get_authentic(&auth)==-EOPNOTSUPP&&auth);
  assert(strategy_class_fg_ops_set_charging_done(true)==-EOPNOTSUPP);
  cleanup();assert(!atomic_load(&live));assert(strategy_class_fg_ops_get_voltage(&v)==-ENODEV);
@@ -162,7 +223,34 @@ int main(void){
  struct bq27xxx_device_info di={.chip=1,.dev=&gauge_dev,.bus={select_mac,get_block,put_block}};
  typeof(*psy.desc) descriptor={.get_property=power_supply_get_property};
  psy.desc=&descriptor;psy.di=&di;psy.dev.parent=&gauge_dev;mutex_init(&di.lock);
- board_watts=90;assert(!nezha_fg_probe(&p));assert(!strategy_class_fg_get_authentic(&auth)&&!auth);
+ board_watts=90;
+ assert(!mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG,NULL,nezha_fg_get_status,NULL,&a));
+ assert(nezha_fg_probe(&p)==-EBUSY);cleanup();
+ assert(!mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_FG,&a));assert(!atomic_load(&live));
+ assert(!nezha_fg_probe(&p));assert(!strategy_class_fg_get_authentic(&auth)&&!auth);
+ const char *cell=NULL; bool bad=false;
+ cell_vendor="atl";assert(!platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,&cell)&&!strcmp(cell,"atl"));
+ cell_vendor="lwn";assert(!platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,&cell)&&!strcmp(cell,"lwn"));
+ cell_vendor="unknown";assert(platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,&cell)==-ENODATA&&!cell);
+ cell_vendor=NULL;assert(platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,&cell)==-ENODATA&&!cell);
+ errors[POWER_SUPPLY_PROP_MANUFACTURER]=-EBADMSG;
+ assert(platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,&cell)==-EBADMSG&&!cell);
+ errors[POWER_SUPPLY_PROP_MANUFACTURER]=0;cell_vendor="atl";
+ assert(platform_fg_ops_get_batt_cell_info(FG_IC_SLAVE,&cell)==-EOPNOTSUPP);
+ values[POWER_SUPPLY_PROP_HEALTH]=POWER_SUPPLY_HEALTH_GOOD;
+ assert(!platform_fg_ops_get_error_state(FG_IC_MASTER,&bad)&&!bad);
+ values[POWER_SUPPLY_PROP_HEALTH]=0;assert(!platform_fg_ops_get_error_state(FG_IC_MASTER,&bad)&&bad);
+ errors[POWER_SUPPLY_PROP_VOLTAGE_NOW]=-EIO;
+ assert(platform_fg_ops_get_error_state(FG_IC_MASTER,&bad)==-EIO&&bad);
+ errors[POWER_SUPPLY_PROP_VOLTAGE_NOW]=0;
+ values[POWER_SUPPLY_PROP_CURRENT_NOW]=884000;
+ assert(!platform_fg_ops_get_curr(FG_IC_MASTER,&v)&&v==-884000);
+ assert(!platform_fg_ops_get_volt(FG_IC_MASTER,&v)&&v==4400);
+ errors[POWER_SUPPLY_PROP_TEMP]=0;values[POWER_SUPPLY_PROP_TEMP]=263;
+ assert(!platform_fg_ops_get_temp(FG_IC_MASTER,&v)&&v==263);
+ values[POWER_SUPPLY_PROP_CYCLE_COUNT]=16;assert(!platform_fg_ops_get_cyclecount(FG_IC_MASTER,&v)&&v==16);
+ v=99;assert(!pack_match(&v)&&v==0);
+ assert(mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG, STRATEGY_STATUS_TYPE_FG_FIRST_TERM, &v)==-EOPNOTSUPP);
  char challenge[66],digest[70];memset(challenge,'3',64);challenge[64]='\n';challenge[65]=0;
  assert(verify_digest_show(&p.dev,NULL,digest)==-ENODATA);
  assert(authentic_store(&p.dev,NULL,"1",1)==-EACCES&&strategy_class_fg_set_fastcharge(true)==-EACCES);
@@ -182,6 +270,9 @@ int main(void){
  rating='B';assert(authentic_store(&p.dev,NULL,"1",1)==-EACCES);
  assert(verify_digest_store(&p.dev,NULL,challenge,64)==64&&verify_digest_show(&p.dev,NULL,digest)==65);
  assert(authentic_store(&p.dev,NULL,"1",1)==1&&notices==1&&strategy_class_fg_get_authentic(&auth)==0&&auth);
+ assert(!pack_match(&v)&&v==1);
+ error_reg=0x3e;v=99;assert(pack_match(&v)==-EIO&&v==0);error_reg=-1;
+ assert(!pack_match(&v)&&v==1);
  assert(authentic_store(&p.dev,NULL,"1",1)==-EACCES);
  error_reg=0x60;assert(strategy_class_fg_set_fastcharge(true)==-EIO&&strategy_class_fg_get_fastcharge()==-ENODATA);
  error_reg=-1;assert(!strategy_class_fg_set_fastcharge(true)&&strategy_class_fg_get_fastcharge()==1&&commits==1);
@@ -192,6 +283,11 @@ int main(void){
  assert(authentic_store(&p.dev,NULL,"1",1)==1&&!strategy_class_fg_set_fastcharge(true));
  rating='C';assert(strategy_class_fg_set_fastcharge(true)==-EKEYREJECTED);
  assert(strategy_class_fg_get_fastcharge()==0&&!strategy_class_fg_get_authentic(&auth)&&!auth);
+ rating='B';assert(verify_digest_store(&p.dev,NULL,challenge,64)==64&&verify_digest_show(&p.dev,NULL,digest)==65);
+ assert(authentic_store(&p.dev,NULL,"1",1)==1&&!strategy_class_fg_set_fastcharge(true));
+ rating='C';v=99;assert(!pack_match(&v)&&v==0);
+ assert(!strategy_class_fg_get_authentic(&auth)&&!auth&&strategy_class_fg_get_fastcharge()==0);
+ rating='B';assert(!pack_match(&v)&&v==0);
  /* OS4 batterysecret: write 64 hex characters and NUL, rewind, read 64. */
  rating='B';challenge[64]=0;assert(verify_digest_store(&p.dev,NULL,challenge,65)==65);
  assert(verify_digest_show(&p.dev,NULL,digest)==65&&digest[64]==0);
@@ -202,11 +298,15 @@ int main(void){
  assert(verify_digest_show(&p.dev,NULL,digest)==-ENODATA&&!strategy_class_fg_get_authentic(&auth)&&!auth);
  challenge[64]='!';assert(verify_digest_store(&p.dev,NULL,challenge,65)==-EINVAL);
  challenge[9]='X';assert(verify_digest_store(&p.dev,NULL,challenge,64)==-EINVAL);
- nezha_fg_stop(&p);assert(verify_digest_store(&p.dev,NULL,challenge,64)==-ENODEV);cleanup();
+ nezha_fg_stop(&p);assert(verify_digest_store(&p.dev,NULL,challenge,64)==-ENODEV);
+ v=77;assert(pack_match(&v)==-ENODEV&&v==0);
+ assert(strategy_class_fg_is_chip_ok()==-ENODEV);cleanup();
+ assert(platform_fg_ops_get_batt_cell_info(FG_IC_MASTER,&cell)==-EOPNOTSUPP);
+ assert(pack_match(&v)==-ENODEV&&!atomic_load(&live));
  puts("PASS fuel gauge protocol, verifier lifecycle, pack rating, mode retry and synchronized withdrawal");
 }
 '''
 with tempfile.TemporaryDirectory() as tmp:
- c=Path(tmp)/'test.c';exe=Path(tmp)/'test';c.write_text(pre+h+s+stubs+bridge_locks+gauge+b+test)
+ c=Path(tmp)/'test.c';exe=Path(tmp)/'test';c.write_text(pre+h+status_header+s+status_registry+ic_preamble+ic_header+ic_registry+stubs+bridge_locks+gauge+b+test)
  subprocess.run([os.getenv('CC','cc'),'-g','-O1','-pthread','-fsanitize=address,undefined','-fno-omit-frame-pointer',str(c),'-o',str(exe)],check=True)
  env=dict(os.environ);env.setdefault('ASAN_OPTIONS','detect_leaks=0');subprocess.run([str(exe)],check=True,env=env,timeout=30)

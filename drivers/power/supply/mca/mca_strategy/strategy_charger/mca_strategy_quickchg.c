@@ -1656,6 +1656,16 @@ mca_quick_charge_judge_thermal_vote(struct mca_quick_charge_info *info,
 {
 	int thermal_curr = 0;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		int ready = 0, vterm = 0;
+
+		if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_THERMAL,
+				STRATEGY_STATUS_TYPE_ENABLE, &ready) || !ready)
+			return -EAGAIN;
+		if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_JEITA,
+				STRATEGY_STATUS_TYPE_JEITA_NORMAL_VTERM, &vterm) || vterm <= 0)
+			return -EAGAIN;
+	}
 	if (info->cp_type <= MCA_BATTERY_TYPE_SINGLE_NUM_MAX)
 		thermal_curr =
 			info->proc_data.thermal_cur[MCA_QUICK_CHG_CH_SINGLE];
@@ -2577,11 +2587,21 @@ mca_quick_charge_check_charge_done(struct mca_quick_charge_info *info)
 	if (iterm > 3000)
 		ratio -= 10;
 
-	ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
-					   STRATEGY_STATUS_TYPE_FG_FIRST_TERM,
-					   &first_term);
-	if (ret)
-		return ret;
+	/* A single gauge has no separately terminated parallel pack. */
+	if (info->batt_type != MCA_BATTERY_TYPE_SINGLE &&
+	    info->batt_type != MCA_BATTERY_TYPE_SINGLE_SERIES) {
+		ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+						   STRATEGY_STATUS_TYPE_FG_FIRST_TERM,
+						   &first_term);
+		if (ret)
+			return ret;
+	}
+
+	/* ibat is positive into the pack. Discharge cannot qualify as taper. */
+	if (info->proc_data.ibat[FG_IC_MASTER] < 0) {
+		info->runtime.check_charge_done_count = 0;
+		return 0;
+	}
 
 	/* judge chg termination by vbat */
 	if (info->proc_data.vbat[FG_IC_MASTER] >= vterm &&
@@ -4689,7 +4709,10 @@ static int mca_quick_charge_parse_batt_info(struct mca_quick_charge_info *info,
 	if (ret || !main_cell_name) {
 		mca_quick_charge_diag_note(info, "main_cell", ret ? ret : -ENOENT);
 		mca_log_err("get main cell name fail\n");
-		ret = !ret || ret == -ENODEV ? -EPROBE_DEFER : ret;
+		if (!ret || ret == -ENODEV ||
+		    (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+		     (ret == -EAGAIN || ret == -ETIMEDOUT)))
+			ret = -EPROBE_DEFER;
 		goto out;
 	}
 	main_cell_name = mca_quick_charge_check_model_name(main_cell_name);
@@ -6316,7 +6339,7 @@ static void mca_quick_charge_stop(struct mca_quick_charge_info *info)
 
 static int mca_quick_charge_probe(struct platform_device *pdev)
 {
-	int ret = 0, master_probe, slave_probe;
+	int ret = 0, master_probe, slave_probe, buck_ready = 0;
 	struct mca_quick_charge_info *info;
 	struct mca_smartchg_if_ops smartchg_ops = g_quickchg_smartchg_if_ops;
 
@@ -6328,6 +6351,12 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 		mca_log_info("fg is not ready, wait for it\n");
 		return mca_quick_charge_diag_finish("fg_ready", -EPROBE_DEFER,
 						    ret);
+	}
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+						   STRATEGY_STATUS_TYPE_CHARGING, &buck_ready);
+		if (ret || !buck_ready)
+			return mca_quick_charge_diag_finish("buck_ready", -EPROBE_DEFER, ret);
 	}
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);

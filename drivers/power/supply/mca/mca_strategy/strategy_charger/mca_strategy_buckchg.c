@@ -1437,10 +1437,12 @@ static int strategy_buckchg_process_event(int event, int value, void *data)
 		break;
 	case MCA_EVENT_BATT_AUTH_PASS:
 		mca_log_err("receive batt_auth event, value %d", value);
-		info->batt_auth = 1;
-		mca_vote(info->input_voltage_voter, "batt_auth", false, 0);
-		mca_vote(info->charge_limit_voter, "batt_auth", false,
-			 info->chg_batt_auth_failed);
+		if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+			info->batt_auth = 1;
+			mca_vote(info->input_voltage_voter, "batt_auth", false, 0);
+			mca_vote(info->charge_limit_voter, "batt_auth", false,
+				 info->chg_batt_auth_failed);
+		}
 		if (info->proc_data.online)
 			mod_delayed_work(system_wq, &info->monitor_work, 0);
 		break;
@@ -1578,7 +1580,7 @@ static int strategy_buckchg_get_status(int status, void *value, void *data)
 	case STRATEGY_STATUS_TYPE_ONLINE:
 		return platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, cur_val);
 	case STRATEGY_STATUS_TYPE_CHARGING:
-		*cur_val = info->strategy_init_done;
+		*cur_val = READ_ONCE(info->strategy_init_done);
 		break;
 	case STRATEGY_STATUS_TYPE_QC_TYPE:
 		*cur_val = info->proc_data.qc_type;
@@ -2261,9 +2263,12 @@ strategy_buckchg_enable_fast_charge_mode(struct strategy_buckchg_dev *info,
 	int fcc = mca_get_effective_result(info->charge_limit_voter);
 
 	if (!info->terminated_by_cp) {
-		(void)strategy_class_fg_ops_get_temperature(&batt_temp);
+		if (strategy_class_fg_ops_get_temperature(&batt_temp))
+			return;
 		batt_temp /= 10;
 		fastcharge_mode = strategy_class_fg_get_fastcharge();
+		if (fastcharge_mode < 0 || soc < 0)
+			return;
 
 		if (info->support_base_flip || info->base_flip_same) {
 			iterm = info->parallel_iterm;
@@ -2536,6 +2541,31 @@ static void strategy_buckchg_debug_soc_limit(struct strategy_buckchg_dev *info,
 				  MCA_EVENT_DEBUG_CTRL_SOC_LIMIT, en);
 }
 
+/* batterysecret can finish before the buck strategy registers. Reconcile the
+ * Nezha pack with the fuel gauge on each monitor pass, including revocation.
+ * Only the monitor changes these two votes on this board.
+ */
+static void strategy_buckchg_refresh_pack_auth(struct strategy_buckchg_dev *info)
+{
+	int matched = 0, rc;
+
+	rc = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+		STRATEGY_STATUS_TYPE_FG_BATT_MATCH, &matched);
+	if (!rc && matched == 1) {
+		rc = mca_vote(info->charge_limit_voter, "batt_auth", false,
+			info->chg_batt_auth_failed);
+		if (!rc)
+			rc = mca_vote(info->input_voltage_voter, "batt_auth", false, 0);
+		if (!rc) {
+			info->batt_auth = 1;
+			return;
+		}
+	}
+	info->batt_auth = 0;
+	mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
+	mca_vote(info->charge_limit_voter, "batt_auth", true, info->chg_batt_auth_failed);
+}
+
 static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 {
 	struct strategy_buckchg_dev *info = container_of(
@@ -2549,6 +2579,8 @@ static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 	bool vbat_drop_exit_flag = false;
 	static int vbat_drop_cnt = 0;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		strategy_buckchg_refresh_pack_auth(info);
 	system_soc = strategy_class_fg_ops_get_soc();
 	strategy_buckchg_debug_soc_limit(info, system_soc);
 	strategy_buckchg_check_cp_i2c_err(info);
@@ -3547,11 +3579,31 @@ static void strategy_buckchg_stop(struct strategy_buckchg_dev *info)
 	}
 }
 
+static bool strategy_buckchg_waiting_for_pmic(void)
+{
+	return IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+		platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) <= 0;
+}
+
+static int strategy_buckchg_init_auth_limits(struct strategy_buckchg_dev *info)
+{
+	int ret;
+
+	/* Selecting 5 V also votes on charge current. Install the pack cap first. */
+	ret = mca_vote(info->charge_limit_voter, "batt_auth", true, info->chg_batt_auth_failed);
+	if (ret)
+		return ret;
+	return mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
+}
+
 static int strategy_buckchg_class_probe(struct platform_device *pdev)
 {
 	struct strategy_buckchg_dev *info;
 	struct mca_smartchg_if_ops smartchg_ops = g_buck_smartchg_if_ops;
 	int online = 0, ret;
+
+	if (strategy_buckchg_waiting_for_pmic())
+		return dev_err_probe(&pdev->dev, -EPROBE_DEFER, "waiting for Nezha sub-PMIC link\n");
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
 	if (!info)
@@ -3573,12 +3625,15 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 	if (ret)
 		goto fail;
 	WRITE_ONCE(info->ready, true);
-	ret = mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
-	if (ret)
+	ret = strategy_buckchg_init_auth_limits(info);
+	if (ret) {
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+		    (ret == -ENOTCONN || ret == -ETIMEDOUT || ret == -EAGAIN ||
+		     strategy_buckchg_waiting_for_pmic()))
+			ret = -EPROBE_DEFER;
+		dev_err_probe(&pdev->dev, ret, "initial battery authentication limits\n");
 		goto fail;
-	ret = mca_vote(info->charge_limit_voter, "batt_auth", true, info->chg_batt_auth_failed);
-	if (ret)
-		goto fail;
+	}
 	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 		strategy_buckchg_process_event, strategy_buckchg_get_status,
 		strategy_buckchg_set_config, info);
@@ -3606,7 +3661,7 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 	if (ret)
 		goto fail;
 	info->panel_registered = true;
-	info->strategy_init_done = 1;
+	WRITE_ONCE(info->strategy_init_done, 1);
 	ret = platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online);
 	if (!ret && online)
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT, MCA_EVENT_USB_CONNECT, NULL);

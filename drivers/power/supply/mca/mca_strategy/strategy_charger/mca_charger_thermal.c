@@ -1224,6 +1224,18 @@ mca_wireless_charger_thermal_poweroff_clear_voter(struct mca_thermal_info *info)
 	return mca_thermal_retry(info, ret);
 }
 
+static int mca_charger_thermal_get_status(int status, void *value, void *data)
+{
+	struct mca_thermal_info *info = data;
+
+	if (!info || !value || status != STRATEGY_STATUS_TYPE_ENABLE)
+		return -EINVAL;
+	if (READ_ONCE(info->stopping) || rcu_access_pointer(g_wlscharger_thermal_info) != info)
+		return -ENODEV;
+	*(int *)value = READ_ONCE(info->online) && READ_ONCE(info->wired_ctrl_info.voter_ok);
+	return 0;
+}
+
 static int mca_charger_thermal_process_event(int event, int value, void *data)
 {
 	struct mca_thermal_info *info = data;
@@ -1351,7 +1363,7 @@ static int mca_charger_thermal_probe(struct platform_device *pdev)
 	if (info->support_wireless)
 		waiting |= mca_charger_thermal_init_wireless_voter(info);
 	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_THERMAL,
-		mca_charger_thermal_process_event, NULL, NULL, info);
+		mca_charger_thermal_process_event, mca_charger_thermal_get_status, NULL, info);
 	if (ret)
 		goto fail;
 	info->strategy_registered = true;

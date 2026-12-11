@@ -74,21 +74,18 @@ static void business_charger_report_wired_quick_charge_type(
 static void update_usb_pd_type(struct business_charger *charger)
 {
 	int last_type = charger->real_type;
+	unsigned int bc12 = XM_CHARGER_TYPE_UNKNOW, pd = XM_CHARGER_TYPE_UNKNOW;
 	int cur_type;
 
-	protocol_class_get_adapter_type(ADAPTER_PROTOCOL_BC12,
-					&charger->bc12_type);
-	protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &charger->pd_type);
-	mca_log_info("last_bc12_type = %d, bc12_type = %d, pd_type = %d\n",
-		     last_type, charger->bc12_type, charger->pd_type);
-	if (!charger->bc12_active) {
-		cur_type = XM_CHARGER_TYPE_UNKNOW;
-	} else {
-		if (charger->pd_type)
-			cur_type = charger->pd_type;
-		else
-			cur_type = charger->bc12_type;
+	if (charger->bc12_active) {
+		if (protocol_class_get_adapter_type(ADAPTER_PROTOCOL_BC12, &bc12))
+			bc12 = XM_CHARGER_TYPE_UNKNOW;
+		if (protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &pd))
+			pd = XM_CHARGER_TYPE_UNKNOW;
 	}
+	charger->bc12_type = bc12;
+	charger->pd_type = pd;
+	cur_type = pd ? pd : bc12;
 
 	if (last_type != cur_type) {
 		mca_log_err("real_type changed: %d => %d\n", last_type,
@@ -563,6 +560,8 @@ static void business_charger_process_wireless_online_change(
 	int ret = 0;
 	union power_supply_propval prop;
 
+	if (!charger->wls_psy_info)
+		return;
 	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 					   STRATEGY_STATUS_TYPE_ONLINE,
 					   &charger->wls_active);
@@ -624,6 +623,8 @@ business_charger_process_usb_sns_func(struct business_charger *charger,
 	int usb_present = *((int *)data);
 	bool fw_update = false;
 
+	if (!charger->wls_psy_info)
+		return;
 	mca_wireless_rev_get_fw_update(&fw_update);
 	mca_log_err("usb_resent: %d, fw_update: %d\n", usb_present, fw_update);
 
@@ -661,18 +662,31 @@ business_charger_wireless_rerun_usb_sns_work(struct work_struct *work)
 					      &usb_present);
 }
 
+/* With a separate receiver, read its published state only on USB detach. */
+static bool business_charger_wireless_offline(struct business_charger *charger)
+{
+	union power_supply_propval val;
+	struct power_supply *psy;
+	int ret;
+
+	if (charger->wls_psy_info)
+		psy = charger->wls_psy_info->wireless_psy;
+	else
+		psy = power_supply_get_by_name("wireless");
+	if (!psy)
+		return false;
+	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &val);
+	if (!charger->wls_psy_info)
+		power_supply_put(psy);
+	return !ret && !val.intval;
+}
+
 static void
 business_charger_process_online_change(struct business_charger *charger,
 				       unsigned int event)
 {
 	int active_flag;
 	struct mca_event_notify_data n_data = { 0 };
-	union power_supply_propval pval = {
-		0,
-	};
-
-	power_supply_get_property(charger->wls_psy_info->wireless_psy,
-				  POWER_SUPPLY_PROP_ONLINE, &pval);
 
 	if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					 STRATEGY_STATUS_TYPE_ONLINE, &active_flag))
@@ -681,8 +695,6 @@ business_charger_process_online_change(struct business_charger *charger,
 	mca_log_info("online %d\n", active_flag);
 
 	if (!active_flag) {
-		charger->pd_type = 0;
-		charger->real_type = 0;
 		charger->dam_test_flag = 0;
 		charger->wired_qucik_charge_type = 0;
 		charger->wired_power_max = 0;
@@ -712,7 +724,11 @@ business_charger_process_online_change(struct business_charger *charger,
 		mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					  MCA_EVENT_CHARGE_TYPE_CHANGE,
 					  charger->real_type);
-	} else if (!pval.intval) {
+		/* A charger can finish PD discovery before the connect is delivered. */
+		mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
+					  MCA_EVENT_CHARGE_TYPE_CHANGE,
+					  charger->real_type);
+	} else if (business_charger_wireless_offline(charger)) {
 		n_data.event = "POWER_SUPPLY_QUICK_CHARGE_TYPE=0";
 		n_data.event_len =
 			32; /* length of POWER_SUPPLY_QUICK_CHARGE_TYPE=0 */
@@ -1284,6 +1300,8 @@ static void business_charger_process_event(struct business_charger *charger)
 					charger, event_node->event);
 				break;
 			case MCA_EVENT_WIRELESS_REVCHG:
+				if (!charger->wls_psy_info)
+					break;
 				mca_strategy_func_process(
 					STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					event_node->event,
@@ -1551,6 +1569,9 @@ static int business_charger_get_power_max(struct business_charger *charger,
 		return 0;
 	}
 
+	*pdata = 0;
+	if (!charger->wls_psy_info)
+		return 0;
 	power_supply_get_property(charger->wls_psy_info->wireless_psy,
 				  POWER_SUPPLY_PROP_ONLINE, &pval);
 	if (pval.intval)
@@ -1571,6 +1592,9 @@ business_charger_get_quick_charge_type(struct business_charger *charger,
 		return 0;
 	}
 
+	*pdata = 0;
+	if (!charger->wls_psy_info)
+		return 0;
 	mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 				     STRATEGY_STATUS_TYPE_ONLINE, &online);
 	if (online)
@@ -2075,11 +2099,15 @@ static int business_charger_probe(struct platform_device *pdev)
 		return dev_err_probe(charger->dev, rc, "Couldn't init usb supply\n");
 	}
 
-	charger->wls_psy_info =
-		business_charger_wireless_psy_init(charger->dev);
-	if (IS_ERR(charger->wls_psy_info))
-		return dev_err_probe(charger->dev, PTR_ERR(charger->wls_psy_info),
-				     "Couldn't init wireless supply\n");
+	if (of_device_is_compatible(charger->dev->of_node, "xiaomi,nezha-wired-charger")) {
+		if (charger->wls_support)
+			return dev_err_probe(charger->dev, -EINVAL, "conflicting wireless ownership\n");
+	} else {
+		charger->wls_psy_info = business_charger_wireless_psy_init(charger->dev);
+		if (IS_ERR(charger->wls_psy_info))
+			return dev_err_probe(charger->dev, PTR_ERR(charger->wls_psy_info),
+					     "Couldn't init wireless supply\n");
+	}
 
 	INIT_LIST_HEAD(&charger->header);
 	spin_lock_init(&charger->list_lock);
@@ -2116,7 +2144,8 @@ static int business_charger_probe(struct platform_device *pdev)
 		charger->thread = NULL;
 		return rc;
 	}
-	schedule_delayed_work(&charger->wireless_rerun_usb_sns_work, msecs_to_jiffies(2500));
+	if (charger->wls_psy_info)
+		schedule_delayed_work(&charger->wireless_rerun_usb_sns_work, msecs_to_jiffies(2500));
 	schedule_delayed_work(&charger->pmic_init_done_notify_work, 0);
 	rc = business_charger_sysfs_create_group(charger);
 	charger->sysfs_created = !rc;
@@ -2138,8 +2167,10 @@ static void business_charger_shutdown(struct platform_device *pdev)
 
 static const struct of_device_id match_table[] = {
 	{ .compatible = "mca,business_charger" },
+	{ .compatible = "xiaomi,nezha-wired-charger" },
 	{},
 };
+MODULE_DEVICE_TABLE(of, match_table);
 
 static struct platform_driver business_charger_driver = {
 	.driver = {

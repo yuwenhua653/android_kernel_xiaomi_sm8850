@@ -2,14 +2,20 @@
 /* Bridge from the Nezha BQ27Z561 power supply to MCA consumers. */
 #include <linux/err.h>
 #include <linux/limits.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/slab.h>
+#include <linux/workqueue.h>
 #include <linux/power/bq27xxx_battery.h>
 #include <mca/common/mca_event.h>
 #include <mca/common/mca_sysfs.h>
+#include <mca/common/mca_voter.h>
+#include <mca/platform/platform_buckchg_class.h>
+#include <mca/platform/platform_fg_ic_ops.h>
+#include <mca/strategy/strategy_class.h>
 #include <mca/strategy/strategy_fg_class.h>
 
 enum nezha_fg_mode {
@@ -17,6 +23,13 @@ enum nezha_fg_mode {
 	NEZHA_FG_UNCERTAIN,
 	NEZHA_FG_OFF,
 	NEZHA_FG_ON,
+};
+
+enum nezha_fg_term_state {
+	NEZHA_TERM_IDLE,
+	NEZHA_TERM_APPLY,
+	NEZHA_TERM_HELD,
+	NEZHA_TERM_RELEASE,
 };
 
 struct nezha_fg_psy {
@@ -29,6 +42,10 @@ struct nezha_fg_psy {
 	bool authentic;
 	bool slave_selected;
 	enum nezha_fg_mode mode;
+	enum nezha_fg_term_state term;
+	u32 recharge_rsoc;
+	struct delayed_work recharge_work;
+	struct notifier_block plug_nb;
 	bool stopping;
 };
 
@@ -124,10 +141,28 @@ static int nezha_fg_ready(void *data)
 
 static bool nezha_fg_done(void *data)
 {
-	int status, ret = nezha_fg_read(data, POWER_SUPPLY_PROP_STATUS, &status);
+	struct nezha_fg_psy *fg = data;
+	int status, ret;
 
+	guard(mutex)(&fg->lock);
+	if (fg->term == NEZHA_TERM_HELD)
+		return true;
+	ret = nezha_fg_read(fg, POWER_SUPPLY_PROP_STATUS, &status);
 	/* The legacy bool API cannot return errors; unknown must not mean full. */
 	return !ret && status == POWER_SUPPLY_STATUS_FULL;
+}
+
+/* The BMD and charge-pump checks need a live gauge read. PRESENT is cached. */
+static int nezha_fg_chip_ok(void *data)
+{
+	struct nezha_fg_psy *fg = data;
+	int mv, ret;
+
+	guard(mutex)(&fg->lock);
+	if (fg->stopping)
+		return -ENODEV;
+	ret = nezha_fg_voltage(fg, &mv);
+	return ret ? ret : mv > 0;
 }
 
 /* An unsuccessful write may have reached the gauge. Keep the mode unknown
@@ -151,6 +186,123 @@ static int nezha_fg_set_mode_locked(struct nezha_fg_psy *fg, bool enable)
 	else if (enable && !bq27z561_nezha_fastcharge(fg->psy, false))
 		fg->mode = NEZHA_FG_OFF;
 	return ret;
+}
+
+/* The China single-pack profile expresses the recharge threshold in
+ * hundredths of a percent of remaining/full gauge capacity.
+ */
+static int nezha_fg_recharge_due(struct nezha_fg_psy *fg, bool *due)
+{
+	int rm, fcc, ret;
+
+	ret = nezha_fg_rm(fg, &rm);
+	if (!ret)
+		ret = nezha_fg_fcc(fg, &fcc);
+	if (ret)
+		return ret;
+	if (rm < 0 || fcc < 1000 || rm > fcc)
+		return -ERANGE;
+	*due = div_s64((s64)(rm / 1000) * 10000, fcc / 1000) <= fg->recharge_rsoc;
+	return 0;
+}
+
+static int nezha_fg_apply_term(struct nezha_fg_psy *fg)
+{
+	struct mca_votable *enable = mca_find_votable("chg_enable");
+	struct mca_votable *current_limit = mca_find_votable("buck_charge_curr");
+	int ret;
+
+	if (!enable || !current_limit)
+		return -ENODEV;
+	ret = mca_vote(enable, "term_recharge", true, 0);
+	if (!ret)
+		ret = mca_vote(current_limit, "qc_done", false, 0);
+	if (!ret)
+		fg->term = NEZHA_TERM_HELD;
+	return ret;
+}
+
+static int nezha_fg_release_term(struct nezha_fg_psy *fg)
+{
+	struct mca_votable *enable = mca_find_votable("chg_enable");
+	int ret;
+
+	fg->term = NEZHA_TERM_RELEASE;
+	if (!enable)
+		return -ENODEV;
+	ret = nezha_fg_set_mode_locked(fg, false);
+	if (!ret)
+		ret = mca_vote(enable, "term_recharge", false, 0);
+	if (!ret)
+		fg->term = NEZHA_TERM_IDLE;
+	return ret;
+}
+
+static int nezha_fg_set_done(void *data, bool done)
+{
+	struct nezha_fg_psy *fg = data;
+	int online, ret = 0;
+
+	guard(mutex)(&fg->lock);
+	if (fg->stopping)
+		return -ENODEV;
+	if (!fg->recharge_rsoc)
+		return -EOPNOTSUPP;
+	if (!done) {
+		if (fg->term != NEZHA_TERM_IDLE)
+			ret = nezha_fg_release_term(fg);
+	} else {
+		if (fg->term == NEZHA_TERM_RELEASE)
+			return -EAGAIN;
+		ret = platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online);
+		if (ret || online != 1)
+			return ret ? ret : -ENOTCONN;
+		fg->term = NEZHA_TERM_APPLY;
+		ret = nezha_fg_apply_term(fg);
+	}
+	if (fg->term != NEZHA_TERM_IDLE)
+		mod_delayed_work(system_wq, &fg->recharge_work, msecs_to_jiffies(10000));
+	return ret;
+}
+
+static void nezha_fg_recharge_work(struct work_struct *work)
+{
+	struct nezha_fg_psy *fg = container_of(to_delayed_work(work),
+					struct nezha_fg_psy, recharge_work);
+	bool due = false;
+	int online;
+
+	guard(mutex)(&fg->lock);
+	if (fg->stopping || fg->term == NEZHA_TERM_IDLE)
+		return;
+	if (fg->term == NEZHA_TERM_RELEASE) {
+		nezha_fg_release_term(fg);
+	} else if (!platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online)) {
+		if (!online)
+			nezha_fg_release_term(fg);
+		else if (online == 1) {
+			if (fg->term == NEZHA_TERM_APPLY)
+				nezha_fg_apply_term(fg);
+			else if (!nezha_fg_recharge_due(fg, &due) && due)
+				nezha_fg_release_term(fg);
+		}
+	}
+	if (fg->term != NEZHA_TERM_IDLE)
+		mod_delayed_work(system_wq, &fg->recharge_work, msecs_to_jiffies(10000));
+}
+
+static int nezha_fg_plug_event(struct notifier_block *nb, unsigned long event, void *unused)
+{
+	struct nezha_fg_psy *fg = container_of(nb, struct nezha_fg_psy, plug_nb);
+
+	if (event != MCA_EVENT_USB_DISCONNECT)
+		return NOTIFY_DONE;
+	guard(mutex)(&fg->lock);
+	if (!fg->stopping && fg->term != NEZHA_TERM_IDLE) {
+		fg->term = NEZHA_TERM_RELEASE;
+		mod_delayed_work(system_wq, &fg->recharge_work, 0);
+	}
+	return NOTIFY_OK;
 }
 
 static int nezha_fg_get_fast(void *data)
@@ -192,6 +344,31 @@ static int nezha_fg_pack_matches(struct nezha_fg_psy *fg)
 	return ret ? ret : watts == fg->pack_watts;
 }
 
+static int nezha_fg_get_status(int status, void *value, void *data)
+{
+	struct nezha_fg_psy *fg = data;
+	int *matched = value;
+	int ret;
+
+	if (!matched)
+		return -EINVAL;
+	if (status != STRATEGY_STATUS_TYPE_FG_BATT_MATCH)
+		return -EOPNOTSUPP;
+	*matched = 0;
+	guard(mutex)(&fg->lock);
+	if (fg->stopping)
+		return -ENODEV;
+	if (!fg->authentic)
+		return 0;
+	ret = nezha_fg_pack_matches(fg);
+	if (ret < 0)
+		return ret;
+	if (!ret)
+		return nezha_fg_revoke_locked(fg);
+	*matched = 1;
+	return 0;
+}
+
 static int nezha_fg_set_fast(void *data, bool enable)
 {
 	struct nezha_fg_psy *fg = data;
@@ -200,6 +377,8 @@ static int nezha_fg_set_fast(void *data, bool enable)
 	guard(mutex)(&fg->lock);
 	if (fg->stopping)
 		return -ENODEV;
+	if (enable && fg->term != NEZHA_TERM_IDLE)
+		return -EBUSY;
 	if (enable && fg->authentic) {
 		match = nezha_fg_pack_matches(fg);
 		if (match <= 0) {
@@ -348,13 +527,16 @@ static void nezha_fg_remove_group(void *data)
 
 static struct strategy_fg_class_ops nezha_fg_ops = {
 	.strategy_fg_is_init_ok = nezha_fg_ready,
+	.strategy_fg_is_chip_ok = nezha_fg_chip_ok,
 	.strategy_fg_get_rsoc = nezha_fg_soc,
 	.strategy_fg_get_soc = nezha_fg_get_soc,
 	.strategy_fg_get_temp = nezha_fg_temp,
+	.strategy_fg_get_thermal_temperature = nezha_fg_temp,
 	.strategy_fg_get_current = nezha_fg_current,
 	.strategy_fg_get_voltage = nezha_fg_voltage,
 	.strategy_fg_get_cycle = nezha_fg_cycle,
 	.strategy_fg_get_charging_done = nezha_fg_done,
+	.strategy_fg_set_charging_done = nezha_fg_set_done,
 	.strategy_fg_get_dc = nezha_fg_dc,
 	.strategy_fg_get_rm = nezha_fg_rm,
 	.strategy_fg_get_fcc = nezha_fg_fcc,
@@ -364,9 +546,80 @@ static struct strategy_fg_class_ops nezha_fg_ops = {
 	.strategy_fg_get_authentic = nezha_fg_auth,
 };
 
+static int nezha_fg_cell(void *data, const char **name)
+{
+	struct nezha_fg_psy *fg = data;
+	union power_supply_propval value;
+	int ret;
+
+	if (!name)
+		return -EINVAL;
+	*name = NULL;
+	ret = power_supply_get_property(fg->psy, POWER_SUPPLY_PROP_MANUFACTURER, &value);
+	if (ret)
+		return ret;
+	/* The 407 board has charging tables for these two DeviceChemistry IDs. */
+	if (!value.strval || (strcmp(value.strval, "atl") && strcmp(value.strval, "lwn")))
+		return -ENODATA;
+	*name = value.strval;
+	return 0;
+}
+
+static int nezha_fg_ic_error(void *data, bool *error)
+{
+	int health, ret;
+
+	if (!error)
+		return -EINVAL;
+	*error = true;
+	/* Voltage comes from a fresh BQ transaction. Health also checks the gauge flags. */
+	ret = nezha_fg_chip_ok(data);
+	if (ret <= 0)
+		return ret;
+	ret = nezha_fg_health(data, &health);
+	if (!ret)
+		*error = health != POWER_SUPPLY_HEALTH_GOOD;
+	return ret;
+}
+
+static struct fuelguage_ic_ops nezha_fg_ic_ops = {
+	.fg_ic_get_batt_cell_info = nezha_fg_cell,
+	.fg_ic_get_temp = nezha_fg_temp,
+	.fg_ic_get_volt = nezha_fg_voltage,
+	.fg_ic_get_curr = nezha_fg_current,
+	.fg_ic_get_cyclecount = nezha_fg_cycle,
+	.fg_ic_get_error_state = nezha_fg_ic_error,
+};
+
+static void nezha_fg_unregister_ic(void *data)
+{
+	platform_fg_ic_ops_unregister(FG_IC_MASTER, data, &nezha_fg_ic_ops);
+}
+
 static void nezha_fg_unregister(void *data)
 {
 	strategy_class_fg_ops_unregister(data);
+}
+
+static void nezha_fg_unregister_status(void *data)
+{
+	mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_FG, data);
+}
+
+static void nezha_fg_term_cleanup(void *data)
+{
+	struct nezha_fg_psy *fg = data;
+	int ret = 0;
+
+	mca_event_block_notify_unregister(MCA_EVENT_TYPE_CHARGER_CONNECT, &fg->plug_nb);
+	mutex_lock(&fg->lock);
+	fg->stopping = true;
+	if (fg->term != NEZHA_TERM_IDLE)
+		ret = nezha_fg_release_term(fg);
+	mutex_unlock(&fg->lock);
+	cancel_delayed_work_sync(&fg->recharge_work);
+	if (ret)
+		dev_err(fg->psy->dev.parent, "could not release wired termination vote: %d\n", ret);
 }
 
 static void nezha_fg_stop(struct platform_device *pdev)
@@ -376,6 +629,11 @@ static void nezha_fg_stop(struct platform_device *pdev)
 
 	guard(mutex)(&fg->lock);
 	fg->stopping = true;
+	if (fg->term != NEZHA_TERM_IDLE) {
+		ret = nezha_fg_release_term(fg);
+		if (ret)
+			dev_err(&pdev->dev, "wired termination shutdown: %d\n", ret);
+	}
 	ret = nezha_fg_revoke_locked(fg);
 	if (ret)
 		dev_err(&pdev->dev, "could not disable gauge fast mode: %d\n", ret);
@@ -385,6 +643,7 @@ static int nezha_fg_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct nezha_fg_psy *fg;
+	struct mca_votable *enable;
 	int ret;
 
 	fg = devm_kzalloc(dev, sizeof(*fg), GFP_KERNEL);
@@ -396,6 +655,7 @@ static int nezha_fg_probe(struct platform_device *pdev)
 	if (!fg->psy)
 		return dev_err_probe(dev, -EPROBE_DEFER, "waiting for battery supplier\n");
 	mutex_init(&fg->lock);
+	INIT_DELAYED_WORK(&fg->recharge_work, nezha_fg_recharge_work);
 	platform_set_drvdata(pdev, fg);
 	if (device_property_present(dev, "adapt_power")) {
 		ret = device_property_read_u32(dev, "adapt_power", &fg->pack_watts);
@@ -404,12 +664,48 @@ static int nezha_fg_probe(struct platform_device *pdev)
 		if (!device_link_add(dev, fg->psy->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER))
 			return -ENOMEM;
 	}
+	if (device_property_present(dev, "report-full-rsoc")) {
+		ret = device_property_read_u32(dev, "report-full-rsoc", &fg->recharge_rsoc);
+		if (ret || !fg->pack_watts || !fg->recharge_rsoc || fg->recharge_rsoc > 10000)
+			return -EINVAL;
+		fg->plug_nb.notifier_call = nezha_fg_plug_event;
+		ret = mca_event_block_notify_register(MCA_EVENT_TYPE_CHARGER_CONNECT, &fg->plug_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, nezha_fg_term_cleanup, fg);
+		if (ret)
+			return ret;
+		/* An unsuccessful remove may have left our disable vote in force. */
+		enable = mca_find_votable("chg_enable");
+		if (enable && mca_is_client_vote_enabled(enable, "term_recharge")) {
+			guard(mutex)(&fg->lock);
+			fg->term = NEZHA_TERM_APPLY;
+			mod_delayed_work(system_wq, &fg->recharge_work, 0);
+		}
+	}
+	/* Publish the master IC before a consumer can see the strategy as ready. */
+	if (fg->pack_watts) {
+		ret = platform_fg_ic_ops_register_v2(FG_IC_MASTER, fg, &nezha_fg_ic_ops,
+						     sizeof(nezha_fg_ic_ops));
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot register master fuel gauge IC\n");
+		ret = devm_add_action_or_reset(dev, nezha_fg_unregister_ic, fg);
+		if (ret)
+			return ret;
+	}
 	ret = strategy_class_fg_ops_register(fg, &nezha_fg_ops);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot register fuel gauge bridge\n");
 	/* LIFO: drain callbacks before power_supply_put and freeing fg. */
 	ret = devm_add_action_or_reset(dev, nezha_fg_unregister, fg);
 	if (ret || !fg->pack_watts)
+		return ret;
+	ret = mca_strategy_ops_register(STRATEGY_FUNC_TYPE_FG, NULL,
+					nezha_fg_get_status, NULL, fg);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot register fuel gauge status\n");
+	ret = devm_add_action_or_reset(dev, nezha_fg_unregister_status, fg);
+	if (ret)
 		return ret;
 	ret = mca_sysfs_create_link_group("fuelgauge", "strategy_fg", dev, &nezha_fg_group);
 	if (ret)

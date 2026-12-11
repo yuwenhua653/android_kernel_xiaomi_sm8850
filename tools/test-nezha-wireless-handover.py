@@ -92,6 +92,7 @@ static int platform_class_buckchg_ops_get_online(int role,int *v) {
     assert(role==MAIN_BUCK_CHARGER);if(read_error)return read_error;*v=connected;return 0;
 }
 struct business_charger {
+    void *wls_psy_info;
     struct mutex rx_lock; bool rx_usb_present,rx_settling,stopping; unsigned long rx_release_at;
     struct delayed_work delay_enable_rx_work,reset_rx_work;
 };
@@ -153,6 +154,9 @@ static void check_native(void) {
 static void check_mca(void) {
     struct business_charger c={0};
     struct work_struct *delay=&c.delay_enable_rx_work.work,*reset=&c.reset_rx_work.work;
+    connected=1;business_charger_process_usb_sns_func(&c,0,&connected);
+    assert(!c.rx_usb_present&&!wakes&&!sleeps&&!c.delay_enable_rx_work.pending);
+    c.wls_psy_info=&c;
     connected=0;read_error=-ENOTCONN;business_charger_wireless_delay_enable_rx_work(delay);assert(!wakes);
     read_error=0;jiffies=10;business_charger_process_usb_sns_func(&c,0,&connected);
     jiffies=100;business_charger_wireless_delay_enable_rx_work(delay);assert(!wakes && c.delay_enable_rx_work.delay==285);

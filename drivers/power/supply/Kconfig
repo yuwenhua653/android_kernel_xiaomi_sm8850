@@ -1084,7 +1084,7 @@ config XIAOMI_MCA_STRATEGY_CLASS
 config XIAOMI_MCA_NEZHA_FG_PSY
 	tristate "Nezha MCA fuel gauge bridge"
 	depends on TARGET_PRODUCT_NEZHA && OF && XIAOMI_MCA_STRATEGY_CLASS
-	depends on BATTERY_BQ27XXX_I2C
+	depends on BATTERY_BQ27XXX_I2C && XIAOMI_MCA_CLASSES
 	help
 	  Expose the existing BQ27Z561 power supply to MCA strategy consumers.
 	  Supply battery telemetry and the OS4 verifier interface for a single
@@ -1097,5 +1097,24 @@ config XIAOMI_MCA_NEZHA_SUBPMIC
 	  Provide USB telemetry, BC1.2 charger type and basic buck operations
 	  using the Nezha OS4 firmware protocol. Charging policy and wireless
 	  receiver support must be supplied separately.
+
+config XIAOMI_MCA_NEZHA_WIRED_POLICY
+	tristate "Nezha OS4 wired charging policy"
+	depends on XIAOMI_MCA_NEZHA_SUBPMIC && XIAOMI_MCA_NEZHA_FG_PSY
+	depends on XIAOMI_MCA_CHARGE_INTERFACE && XIAOMI_MCA_PD_AUTH && XIAOMI_MCA_SC8581
+	depends on MIEV && SCSI && THERMAL && m
+	help
+	  Build the Nezha single-pack buck and charge-pump strategies, wired
+	  charger event routing, JEITA, thermal and board protection modules.
+	  The SC96281 driver retains ownership of the wireless supply.
+
+config XIAOMI_MCA_WIRED_STRATEGIES
+	def_tristate MYRON_MCA_COMPLETE_SERVICES || XIAOMI_MCA_NEZHA_WIRED_POLICY
+
+config XIAOMI_MCA_WIRED_PROTECTION
+	def_tristate MYRON_MCA_SERVICES || XIAOMI_MCA_NEZHA_WIRED_POLICY
+
+config XIAOMI_MCA_CHARGE_MIEVENT
+	def_tristate MYRON_MCA_PLATFORM || XIAOMI_MCA_NEZHA_WIRED_POLICY
 
 endif # POWER_SUPPLY
