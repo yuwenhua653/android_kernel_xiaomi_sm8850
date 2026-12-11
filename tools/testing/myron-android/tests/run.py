@@ -172,7 +172,7 @@ if __name__ == "__main__":
         types=connector_constants)
     check("display", a.modules / "qcom/opensource/display-drivers/msm/sde/sde_encoder.c", ["_sde_encoder_delay_kickoff_processing"])
     check("pas", a.kernel / "drivers/remoteproc/qcom_q6v5_pas.c",
-          ["qcom_pas_handover", "qcom_pas_power_down", "qcom_pas_unprepare", "qcom_pas_prepare",
+          ["canoe_boot_blocked", "qcom_pas_handover", "qcom_pas_power_down", "qcom_pas_unprepare", "qcom_pas_prepare",
            "qcom_pas_load", "qcom_pas_start", "qcom_pas_stop"])
     check("ipa_dump", a.modules / "qcom/opensource/dataipa/drivers/platform/msm/ipa/ipa_v3/ipa_elf_dump.c",
           ["ipa_ssr_driver_dump_register_region", "ipa_ssr_driver_dump_init", "ipa_ipc_logs_register_each_page"])

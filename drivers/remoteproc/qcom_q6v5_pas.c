@@ -281,6 +281,12 @@ unwind:
 	return rc;
 }
 
+static bool canoe_boot_blocked(const struct qcom_pas *pas)
+{
+	return IS_ENABLED(CONFIG_QCOM_MYRON_CDSP_DIAGNOSTIC_HOLD) &&
+		pas->canoe_rails && pas->pas_id == 18;
+}
+
 static void canoe_deferred_boot(struct work_struct *work)
 {
 	struct qcom_pas *pas = container_of(to_delayed_work(work),
@@ -290,6 +296,9 @@ static void canoe_deferred_boot(struct work_struct *work)
 	/* Allow Android to mount its firmware partitions and the GPU to
 	 * complete its first PAS authentication. No reset/retry loop.
 	 */
+	if (canoe_boot_blocked(pas))
+		return;
+
 	dev_info(pas->dev, "MYRON56 %s deferred boot begin\n", pas->info_name);
 	rc = rproc_boot(pas->rproc);
 	dev_info(pas->dev, "MYRON28 %s firmware boot rc=%d\n", pas->info_name, rc);
@@ -373,6 +382,12 @@ static int qcom_pas_prepare(struct rproc *rp)
 {
 	struct qcom_pas *pas = rp->priv;
 	int rc;
+
+	/* Cover explicit sysfs/client requests as well as delayed auto-boot. */
+	if (canoe_boot_blocked(pas)) {
+		dev_info_ratelimited(pas->dev, "MYRON56 cdsp boot held for diagnosis\n");
+		return -EACCES;
+	}
 
 	/* Finish a refused shutdown before reusing memory or proxy resources. */
 	if (pas->main_active || pas->dtb_active) {
@@ -983,7 +998,6 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	}
 
-	rproc->auto_boot = desc->auto_boot && !desc->boot_delay;
 	rproc_coredump_set_elf_info(rproc, desc->canoe_rails ? ELFCLASS64 : ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
@@ -1007,6 +1021,8 @@ static int qcom_pas_probe(struct platform_device *pdev)
 		pas->dtb_firmware_name = dtb_fw_name;
 		pas->dtb_pas_id = desc->dtb_pas_id;
 	}
+	rproc->auto_boot = desc->auto_boot && !desc->boot_delay &&
+		!canoe_boot_blocked(pas);
 	platform_set_drvdata(pdev, pas);
 
 	ret = device_init_wakeup(pas->dev, true);
@@ -1057,8 +1073,11 @@ static int qcom_pas_probe(struct platform_device *pdev)
 
 	if (pas->canoe_rails) {
 		dev_info(pas->dev, "MYRON28 registered %s delay=%u auto=%d\n",
-			 pas->info_name, desc->boot_delay, desc->auto_boot);
-		if (desc->auto_boot && desc->boot_delay)
+			 pas->info_name, desc->boot_delay,
+			 desc->auto_boot && !canoe_boot_blocked(pas));
+		if (canoe_boot_blocked(pas))
+			dev_info(pas->dev, "MYRON56 cdsp diagnostic hold active; no boot scheduled\n");
+		if (desc->auto_boot && desc->boot_delay && !canoe_boot_blocked(pas))
 			queue_delayed_work(system_freezable_wq, &pas->deferred_boot,
 					   desc->boot_delay * HZ);
 	}

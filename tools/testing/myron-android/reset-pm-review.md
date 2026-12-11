@@ -49,5 +49,16 @@ still prevent persistence of the last message.
 - Checkpatch: no errors with commit/signoff checks excluded; forward struct
   declaration triggers a const-struct heuristic warning (pointer is const).
 
-No full CI/package build or handset verification yet. Recovery pstore is
-needed to refine the fault path before the next release is selected.
+Recovery pstore was reported empty. A diagnostic hold is therefore selected
+for the next build: CONFIG_QCOM_MYRON_CDSP_DIAGNOSTIC_HOLD, off by default in
+Kconfig and explicitly enabled in the v56 recipe. Only Canoe CDSP is held.
+Automatic scheduling is suppressed, its worker is guarded, and prepare rejects
+explicit startup before resource assignment, bandwidth voting, or PAS access.
+ADSP, modem and other platforms retain their startup policies. CDSP clients
+remain unavailable in this diagnostic build; it is not a camera repair.
+
+If the handset still freezes with the hold active, the deferred CDSP boot is
+not necessary for that failure. If stable, that narrows the next investigation
+to CDSP startup or its interaction with other devices; it does not prove which
+operation was wrong. No watchdog or system suspend suppression is introduced.
+Full CI and physical hardware verification are separate gates.

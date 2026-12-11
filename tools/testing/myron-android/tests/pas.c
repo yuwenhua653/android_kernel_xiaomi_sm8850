@@ -7,6 +7,10 @@
 #include <limits.h>
 #define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
 #define dev_err(...) ((void)0)
+#define dev_info(...) ((void)0)
+#define dev_info_ratelimited(...) ((void)0)
+#define CONFIG_QCOM_MYRON_CDSP_DIAGNOSTIC_HOLD 1
+#define IS_ENABLED(x) (x)
 #define dev_err_probe(d,r,...) (r)
 #define msecs_to_jiffies(t) (t)
 struct firmware { int image; };

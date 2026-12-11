@@ -263,6 +263,16 @@ config QCOM_MYRON_PAS_CDSP
 	  after the platform firmware-mount delay. FastRPC clients wait for the
 	  channel and do not boot it. Use matching cdsp and cdsp_dtb firmware.
 
+config QCOM_MYRON_CDSP_DIAGNOSTIC_HOLD
+	bool "Hold Myron CDSP offline for reboot diagnosis"
+	depends on QCOM_MYRON_PAS_CDSP
+	help
+	  Keep Canoe CDSP registered but reject boot before memory assignment,
+	  proxy bandwidth votes or firmware authentication. Suppress its
+	  deferred boot worker as well. ADSP and modem policy is unchanged.
+	  This is a temporary diagnostic isolation, not working CDSP support.
+	  Compute DSP clients, including camera processing, remain unavailable.
+
 config QCOM_Q6V5_WCSS
 	tristate "Qualcomm Hexagon based WCSS Peripheral Image Loader"
 	depends on OF && ARCH_QCOM
