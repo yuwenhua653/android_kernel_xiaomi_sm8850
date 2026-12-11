@@ -63,6 +63,11 @@ if __name__ == "__main__":
     p.add_argument("modules", type=Path)
     p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
+    pdc = a.kernel / "drivers/irqchip/qcom-pdc.c"
+    pdc_types = re.search(r"enum pdc_irq_config_bits \{.*?\n\};", pdc.read_text(), re.S)[0]
+    check("pdc_spi", pdc, ["pdc_spi_config_init", "pdc_spi_config_validate",
+          "pdc_spi_config_write", "qcom_pdc_gic_set_type"], types=pdc_types)
+    check("rpmh_batch", a.kernel / "drivers/soc/qcom/rpmh.c", ["flush_batch", "rpmh_flush"])
     check("suspend_context", a.kernel / "arch/arm64/kernel/suspend.c", ["cpu_suspend"])
     check("cpufreq_cache", a.kernel / "drivers/cpufreq/cpufreq.c",
           ["__resolve_freq", "cpufreq_driver_resolve_freq", "__cpufreq_driver_target", "cpufreq_set_policy"])

@@ -295,7 +295,7 @@ static int flush_batch(struct rpmh_ctrlr *ctrlr)
 			ret = rpmh_rsc_write_ctrl_data(ctrlr_to_drv(ctrlr),
 						       &rpm_msg->msg);
 			if (ret)
-				break;
+				return ret;
 		}
 	}
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
  * Copyright (c) 2017-2019, The Linux Foundation. All rights reserved.
+ * Copyright (c) 2022-2025 Qualcomm Innovation Center, Inc. All rights reserved.
  */
 
 #include <linux/err.h>
@@ -53,6 +54,65 @@ static struct pdc_pin_region *pdc_region;
 static int pdc_region_cnt;
 static unsigned int pdc_version;
 static bool pdc_x1e_quirk;
+
+/* Canoe's retained DT describes a separate, non-secure GIC SPI type bank. */
+static void __iomem *pdc_spi_base;
+static resource_size_t pdc_spi_size;
+
+static int pdc_spi_config_init(struct device_node *node)
+{
+	struct resource res;
+	int ret;
+
+	if (!of_device_is_compatible(node, "qcom,canoe-pdc"))
+		return 0;
+
+	/* Secure banks need a separate SCM integration; never access them directly. */
+	if (of_property_read_bool(node, "qcom,scm-spi-cfg"))
+		return -EOPNOTSUPP;
+
+	ret = of_address_to_resource(node, 1, &res);
+	if (ret)
+		return ret;
+	if (!IS_ALIGNED(res.start, sizeof(u32)) ||
+	    !resource_size(&res) ||
+	    !IS_ALIGNED(resource_size(&res), sizeof(u32)))
+		return -EINVAL;
+
+	pdc_spi_size = resource_size(&res);
+	pdc_spi_base = ioremap(res.start, pdc_spi_size);
+	return pdc_spi_base ? 0 : -ENOMEM;
+}
+
+static int pdc_spi_config_validate(irq_hw_number_t hwirq)
+{
+	if (!pdc_spi_base)
+		return 0;
+
+	/* GIC hwirq includes the 32 private interrupts; the bank indexes SPIs. */
+	if (hwirq < 32 || (hwirq - 32) / 32 >= pdc_spi_size / sizeof(u32))
+		return -EINVAL;
+	return 0;
+}
+
+/* Caller holds pdc_lock; preserve the other 31 interrupts in this word. */
+static void pdc_spi_config_write(irq_hw_number_t hwirq, unsigned int type)
+{
+	void __iomem *reg;
+	u32 val, mask;
+
+	if (!pdc_spi_base)
+		return;
+
+	reg = pdc_spi_base + (hwirq - 32) / 32 * sizeof(u32);
+	mask = BIT((hwirq - 32) % 32);
+	val = readl(reg) & ~mask;
+	if (type & IRQ_TYPE_LEVEL_MASK)
+		val |= mask;
+	writel(val, reg);
+	/* Complete the interface update before the masked interrupt is enabled. */
+	readl(reg);
+}
 
 static void pdc_base_reg_write(void __iomem *base, int reg, u32 i, u32 val)
 {
@@ -180,6 +240,7 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
 {
 	enum pdc_irq_config_bits pdc_type;
 	enum pdc_irq_config_bits old_pdc_type;
+	unsigned long flags;
 	int ret;
 
 	switch (type) {
@@ -206,13 +267,23 @@ static int qcom_pdc_gic_set_type(struct irq_data *d, unsigned int type)
 		return -EINVAL;
 	}
 
-	old_pdc_type = pdc_reg_read(IRQ_i_CFG, d->hwirq);
-	pdc_type |= (old_pdc_type & ~IRQ_i_CFG_TYPE_MASK);
-	pdc_reg_write(IRQ_i_CFG, d->hwirq, pdc_type);
+	if (!d->parent_data || d->hwirq >= PDC_MAX_GPIO_IRQS)
+		return -EINVAL;
+	ret = pdc_spi_config_validate(d->parent_data->hwirq);
+	if (ret)
+		return ret;
 
+	/* The IRQ is masked. Do not change either PDC bank if the GIC refuses. */
 	ret = irq_chip_set_type_parent(d, type);
 	if (ret)
 		return ret;
+
+	raw_spin_lock_irqsave(&pdc_lock, flags);
+	old_pdc_type = pdc_reg_read(IRQ_i_CFG, d->hwirq);
+	pdc_type |= (old_pdc_type & ~IRQ_i_CFG_TYPE_MASK);
+	pdc_reg_write(IRQ_i_CFG, d->hwirq, pdc_type);
+	pdc_spi_config_write(d->parent_data->hwirq, type);
+	raw_spin_unlock_irqrestore(&pdc_lock, flags);
 
 	/*
 	 * When we change types the PDC can give a phantom interrupt.
@@ -406,6 +477,12 @@ static int qcom_pdc_probe(struct platform_device *pdev, struct device_node *pare
 		goto fail;
 	}
 
+	ret = pdc_spi_config_init(node);
+	if (ret) {
+		pr_err("%pOF: failed to map Canoe SPI type bank: %d\n", node, ret);
+		goto fail;
+	}
+
 	pdc_domain = irq_domain_create_hierarchy(parent_domain,
 					IRQ_DOMAIN_FLAG_QCOM_PDC_WAKEUP,
 					PDC_MAX_GPIO_IRQS,
@@ -418,10 +495,16 @@ static int qcom_pdc_probe(struct platform_device *pdev, struct device_node *pare
 	}
 
 	irq_domain_update_bus_token(pdc_domain, DOMAIN_BUS_WAKEUP);
+	if (pdc_spi_base)
+		pr_info("MYRON57 PDC SPI type bank enabled, %llu bytes\n",
+			(unsigned long long)pdc_spi_size);
 
 	return 0;
 
 fail:
+	iounmap(pdc_spi_base);
+	pdc_spi_base = NULL;
+	pdc_spi_size = 0;
 	kfree(pdc_region);
 	iounmap(pdc_base);
 	iounmap(pdc_prev_base);
