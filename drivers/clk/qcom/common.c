@@ -361,7 +361,8 @@ int qcom_cc_really_probe(struct device *dev,
 
 	reset = &cc->reset;
 	reset->rcdev.of_node = dev->of_node;
-	reset->rcdev.ops = &qcom_reset_ops;
+	reset->rcdev.dev = dev;
+	reset->rcdev.ops = desc->reset_ops ?: &qcom_reset_ops;
 	reset->rcdev.owner = dev->driver->owner;
 	reset->rcdev.nr_resets = desc->num_resets;
 	reset->regmap = regmap;

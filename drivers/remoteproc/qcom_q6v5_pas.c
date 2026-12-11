@@ -290,6 +290,7 @@ static void canoe_deferred_boot(struct work_struct *work)
 	/* Allow Android to mount its firmware partitions and the GPU to
 	 * complete its first PAS authentication. No reset/retry loop.
 	 */
+	dev_info(pas->dev, "MYRON56 %s deferred boot begin\n", pas->info_name);
 	rc = rproc_boot(pas->rproc);
 	dev_info(pas->dev, "MYRON28 %s firmware boot rc=%d\n", pas->info_name, rc);
 }
@@ -436,6 +437,8 @@ static int qcom_pas_load(struct rproc *rproc, const struct firmware *fw)
 		qcom_scm_pas_shutdown(pas->lite_dtb_pas_id);
 
 	if (pas->dtb_pas_id) {
+		if (pas->canoe_rails)
+			dev_info(pas->dev, "MYRON56 %s dtb request begin\n", pas->info_name);
 		ret = request_firmware(&dtb, pas->dtb_firmware_name, pas->dev);
 		if (ret)
 			return dev_err_probe(pas->dev, ret, "request firmware %s\n",
@@ -502,7 +505,11 @@ static int qcom_pas_start(struct rproc *rproc)
 	}
 
 	if (pas->dtb_pas_id) {
+		if (pas->canoe_rails)
+			dev_info(pas->dev, "MYRON56 %s dtb auth begin\n", pas->info_name);
 		ret = qcom_scm_pas_auth_and_reset(pas->dtb_pas_id);
+		if (pas->canoe_rails)
+			dev_info(pas->dev, "MYRON56 %s dtb auth end rc=%d\n", pas->info_name, ret);
 		if (ret) {
 			dev_err(pas->dev,
 				"failed to authenticate dtb image and release reset\n");
@@ -524,7 +531,11 @@ static int qcom_pas_start(struct rproc *rproc)
 
 	qcom_pil_info_store(pas->info_name, pas->mem_phys, pas->mem_size);
 
+	if (pas->canoe_rails)
+		dev_info(pas->dev, "MYRON56 %s main auth begin\n", pas->info_name);
 	ret = qcom_scm_pas_auth_and_reset(pas->pas_id);
+	if (pas->canoe_rails)
+		dev_info(pas->dev, "MYRON56 %s main auth end rc=%d\n", pas->info_name, ret);
 	if (ret) {
 		dev_err(pas->dev,
 			"failed to authenticate image and release reset\n");

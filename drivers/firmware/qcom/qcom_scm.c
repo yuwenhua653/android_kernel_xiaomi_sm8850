@@ -700,6 +700,8 @@ static int scm_pas_init_image(struct device *dma_dev, u32 peripheral, const void
 	desc.args[1] = mdata_phys;
 
 	stage = "pas";
+	if (dsp)
+		dev_info(__scm->dev, "MYRON56 DSP id=%u metadata pas begin\n", peripheral);
 	ret = qcom_scm_call(__scm->dev, &desc, &res);
 	qcom_scm_bw_disable();
 

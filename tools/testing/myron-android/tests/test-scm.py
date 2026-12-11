@@ -24,6 +24,7 @@ typedef uintptr_t dma_addr_t;
 #define QCOM_SCM_PIL_PAS_INIT_IMAGE 1
 #define ARM_SMCCC_OWNER_SIP 2
 #define dev_info_ratelimited(dev, ...) printf(__VA_ARGS__)
+#define dev_info(dev, ...) printf(__VA_ARGS__)
 struct qcom_scm_pas_metadata {void *ptr; dma_addr_t phys;size_t size;};
 struct qcom_scm_desc {int svc,cmd,arginfo,owner; uintptr_t args[2];};
 struct qcom_scm_res {uint64_t result[3];};

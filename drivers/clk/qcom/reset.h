@@ -27,5 +27,6 @@ struct qcom_reset_controller {
 	container_of(r, struct qcom_reset_controller, rcdev);
 
 extern const struct reset_control_ops qcom_reset_ops;
+extern const struct reset_control_ops qcom_reset_runtime_ops;
 
 #endif

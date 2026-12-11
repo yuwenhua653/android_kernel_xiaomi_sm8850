@@ -8,6 +8,7 @@ struct platform_device;
 struct regmap_config;
 struct clk_regmap;
 struct qcom_reset_map;
+struct reset_control_ops;
 struct regmap;
 struct freq_tbl;
 struct clk_hw;
@@ -42,6 +43,7 @@ struct qcom_cc_desc {
 	size_t num_clks;
 	const struct qcom_reset_map *resets;
 	size_t num_resets;
+	const struct reset_control_ops *reset_ops;
 	struct gdsc **gdscs;
 	size_t num_gdscs;
 	struct clk_hw **clk_hws;

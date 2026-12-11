@@ -493,6 +493,7 @@ static struct qcom_cc_desc eva_cc_canoe_desc = {
 	.clks = eva_cc_canoe_clocks,
 	.num_clks = ARRAY_SIZE(eva_cc_canoe_clocks),
 	.resets = eva_cc_canoe_resets,
+	.reset_ops = &qcom_reset_runtime_ops,
 	.num_resets = ARRAY_SIZE(eva_cc_canoe_resets),
 	.driver_data = &(struct qcom_cc_driver_data) {
 		.register_clk_notifiers = canoe_register_clk_notifiers,
