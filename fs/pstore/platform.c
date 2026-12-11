@@ -26,6 +26,11 @@
 #include <linux/workqueue.h>
 #include <linux/zlib.h>
 
+#if defined(CONFIG_TARGET_PRODUCT_MYRON) && defined(CONFIG_PM_SLEEP) && \
+	defined(CONFIG_TRACEPOINTS) && !defined(MODULE)
+#include <trace/events/power.h>
+#endif
+
 #include "internal.h"
 
 /*
@@ -411,6 +416,105 @@ static struct console pstore_console = {
 	.index	= -1,
 };
 
+#if defined(CONFIG_TARGET_PRODUCT_MYRON) && defined(CONFIG_PM_SLEEP) && \
+	defined(CONFIG_TRACEPOINTS) && !defined(MODULE)
+/*
+ * The v54 reset record ends at console suspension. Save PM callbacks directly
+ * to ramoops, without keeping display/UART consoles or devices powered up.
+ * No allocations, printk recursion or extra MMIO mappings in these probes.
+ * This is diagnostic evidence, not a workaround for a failed suspend.
+ */
+static bool myron_pm_trace_active;
+
+static void myron_pm_record(struct pstore_info *psi, char *buf, size_t len)
+{
+	struct pstore_record record;
+
+	pstore_record_init(&record, psi);
+	record.type = PSTORE_TYPE_CONSOLE;
+	record.buf = buf;
+	record.size = len;
+	psi->write(&record);
+}
+
+static void myron_pm_phase(void *data, const char *action, int val, bool start)
+{
+	char buf[192];
+	int len;
+
+	len = scnprintf(buf, sizeof(buf),
+		"\nMYRON55 PM ns=%llu phase=%.64s val=%d %s\n",
+		ktime_get_mono_fast_ns(), action, val, start ? "begin" : "end");
+	myron_pm_record(data, buf, len);
+}
+
+static void myron_pm_device_start(void *data, struct device *dev,
+				  const char *ops, int event)
+{
+	char buf[256];
+	int len;
+
+	len = scnprintf(buf, sizeof(buf),
+		"\nMYRON55 PM ns=%llu dev=%.64s driver=%.48s ops=%.32s event=%d begin\n",
+		ktime_get_mono_fast_ns(), dev_name(dev), dev_driver_string(dev),
+		ops ?: "none", event);
+	myron_pm_record(data, buf, len);
+}
+
+static void myron_pm_device_end(void *data, struct device *dev, int error)
+{
+	char buf[192];
+	int len;
+
+	len = scnprintf(buf, sizeof(buf),
+		"\nMYRON55 PM ns=%llu dev=%.64s rc=%d end\n",
+		ktime_get_mono_fast_ns(), dev_name(dev), error);
+	myron_pm_record(data, buf, len);
+}
+
+static void myron_pm_trace_register(void)
+{
+	int ret;
+
+	/* Other backends may sleep or depend on suspended devices. */
+	if (strcmp(psinfo->name, "ramoops"))
+		return;
+	ret = register_trace_suspend_resume(myron_pm_phase, psinfo);
+	if (ret)
+		goto failed;
+	ret = register_trace_device_pm_callback_start(myron_pm_device_start, psinfo);
+	if (ret)
+		goto undo_phase;
+	ret = register_trace_device_pm_callback_end(myron_pm_device_end, psinfo);
+	if (ret)
+		goto undo_start;
+	myron_pm_trace_active = true;
+	return;
+
+undo_start:
+	unregister_trace_device_pm_callback_start(myron_pm_device_start, psinfo);
+undo_phase:
+	unregister_trace_suspend_resume(myron_pm_phase, psinfo);
+	tracepoint_synchronize_unregister();
+failed:
+	pr_err("MYRON55 PM trace registration failed: %d\n", ret);
+}
+
+static void myron_pm_trace_unregister(void)
+{
+	if (!myron_pm_trace_active)
+		return;
+	unregister_trace_device_pm_callback_end(myron_pm_device_end, psinfo);
+	unregister_trace_device_pm_callback_start(myron_pm_device_start, psinfo);
+	unregister_trace_suspend_resume(myron_pm_phase, psinfo);
+	tracepoint_synchronize_unregister();
+	myron_pm_trace_active = false;
+}
+#else
+static void myron_pm_trace_register(void) {}
+static void myron_pm_trace_unregister(void) {}
+#endif
+
 static void pstore_register_console(void)
 {
 	/* Show which backend is going to get console writes. */
@@ -422,10 +526,12 @@ static void pstore_register_console(void)
 	 */
 	pstore_console.flags = CON_PRINTBUFFER | CON_ENABLED | CON_ANYTIME;
 	register_console(&pstore_console);
+	myron_pm_trace_register();
 }
 
 static void pstore_unregister_console(void)
 {
+	myron_pm_trace_unregister();
 	unregister_console(&pstore_console);
 }
 #else

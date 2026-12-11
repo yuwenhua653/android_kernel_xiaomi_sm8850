@@ -3,7 +3,7 @@ import os,subprocess,tempfile,sys
 from pathlib import Path
 kernel = Path(sys.argv[1] if len(sys.argv) > 1 else "kernel")
 src = (kernel / "drivers/firmware/qcom/qcom_scm.c").read_text()
-func=src[src.index("static int scm_pas_init_image("):src.index("EXPORT_SYMBOL_GPL(qcom_scm_pas_metadata_release);")]
+func=src[src.index("static int myron_pas_slot_index("):src.index("EXPORT_SYMBOL_GPL(qcom_scm_pas_metadata_release);")]
 stubs=r"""
 #include <stdbool.h>
 #include <stdint.h>
@@ -38,7 +38,7 @@ struct device { int id; };
 static struct device low_dev;
 static bool high_dma;
 static void *last_cpu;
-struct scm {struct myron_pas_slot adsp[2]; struct device *dev; int zap_lock; void *zap_buf; dma_addr_t zap_dma; bool zap_try_dynamic;} obj, *__scm=&obj;
+struct scm {struct myron_pas_slot dsp[4]; struct device *dev; int zap_lock; void *zap_buf; dma_addr_t zap_dma; bool zap_try_dynamic;} obj, *__scm=&obj;
 static char pool[SZ_64K],md[SZ_64K+1];
 static int alloc_fail, clk, bw, clkerr,bwerr,callerr,reply;
 static int frees,calls;
@@ -84,21 +84,21 @@ int main(void){
  struct qcom_scm_pas_metadata a={}, b={}, c={};
  static char img[SZ_64K],dtb[SZ_64K];
  assert(run(1,&a)==-ENOMEM && !a.ptr);
- obj.adsp[0]=(struct myron_pas_slot){.buf=img, .dma=(uintptr_t)img};
- obj.adsp[1]=(struct myron_pas_slot){.buf=dtb, .dma=(uintptr_t)dtb};
+ obj.dsp[0]=(struct myron_pas_slot){.buf=img, .dma=(uintptr_t)img};
+ obj.dsp[1]=(struct myron_pas_slot){.buf=dtb, .dma=(uintptr_t)dtb};
  memset(img,0x27,sizeof(img));memset(dtb,0x27,sizeof(dtb));n=7890;
  assert(run(36,&a)==0 && !used_pool && a.ptr==dtb && a.size==n && dtb[n]==0);
  assert(run(1,&b)==0 && b.ptr==img && img[n]==0 && a.ptr==dtb);
  int count=calls;
  assert(run(1,&b)==-EBUSY && calls==count);
  assert(run(36,&c)==-EBUSY && !c.ptr && calls==count);
- assert(run(13,NULL)==0 && used_pool && obj.adsp[0].owner==&b);
+ assert(run(13,NULL)==0 && used_pool && obj.dsp[0].owner==&b);
  qcom_scm_pas_metadata_release(&a);qcom_scm_pas_metadata_release(&a);
- assert(!a.ptr && !obj.adsp[1].owner && b.ptr==img && obj.adsp[0].owner==&b);
+ assert(!a.ptr && !obj.dsp[1].owner && b.ptr==img && obj.dsp[0].owner==&b);
  qcom_scm_pas_metadata_release(&b);
- clkerr=-EIO;assert(run(1,&b)==-EIO && !b.ptr && !obj.adsp[0].owner);clkerr=0;
- bwerr=-EINVAL;assert(run(36,&b)==-EINVAL && !b.ptr && !obj.adsp[1].owner);bwerr=0;
- callerr=-ENOMEM;assert(run(36,&b)==-ENOMEM && !b.ptr && !obj.adsp[1].owner);callerr=0;
+ clkerr=-EIO;assert(run(1,&b)==-EIO && !b.ptr && !obj.dsp[0].owner);clkerr=0;
+ bwerr=-EINVAL;assert(run(36,&b)==-EINVAL && !b.ptr && !obj.dsp[1].owner);bwerr=0;
+ callerr=-ENOMEM;assert(run(36,&b)==-ENOMEM && !b.ptr && !obj.dsp[1].owner);callerr=0;
  reply=-EPERM;assert(run(1,&a)==-EPERM && a.ptr==img);
  qcom_scm_pas_metadata_release(&a);reply=0;
  n=sizeof(md);
@@ -109,6 +109,31 @@ int main(void){
  qcom_scm_pas_metadata_release(&a);
  assert(run(18,&c)==0 && c.ptr!=img && c.ptr!=dtb);
  qcom_scm_pas_metadata_release(&c);
+ static char cdsp_img[SZ_64K], cdsp_dtb[SZ_64K];
+ obj.dsp[2]=(struct myron_pas_slot){.buf=cdsp_img,.dma=(uintptr_t)cdsp_img};
+ obj.dsp[3]=(struct myron_pas_slot){.buf=cdsp_dtb,.dma=(uintptr_t)cdsp_dtb};
+ struct qcom_scm_pas_metadata contexts[4]={}, busy={};
+ int ids[]={1,0x24,18,0x25};
+ n=4044;alloc_fail=1;
+ for(int i=0;i<4;i++) {
+  assert(run(ids[i],&contexts[i])==0 && contexts[i].ptr==obj.dsp[i].buf);
+  count=calls;assert(run(ids[i],&busy)==-EBUSY && !busy.ptr && calls==count);
+ }
+ for(int i=0;i<4;i++) {
+  qcom_scm_pas_metadata_release(&contexts[i]);
+  assert(!obj.dsp[i].owner && !contexts[i].ptr);
+ }
+ for(int i=2;i<4;i++) {
+  callerr=-ENOMEM;assert(run(ids[i],&c)==-ENOMEM && !c.ptr && !obj.dsp[i].owner);callerr=0;
+  reply=-EPERM;assert(run(ids[i],&c)==-EPERM && c.ptr==obj.dsp[i].buf);
+  qcom_scm_pas_metadata_release(&c);reply=0;
+  clkerr=-EIO;assert(run(ids[i],&c)==-EIO && !c.ptr && !obj.dsp[i].owner);clkerr=0;
+  bwerr=-EIO;assert(run(ids[i],&c)==-EIO && !c.ptr && !obj.dsp[i].owner);bwerr=0;
+  n=SZ_64K+1;assert(run(ids[i],&c)==-ENOMEM && !c.ptr);n=SZ_64K;
+  assert(run(ids[i],&c)==0);qcom_scm_pas_metadata_release(&c);
+ }
+ alloc_fail=0;
+ puts("PASS independent ADSP/CDSP image+DTB slots under allocation failure, contention, PAS errors, release and reuse");
  n=32;assert(qcom_scm_pas_init_image_dma32(&low_dev,4,md,n,&c)==0 && c.phys==0x1000);
  assert(qcom_scm_pas_init_image_dma32(&low_dev,4,md,n,&c)==-EBUSY);
  qcom_scm_pas_release_dma32(&low_dev,&c);qcom_scm_pas_release_dma32(&low_dev,&c);

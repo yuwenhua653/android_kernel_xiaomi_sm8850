@@ -440,6 +440,10 @@ void _start(void)
 		closefd(fd);
 		fd = op("/sys/bus/platform/drivers/msm_cvp/unbind", 0);
 		require(fd == -2 ? 0 : -22, "EVA unsafe manual unbind exposed");
+		fd = op("/sys/bus/platform/drivers/evacc-canoe", 0);
+		require(fd, "EVA clock and power-domain provider registration");
+		closefd(fd);
+		say("MYRON_EVACC_DRIVER_OK\n");
 		say("MYRON_EVA_DRIVER_OK\n");
 	}
 	fd = op("/sys/module/btpower", 0);

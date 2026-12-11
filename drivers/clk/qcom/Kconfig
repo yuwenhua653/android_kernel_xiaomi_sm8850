@@ -1430,6 +1430,16 @@ config SM_TCSRCC_8650
 	  Support for the TCSR clock controller on SM8650 devices.
 	  Say Y if you want to use peripheral devices such as SD/UFS.
 
+config SM_EVACC_CANOE
+	tristate "Canoe EVA Clock Controller"
+	depends on ARM64 || COMPILE_TEST
+	select QCOM_GDSC
+	help
+	  Provide clocks, resets and power domains for the Canoe EVA
+	  accelerator. This controller supplies the video analytics driver
+	  and manages its interface clocks and voltage requirements.
+	  Enable it when using the EVA accelerator on a Canoe platform.
+
 config SM_CAMCC_CANOE
 	tristate "Canoe camera clock controller"
 	depends on ARM64 || COMPILE_TEST

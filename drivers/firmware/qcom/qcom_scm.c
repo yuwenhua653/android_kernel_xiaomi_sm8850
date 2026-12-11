@@ -65,7 +65,7 @@ struct qcom_scm {
 	dma_addr_t zap_dma;
 	bool zap_try_dynamic;
 
-	struct myron_pas_slot adsp[2];
+	struct myron_pas_slot dsp[4];
 };
 
 struct qcom_scm_current_perm_info {
@@ -590,6 +590,18 @@ static void qcom_scm_set_download_mode(u32 dload_mode)
  * track the metadata allocation, this needs to be released by invoking
  * qcom_scm_pas_metadata_release() by the caller.
  */
+/* Separate lifetime-owned slots: ADSP image/DTB, then CDSP image/DTB. */
+static int myron_pas_slot_index(u32 peripheral)
+{
+	switch (peripheral) {
+	case 1: return 0;
+	case 0x24: return 1;
+	case 18: return 2;
+	case 0x25: return 3;
+	default: return -1;
+	}
+}
+
 static int scm_pas_init_image(struct device *dma_dev, u32 peripheral, const void *metadata, size_t size,
 			    struct qcom_scm_pas_metadata *ctx)
 {
@@ -607,8 +619,9 @@ static int scm_pas_init_image(struct device *dma_dev, u32 peripheral, const void
 	struct qcom_scm_res res = {};
 	const bool zap = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
 			 peripheral == 13 && !ctx;
-	const bool adsp = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
-			  ctx && (peripheral == 1 || peripheral == 0x24);
+	const int slot_index = myron_pas_slot_index(peripheral);
+	const bool dsp = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+			 ctx && !dma_dev && slot_index >= 0;
 	struct myron_pas_slot *slot = NULL;
 	const char *stage = "alloc";
 	bool reserved = false;
@@ -631,17 +644,18 @@ static int scm_pas_init_image(struct device *dma_dev, u32 peripheral, const void
 
 	/* KGSL's qcom_mdt_load() does not request a long-lived context.
 	 * For PAS 13 reserve one coherent buffer while low memory is still
-	 * available. ADSP also has separate reservations for both contexts.
+	 * available. ADSP and CDSP have independent image and DTB reservations.
+	 * Deferred DSP startup must not depend on late coherent allocations.
 	 * If PAS itself returned an allocation error, let KGSL's existing
 	 * bounded retry try an ordinary allocation and alternate back.
 	 */
 	mdata_buf = NULL;
-	if (adsp && ctx->ptr) {
+	if (ctx && ctx->ptr) {
 		ret = -EBUSY;
 		goto report;
 	}
-	if (adsp && size <= SZ_64K && __scm->adsp[peripheral == 0x24].buf) {
-		slot = &__scm->adsp[peripheral == 0x24];
+	if (dsp && size <= SZ_64K && __scm->dsp[slot_index].buf) {
+		slot = &__scm->dsp[slot_index];
 		if (cmpxchg(&slot->owner, NULL, ctx)) {
 			ret = -EBUSY;
 			goto report;
@@ -707,9 +721,9 @@ out:
 
 report:
 	result = ret ?: (int)res.result[0];
-	if (adsp)
+	if (dsp)
 		dev_info_ratelimited(__scm->dev,
-			"MYRON31 ADSP id=%u stage=%s bytes=%zu reserve=%d transport=%d pas=%d\n",
+			"MYRON55 DSP id=%u stage=%s bytes=%zu reserve=%d transport=%d pas=%d\n",
 			peripheral, stage, size, !!slot, ret, (int)res.result[0]);
 	if (zap) {
 		__scm->zap_try_dynamic = reserved && result == -ENOMEM;
@@ -762,8 +776,8 @@ void qcom_scm_pas_metadata_release(struct qcom_scm_pas_metadata *ctx)
 	/* Keep coherent slots allocated, but never lend them to another
 	 * request until the caller releases the corresponding context.
 	 */
-	for (i = 0; i < ARRAY_SIZE(__scm->adsp); i++) {
-		struct myron_pas_slot *slot = &__scm->adsp[i];
+	for (i = 0; i < ARRAY_SIZE(__scm->dsp); i++) {
+		struct myron_pas_slot *slot = &__scm->dsp[i];
 
 		if (ctx->ptr == slot->buf) {
 			if (READ_ONCE(slot->owner) != ctx)
@@ -2729,14 +2743,15 @@ static int qcom_scm_probe(struct platform_device *pdev)
 						   GFP_KERNEL | __GFP_NOWARN);
 		dev_info(scm->dev, "MYRON29 GPU PAS coherent reserve=%u bytes\n",
 			 scm->zap_buf ? (unsigned int)SZ_64K : 0U);
-		for (i = 0; i < ARRAY_SIZE(scm->adsp); i++) {
-			struct myron_pas_slot *slot = &scm->adsp[i];
+		for (i = 0; i < ARRAY_SIZE(scm->dsp); i++) {
+			struct myron_pas_slot *slot = &scm->dsp[i];
 
 			slot->buf = dmam_alloc_coherent(scm->dev, SZ_64K, &slot->dma,
 							GFP_KERNEL | __GFP_NOWARN);
 		}
-		dev_info(scm->dev, "MYRON31 ADSP reserve image=%d dtb=%d\n",
-			 !!scm->adsp[0].buf, !!scm->adsp[1].buf);
+		dev_info(scm->dev, "MYRON55 DSP reserve adsp=%d/%d cdsp=%d/%d\n",
+			 !!scm->dsp[0].buf, !!scm->dsp[1].buf,
+			 !!scm->dsp[2].buf, !!scm->dsp[3].buf);
 	}
 
 	/*
