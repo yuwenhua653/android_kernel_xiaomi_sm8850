@@ -63,6 +63,13 @@ if __name__ == "__main__":
     p.add_argument("modules", type=Path)
     p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
+    check("nfc_client", a.kernel / "drivers/firmware/qcom/smcinvoke/nfc.c",
+          ["nfc_invoke", "qcom_qtee_nfc_get_state"])
+    check("nfc_lifecycle", a.modules / "nxp/opensource/driver/nfc/common.c",
+          ["nfc_clkreq_wakeup", "nfc_release_post_init", "gpio_free_all", "nfc_post_init"])
+    nfc = a.modules / "nxp/opensource/driver/nfc"
+    check("nfc_wake", nfc / "i2c_drv.c", ["nfc_i2c_dev_suspend", "nfc_i2c_dev_resume"],
+          types=definitions(nfc / "common_qcom.c", ["nfc_bob1_set"]))
     qrtr = a.kernel / "net/qrtr/mhi.c"
     qrtr_types = re.search(r"struct qrtr_mhi_dev \{.*?\n\};", qrtr.read_text(), re.S)[0]
     check("qrtr_pm", qrtr, ["qcom_mhi_qrtr_queue_dl_buffers",
