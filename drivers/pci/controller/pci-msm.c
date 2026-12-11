@@ -4708,7 +4708,7 @@ static int msm_pcie_genpd_gdsc_enable(struct msm_pcie_dev_t *dev,
 
 	genpd = pd_to_genpd(genpd_dev->pm_domain);
 
-	ret = pm_runtime_get_sync(genpd_dev);
+	ret = pm_runtime_resume_and_get(genpd_dev);
 	if (ret < 0) {
 		PCIE_ERR(dev, "PCIe: failed to enable %s for RC%d (%s)\n",
 				genpd->name, dev->rc_idx, dev->pdev->name);
@@ -4775,7 +4775,8 @@ out:
 	PCIE_DBG(dev, "RC%d: exit ret %d\n", dev->rc_idx, rc);
 	return rc;
 err:
-	rc = msm_pcie_genpd_gdsc_disable(dev, dev->gdsc_pd_core);
+	if (msm_pcie_genpd_gdsc_disable(dev, dev->gdsc_pd_core))
+		PCIE_ERR(dev, "RC%d: failed to unwind core GDSC\n", dev->rc_idx);
 
 	PCIE_DBG(dev, "RC%d: exit ret %d\n", dev->rc_idx, rc);
 	return rc;
@@ -4783,7 +4784,7 @@ err:
 
 static int msm_pcie_reg_gdsc_init(struct msm_pcie_dev_t *dev)
 {
-	int rc = 0;
+	int rc = 0, cleanup_ret;
 
 	PCIE_DBG(dev, "RC%d: entry\n", dev->rc_idx);
 
@@ -4812,8 +4813,8 @@ out:
 	return rc;
 err:
 	if (dev->gdsc_core) {
-		rc = regulator_disable(dev->gdsc_core);
-		if (rc)
+		cleanup_ret = regulator_disable(dev->gdsc_core);
+		if (cleanup_ret)
 			PCIE_ERR(dev,
 			"PCIe: fail to disable GDSC-CORE for RC%d (%s)\n",
 					dev->rc_idx, dev->pdev->name);
@@ -12100,6 +12101,7 @@ static int msm_pcie_handle_pm_resume(struct msm_pcie_dev_t *pcie_dev,
 	mutex_unlock(&pcie_dev->enumerate_lock);
 
 	if (pcie_dev->power_on) {
+		pcie_dev->user_suspend = false;
 		PCIE_ERR(pcie_dev,
 			 "PCIe: RC%d: requested to resume when link is already powered on.\n",
 			 pcie_dev->rc_idx);
@@ -12121,11 +12123,12 @@ static int msm_pcie_handle_pm_resume(struct msm_pcie_dev_t *pcie_dev,
 		}
 		mutex_unlock(&pcie_dev->enumerate_lock);
 	}
-	PCIE_DBG(pcie_dev,
-		"PCIe: RC%d: user succeeded to resume the link.\n",
-		pcie_dev->rc_idx);
-
-	pcie_dev->user_suspend = false;
+	if (!ret) {
+		PCIE_DBG(pcie_dev,
+			 "PCIe: RC%d: user succeeded to resume the link.\n",
+			 pcie_dev->rc_idx);
+		pcie_dev->user_suspend = false;
+	}
 
 	mutex_unlock(&pcie_dev->recovery_lock);
 

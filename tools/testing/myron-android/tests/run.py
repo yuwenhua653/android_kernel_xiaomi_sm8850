@@ -67,6 +67,14 @@ if __name__ == "__main__":
     qrtr_types = re.search(r"struct qrtr_mhi_dev \{.*?\n\};", qrtr.read_text(), re.S)[0]
     check("qrtr_pm", qrtr, ["qcom_mhi_qrtr_queue_dl_buffers",
           "qcom_mhi_qrtr_pm_suspend_late", "qcom_mhi_qrtr_pm_resume_early"], types=qrtr_types)
+    check("pcie_power_retry", a.kernel / "drivers/pci/controller/pci-msm.c",
+          ["msm_pcie_genpd_gdsc_enable", "msm_pcie_genpd_gdsc_disable",
+           "msm_pcie_genpd_gdsc_init", "msm_pcie_reg_gdsc_init"])
+    check("pcie_resume_owner", a.kernel / "drivers/pci/controller/pci-msm.c",
+          ["msm_pcie_handle_pm_resume"])
+    check("cnss_pm_retry", a.modules / "qcom/opensource/wlan/platform/cnss2/pci.c",
+          ["cnss_set_pci_config_space", "cnss_pci_set_power_state",
+           "cnss_pci_resume_bus", "cnss_pci_suspend_bus"])
     pdc = a.kernel / "drivers/irqchip/qcom-pdc.c"
     pdc_types = re.search(r"enum pdc_irq_config_bits \{.*?\n\};", pdc.read_text(), re.S)[0]
     check("pdc_spi", pdc, ["pdc_spi_config_init", "pdc_spi_config_validate",
