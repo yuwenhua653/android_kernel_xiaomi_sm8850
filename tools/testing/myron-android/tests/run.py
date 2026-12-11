@@ -63,6 +63,10 @@ if __name__ == "__main__":
     p.add_argument("modules", type=Path)
     p.add_argument("--boot-dtb", type=Path, help="Run the PCIe sequencer check with this merged board program")
     a = p.parse_args()
+    qrtr = a.kernel / "net/qrtr/mhi.c"
+    qrtr_types = re.search(r"struct qrtr_mhi_dev \{.*?\n\};", qrtr.read_text(), re.S)[0]
+    check("qrtr_pm", qrtr, ["qcom_mhi_qrtr_queue_dl_buffers",
+          "qcom_mhi_qrtr_pm_suspend_late", "qcom_mhi_qrtr_pm_resume_early"], types=qrtr_types)
     pdc = a.kernel / "drivers/irqchip/qcom-pdc.c"
     pdc_types = re.search(r"enum pdc_irq_config_bits \{.*?\n\};", pdc.read_text(), re.S)[0]
     check("pdc_spi", pdc, ["pdc_spi_config_init", "pdc_spi_config_validate",

@@ -15,6 +15,7 @@ struct qrtr_mhi_dev {
 	struct qrtr_endpoint ep;
 	struct mhi_device *mhi_dev;
 	struct device *dev;
+	bool restore_channels;
 };
 
 /* From MHI to QRTR */
@@ -99,6 +100,7 @@ static int qcom_mhi_qrtr_queue_dl_buffers(struct mhi_device *mhi_dev)
 		ret = mhi_queue_buf(mhi_dev, DMA_FROM_DEVICE, buf, mhi_dev->mhi_cntrl->buffer_len,
 				    MHI_EOT);
 		if (ret) {
+			devm_kfree(&mhi_dev->dev, buf);
 			dev_err(&mhi_dev->dev, "Failed to queue buffer: %d\n", ret);
 			return ret;
 		}
@@ -166,17 +168,27 @@ MODULE_DEVICE_TABLE(mhi, qcom_mhi_qrtr_id_table);
 static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
+	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	enum mhi_state state;
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
+	/* A previous failed resume may already have left the channels stopped. */
+	if (qdev->restore_channels)
+		return 0;
+
 	/*
-	 * If the device is in suspend state, then no need for the
-	 * client driver to unprepare the channels.
+	 * The controller may have entered M3 and powered down its bus in the
+	 * normal suspend phase. Reading MHISTATUS here would then access an
+	 * unavailable PCIe link. Use the state recorded by the MHI core instead.
 	 */
+	read_lock_bh(&mhi_cntrl->pm_lock);
+	state = mhi_cntrl->dev_state;
+	read_unlock_bh(&mhi_cntrl->pm_lock);
 	if (state == MHI_STATE_M3)
 		return 0;
 
 	mhi_unprepare_from_transfer(mhi_dev);
+	qdev->restore_channels = true;
 
 	return 0;
 }
@@ -184,16 +196,15 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 {
 	struct mhi_device *mhi_dev = container_of(dev, struct mhi_device, dev);
-	enum mhi_state state;
+	struct qrtr_mhi_dev *qdev = dev_get_drvdata(dev);
 	int rc;
 
-	state = mhi_get_mhi_state(mhi_dev->mhi_cntrl);
 	/*
-	 * If the device is in suspend state, we won't unprepare channels
-	 * in suspend callback, therefore no need to prepare channels when
-	 * resume.
+	 * Match this cycle's teardown, including suspend aborts. The parent bus
+	 * may still be powered down until its normal resume callback, so do not
+	 * read MHISTATUS to decide whether the channels need restoring.
 	 */
-	if (state == MHI_STATE_M3)
+	if (!qdev->restore_channels)
 		return 0;
 
 	rc = mhi_prepare_for_transfer(mhi_dev);
@@ -202,7 +213,15 @@ static int __maybe_unused qcom_mhi_qrtr_pm_resume_early(struct device *dev)
 		return rc;
 	}
 
-	return qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	rc = qcom_mhi_qrtr_queue_dl_buffers(mhi_dev);
+	if (rc) {
+		/* Reset returns all buffers queued before the failure. */
+		mhi_unprepare_from_transfer(mhi_dev);
+		return rc;
+	}
+
+	qdev->restore_channels = false;
+	return 0;
 }
 
 static const struct dev_pm_ops qcom_mhi_qrtr_pm_ops = {
