@@ -1087,6 +1087,16 @@ config I2C_QCOM_GENI
 	  This driver can also be built as a module.  If so, the module
 	  will be called i2c-qcom-geni.
 
+config I2C_MYRON_QUP4_NFC
+	bool "Myron QUP4 SE2 NFC transport"
+	depends on TARGET_PRODUCT_MYRON && I2C_QCOM_GENI && QCOM_GPI_DMA
+	depends on I2C_CHARDEV = n
+	help
+	  Register the dedicated NXP NFC bus on Myron. Only the enabled
+	  qcom,sn-nci client at address 0x28 may transfer messages. Keep the
+	  touch controller on its static GPI pair and use a dynamic pair for
+	  the NFC controller when FIFO access is disabled.
+
 config MYRON_MCA_WIRELESS_I2C
 	bool "Myron QUP4 SC96281 controller (qualification only)"
 	depends on MYRON_MCA_NATIVE_I2C && I2C_QCOM_GENI && QCOM_GPI_DMA

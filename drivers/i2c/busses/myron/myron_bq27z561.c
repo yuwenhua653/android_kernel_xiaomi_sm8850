@@ -4,10 +4,13 @@
  */
 #include <linux/i2c.h>
 #include <linux/devm-helpers.h>
+#include <linux/ktime.h>
 #include <linux/module.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
+#include <linux/timekeeping.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -21,6 +24,7 @@ struct myron_bq {
 	struct delayed_work poll;
 	struct mutex lock;
 	struct bq_sample sample;
+	u64 refresh_at_ns;
 	unsigned int errors;
 	bool valid;
 };
@@ -133,11 +137,33 @@ static void bq_poll(struct work_struct *work)
 		}
 		secs = 1U << b->errors;
 	}
+	/* Count time asleep towards the same poll or retry interval. */
+	b->refresh_at_ns = ktime_get_boottime_ns() + (u64)secs * NSEC_PER_SEC;
 	mutex_unlock(&b->lock);
 	if (changed)
 		power_supply_changed(b->psy);
 	queue_delayed_work(system_freezable_wq, &b->poll, secs * HZ);
 }
+
+static int bq_resume(struct device *dev)
+{
+	struct myron_bq *b = dev_get_drvdata(dev);
+
+	/*
+	 * Jiffies stopped during sleep. Expedite an overdue sample after thaw
+	 * without issuing I2C transfers during resume or arming a wake timer.
+	 * Zero denotes an already queued first sample or catch-up poll.
+	 */
+	mutex_lock(&b->lock);
+	if (b->refresh_at_ns && ktime_get_boottime_ns() >= b->refresh_at_ns) {
+		b->refresh_at_ns = 0;
+		mod_delayed_work(system_freezable_wq, &b->poll, 0);
+	}
+	mutex_unlock(&b->lock);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(bq_pm_ops, NULL, bq_resume);
 
 static void bq_unregister(void *data)
 {
@@ -188,6 +214,7 @@ static int bq_probe(struct i2c_client *client)
 	rc = devm_delayed_work_autocancel(dev, &b->poll, bq_poll);
 	if (rc)
 		return rc;
+	i2c_set_clientdata(client, b);
 	queue_delayed_work(system_freezable_wq, &b->poll, 0);
 	return 0;
 }
@@ -207,6 +234,7 @@ MODULE_DEVICE_TABLE(i2c, bq_id);
 static struct i2c_driver myron_bq_driver = {
 	.driver.name = "myron-bq27z561",
 	.driver.of_match_table = bq_dt,
+	.driver.pm = pm_sleep_ptr(&bq_pm_ops),
 	.probe = bq_probe,
 	.id_table = bq_id,
 };

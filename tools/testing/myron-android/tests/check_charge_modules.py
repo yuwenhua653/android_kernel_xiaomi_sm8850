@@ -62,8 +62,12 @@ def main():
     assert {"i2c_msm_geni", "msm_gpi", "bq27z561", "myron_adc5_gen4",
             "sc8581", "hl7603"} <= modules.keys()
     if a.qup4_i2c:
+        config = (a.kernel_build / ".config").read_text().splitlines()
         for name in ("i2c_qcom_geni", "gpi", "sc96281_charger"):
-            assert info("modinfo", "-F", "version", modules[name]) == "myron-v45-qup4-native", name
+            version = "myron-v45-qup4-native"
+            if name != "sc96281_charger" and "CONFIG_I2C_MYRON_QUP4_NFC=y" in config:
+                version = "myron-v62-qup4-nfc"
+            assert info("modinfo", "-F", "version", modules[name]) == version, name
         assert "gpi" in replaced
     provided = {}
     for line in (a.kernel_build / "Module.symvers").read_text().splitlines():

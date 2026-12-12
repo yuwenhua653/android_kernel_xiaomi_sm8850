@@ -37,13 +37,13 @@ int main(void)
 {
 	u32 touch[]={0,0,1,64,2}, wireless[]={0,3,3,64,0};
 	for(int dir=0;dir<2;dir++) { touch[0]=wireless[0]=dir;
-		assert(myron_gpi_client_mask(touch,5,false)==1);
-		assert(myron_gpi_client_mask(touch,5,true)==1);
-		assert(!myron_gpi_client_mask(wireless,5,false));
-		assert(myron_gpi_client_mask(wireless,5,true)==0x1e); }
-	wireless[1]=0; assert(!myron_gpi_client_mask(wireless,5,true));
-	wireless[1]=3; wireless[4]=2; assert(!myron_gpi_client_mask(wireless,5,true));
-	touch[0]=2; assert(!myron_gpi_client_mask(touch,5,true));
+		assert(myron_gpi_client_mask(touch,5,false,false)==1);
+		assert(myron_gpi_client_mask(touch,5,true,false)==1);
+		assert(!myron_gpi_client_mask(wireless,5,false,false));
+		assert(myron_gpi_client_mask(wireless,5,true,false)==0x1e); }
+	wireless[1]=0; assert(!myron_gpi_client_mask(wireless,5,true,false));
+	wireless[1]=3; wireless[4]=2; assert(!myron_gpi_client_mask(wireless,5,true,false));
+	touch[0]=2; assert(!myron_gpi_client_mask(touch,5,true,false));
 	assert(myron_gpi_i2c_completion_ok(MSM_GPI_TCE_EOT,0));
 	assert(myron_gpi_i2c_completion_ok(MSM_GPI_TCE_EOB,0));
 	assert(!myron_gpi_i2c_completion_ok(MSM_GPI_TCE_EOT,BIT(6)));

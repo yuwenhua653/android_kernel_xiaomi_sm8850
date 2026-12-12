@@ -72,6 +72,11 @@ if __name__ == "__main__":
           types=definitions(nfc / "common_qcom.c", ["nfc_bob1_set"]))
     check("mhi_drv_pm", a.kernel / "drivers/bus/mhi/host/pm.c",
           ["mhi_pm_drv_suspend", "mhi_pm_drv_resume"])
+    check("mhi_active_wake", a.kernel / "drivers/bus/mhi/host/pm.c",
+          ["mhi_device_count_vote", "mhi_device_get_active_atomic",
+           "mhi_device_put_no_access", "mhi_device_get_sync", "mhi_device_put"])
+    check("bq_resume", a.kernel / "drivers/i2c/busses/myron/myron_bq27z561.c",
+          ["bq_poll", "bq_resume"])
     check("pcie_cesta_pm", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_drv_suspend", "msm_pcie_drv_resume"])
     qrtr = a.kernel / "net/qrtr/mhi.c"
@@ -241,11 +246,13 @@ if __name__ == "__main__":
     receiver = native / "mca_hardware_ic/wireless_ic/sc96281/sc96281_core.c"
     wireless_i2c = a.kernel / "drivers/i2c/busses/i2c-qcom-geni.c"
     tce = re.search(r"enum msm_gpi_tce_code \{.*?\};", gpi4.read_text(), re.S)[0]
+    check("qup4_nfc", wireless_i2c, ["myron_nfc_messages_allowed", "myron_nfc_dma_valid",
+          "myron_qup4_board"], types=definitions(gpi4, ["myron_gpi_client_mask"]))
     check("qup4_wireless", wireless_i2c, ["myron_wireless_messages_allowed"], types=tce + "\n" +
           definitions(gpi4, ["myron_gpi_client_mask", "myron_gpi_i2c_completion_ok"]) +
           definitions(receiver, ["sc96281_aligned_span", "sc96281_read_block", "sc96281_write_block"]))
-    check("wireless_dma", wireless_i2c, ["myron_wireless_tx_complete", "myron_wireless_rx_complete",
-          "myron_wireless_release_mapping", "myron_wireless_gpi_xfer"])
+    check("wireless_dma", wireless_i2c, ["myron_qup4_tx_complete", "myron_qup4_rx_complete",
+          "myron_qup4_release_mapping", "myron_qup4_gpi_xfer"])
     check("qup2_gpi", a.kernel / "drivers/i2c/busses/myron/msm_gpi.c",
           ["myron_gpi_camera_args", "myron_gpi_board_config"])
     check("tlmm", a.kernel / "drivers/pinctrl/qcom/pinctrl-msm.c", ["msm_gpio_set_wake_match"])

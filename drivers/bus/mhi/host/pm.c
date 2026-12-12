@@ -9,6 +9,7 @@
 #include <linux/dma-direction.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/list.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
@@ -1534,6 +1535,91 @@ int mhi_force_rddm_mode(struct mhi_controller *mhi_cntrl)
 }
 EXPORT_SYMBOL_GPL(mhi_force_rddm_mode);
 
+/* Serialize per-device accounting between regular and atomic clients. */
+static bool mhi_device_count_vote(struct mhi_device *mhi_dev, bool add)
+{
+	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+	unsigned long flags;
+	bool counted = true;
+
+	spin_lock_irqsave(&mhi_cntrl->wlock, flags);
+	if (add)
+		mhi_dev->dev_wake++;
+	else if (mhi_dev->dev_wake)
+		mhi_dev->dev_wake--;
+	else
+		counted = false;
+	spin_unlock_irqrestore(&mhi_cntrl->wlock, flags);
+	return counted;
+}
+
+int mhi_device_get_active_atomic(struct mhi_device *mhi_dev, int timeout_us)
+{
+	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+	unsigned long flags;
+	u32 state;
+	int ret;
+
+	if (timeout_us <= 0)
+		return -EINVAL;
+
+	/*
+	 * Both suspend paths recheck the controller vote under pm_lock.
+	 * Leave M3 and host-only M3 to their matching resume paths.
+	 */
+	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+	state = mhi_cntrl->pm_state;
+	if (MHI_PM_IN_ERROR_STATE(state)) {
+		ret = -EIO;
+		goto unlock;
+	}
+	if ((state != MHI_PM_M0 && state != MHI_PM_M2) ||
+	    !MHI_IN_MISSION_MODE(mhi_cntrl->ee) ||
+	    mhi_cntrl->dev_state == MHI_STATE_M3_FAST) {
+		ret = -EAGAIN;
+		goto unlock;
+	}
+	mhi_cntrl->wake_get(mhi_cntrl, true);
+	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+
+	/* The control event handler needs the write side to publish M0. */
+	ret = read_poll_timeout_atomic(READ_ONCE, state, state != MHI_PM_M2,
+				       10, timeout_us, false, mhi_cntrl->pm_state);
+	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+	state = mhi_cntrl->pm_state;
+	if (MHI_PM_IN_ERROR_STATE(state) || !MHI_IN_MISSION_MODE(mhi_cntrl->ee))
+		ret = -EIO;
+	else if (!ret && (state != MHI_PM_M0 || mhi_cntrl->dev_state != MHI_STATE_M0))
+		ret = -EAGAIN;
+	if (ret)
+		mhi_cntrl->wake_put(mhi_cntrl, false);
+	else
+		mhi_device_count_vote(mhi_dev, true);
+unlock:
+	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_device_get_active_atomic);
+
+int mhi_device_put_no_access(struct mhi_device *mhi_dev)
+{
+	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
+	unsigned long flags;
+	int ret = 0;
+
+	/* The transport has reported an error. Drop only the software vote.
+	 * Controller reinitialization resets the doorbell shadow on recovery.
+	 */
+	read_lock_irqsave(&mhi_cntrl->pm_lock, flags);
+	if (mhi_device_count_vote(mhi_dev, false))
+		mhi_cntrl->wake_put(mhi_cntrl, true);
+	else
+		ret = -EINVAL;
+	read_unlock_irqrestore(&mhi_cntrl->pm_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_device_put_no_access);
+
 int mhi_device_get_sync(struct mhi_device *mhi_dev)
 {
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
@@ -1541,7 +1627,7 @@ int mhi_device_get_sync(struct mhi_device *mhi_dev)
 
 	ret = __mhi_device_get_sync(mhi_cntrl);
 	if (!ret)
-		mhi_dev->dev_wake++;
+		mhi_device_count_vote(mhi_dev, true);
 
 	return ret;
 }
@@ -1551,7 +1637,8 @@ void mhi_device_put(struct mhi_device *mhi_dev)
 {
 	struct mhi_controller *mhi_cntrl = mhi_dev->mhi_cntrl;
 
-	mhi_dev->dev_wake--;
+	if (!mhi_device_count_vote(mhi_dev, false))
+		return;
 	read_lock_bh(&mhi_cntrl->pm_lock);
 	if (MHI_PM_IN_SUSPEND_STATE(mhi_cntrl->pm_state))
 		mhi_trigger_resume(mhi_cntrl);

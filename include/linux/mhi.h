@@ -738,6 +738,20 @@ void mhi_soc_reset(struct mhi_controller *mhi_cntrl);
  */
 int mhi_device_get_sync(struct mhi_device *mhi_dev);
 
+#define MHI_HAS_ACTIVE_ATOMIC_WAKE 1
+/**
+ * mhi_device_get_active_atomic - Wake an endpoint on a host-owned active bus
+ * @mhi_dev: Device whose wake reference will be held on success
+ * @timeout_us: Positive polling budget in microseconds
+ *
+ * The caller keeps the transport active. No runtime resume is initiated.
+ * Pair a successful call with mhi_device_put().
+ */
+int mhi_device_get_active_atomic(struct mhi_device *mhi_dev, int timeout_us);
+
+/* Return a held reference during endpoint failure without accessing the bus. */
+int mhi_device_put_no_access(struct mhi_device *mhi_dev);
+
 /**
  * mhi_device_put - Re-enable device low power mode
  * @mhi_dev: Device associated with the channel

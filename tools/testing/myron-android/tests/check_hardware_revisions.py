@@ -26,27 +26,32 @@ REQUIRED = {"qrtr_mhi", "qca_cld3_peach_v2", "btpower", "btfmcodec",
             "bt_fm_swr", "camera", "leds_qcom_flash"}
 
 
-def check(module_dir):
+def check(module_dir, config=()):
+    revisions = REVISIONS.copy()
+    if "CONFIG_I2C_MYRON_QUP4_NFC=y" in config:
+        revisions["gpi"] = "myron-v62-qup4-nfc"
     loaded = {Path(x).stem.replace("-", "_") for x in
               (module_dir / "modules.load").read_text().split()}
     errors = []
-    for name in sorted(REQUIRED | REVISIONS.keys()):
+    for name in sorted(REQUIRED | revisions.keys()):
         file = module_dir / (name + ".ko")
         if name not in loaded or not file.is_file():
             errors.append(f"missing required load-list provider {name}")
             continue
-        if name in REVISIONS:
+        if name in revisions:
             revision = subprocess.check_output(["modinfo", "-F", "version", file],
                                                text=True).strip()
-            if revision != REVISIONS[name]:
-                errors.append(f"{name}: {revision or '(no version)'} != {REVISIONS[name]}")
+            if revision != revisions[name]:
+                errors.append(f"{name}: {revision or '(no version)'} != {revisions[name]}")
     return errors
 
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("module_dir", type=Path)
-    errors = check(p.parse_args().module_dir)
+    p.add_argument("--config", type=Path)
+    a = p.parse_args()
+    errors = check(a.module_dir, a.config.read_text().splitlines() if a.config else ())
     if errors:
         for e in errors:
             print("FAIL", e)

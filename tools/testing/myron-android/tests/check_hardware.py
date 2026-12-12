@@ -241,6 +241,27 @@ def board(blob):
     assert cells(touch["dmas"]) == (gpi_ph, 0, 0, 1, 64, 2, gpi_ph, 1, 0, 1, 64, 2)
     assert "qcom,la-vm" in touch and strings(touch["status"]) in (["ok"], ["okay"])
     assert strings(tree[qup4 + "/spi@1a80000/focaltech_ts@0"]["compatible"]) == ["focal,touch-spi"]
+    nfc_bus = qup4 + "/i2c@1a88000"
+    assert strings(tree["/aliases"]["i2c21"]) == [nfc_bus]
+    adapter = tree[nfc_bus]
+    assert cells(adapter["reg"]) == (0x1a88000, 0x4000)
+    assert strings(adapter["compatible"]) == ["qcom,i2c-geni"]
+    assert strings(adapter["status"]) in (["ok"], ["okay"])
+    assert strings(adapter["clock-names"]) == ["se-clk"]
+    assert cells(adapter["qcom,clk-freq-out"]) == (1000000,) and "qcom,shared" not in adapter
+    assert strings(adapter["dma-names"]) == ["tx", "rx"]
+    assert cells(adapter["dmas"]) == (gpi_ph, 0, 2, 3, 64, 0, gpi_ph, 1, 2, 3, 64, 0)
+    nfc, = [p for n, p in tree.items() if n.rsplit("/", 1)[0] == nfc_bus
+            and strings(p.get("status", b"okay\0")) in (["ok"], ["okay"])]
+    assert strings(nfc["compatible"]) == ["qcom,sn-nci"] and cells(nfc["reg"]) == (0x28,)
+    assert strings(nfc["qcom,sn-szone"]) == ["enable"]
+    for key, pin in (("sn-irq", 75), ("sn-ven", 34), ("sn-clkreq", 35)):
+        controller, gpio, flags = cells(nfc["qcom," + key])
+        assert (gpio, flags) == (pin, 0) and (controller,) == cells(nfc["interrupt-parent"])
+    assert strings(nfc["nvmem-cell-names"]) == ["nfc_bob1_cell"]
+    assert refs[cells(nfc["nvmem-cells"])[0]][0].endswith("/sdam@7100/bob1-off-mode-enable@50")
+    supply = refs[cells(nfc["qcom,sn-vdd-1p8-supply"])[0]][1]
+    assert strings(supply["regulator-name"]) == ["pmh0110_g_l1"]
     receiver = qup4 + "/i2c@1a8c000"
     i2c4 = tree[receiver]
     assert cells(i2c4["reg"]) == (0x1a8c000, 0x4000)
@@ -404,7 +425,7 @@ def main():
     print("PASS all 8 retained board hashes, PCI/ITS/SMMU/PDC, 4003 to 4512 and four fabrics using the five-state PCIe CRM, modem CMA/DSM/UIO, CDSP firmware and rails, WCN786x GPIO/HS UART, ADSP/TDM/3 I2C amplifiers, LLCC banks, camera RSC 3x2 channels, SOCCP fences, MMRM, SMMU proxy, main camera rails and 4 sensor MCLK routes")
     print("PASS sensor ADSP/GLINK, root and sensor SMMU CBs, protected display CMA, EVA bank and camera-display proxy on eight P11U trees")
     print("PASS WCN SoundWire master and slave, QUP2 DMA streams, both camera I2C controllers and their four clients, and three camera flash handles to PMH0101 channel 1 (500 mA) on all eight boards")
-    print("PASS four Canoe and four CanoeP roots, separate QUP4 touch and SC96281 SEs/DMA masks, the selected ASoC codecs and four SSR providers")
+    print("PASS four Canoe and four CanoeP roots, separate QUP4 touch, NXP NFC and SC96281 SEs/DMA masks, NFC GPIOs, rail and BOB1 cell, the selected ASoC codecs and four SSR providers")
     if a.bluetooth:
         bluetooth_firmware(a.bluetooth, a.firmware_rom)
     if a.firmware:

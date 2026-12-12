@@ -121,7 +121,7 @@ def main():
         for n, f in modules.items():
             (stage / (n + ".ko")).symlink_to(f.resolve())
         (stage / "modules.load").write_text("\n".join(ordered) + "\n")
-        errors = check(stage)
+        errors = check(stage, config)
         if errors:
             raise ValueError("\n".join(errors))
         check_signed_module_crcs(a.kernel_build / "Module.symvers", stage, ordered)
