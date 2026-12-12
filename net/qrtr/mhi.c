@@ -177,14 +177,14 @@ static int __maybe_unused qcom_mhi_qrtr_pm_suspend_late(struct device *dev)
 		return 0;
 
 	/*
-	 * The controller may have entered M3 and powered down its bus in the
+	 * The controller may have powered down or handed off PCIe to DRV in the
 	 * normal suspend phase. Reading MHISTATUS here would then access an
 	 * unavailable PCIe link. Use the state recorded by the MHI core instead.
 	 */
 	read_lock_bh(&mhi_cntrl->pm_lock);
 	state = mhi_cntrl->dev_state;
 	read_unlock_bh(&mhi_cntrl->pm_lock);
-	if (state == MHI_STATE_M3)
+	if (state == MHI_STATE_M3 || state == MHI_STATE_M3_FAST)
 		return 0;
 
 	mhi_unprepare_from_transfer(mhi_dev);

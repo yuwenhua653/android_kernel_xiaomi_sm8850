@@ -864,6 +864,169 @@ void mhi_pm_st_worker(struct work_struct *work)
 	}
 }
 
+/*
+ * PCIe DRV leaves the endpoint in mission mode so that it can fetch firmware
+ * pages while the AP sleeps. Only the host enters M3. In particular, never
+ * issue an MHICTRL M3 request or wait for a device M3 completion here.
+ *
+ * CNSS serializes the pair with pm_mutex, including suspend rollback. Its
+ * primary event ring is the only control ring. Quiesce its tasklet before
+ * taking pm_lock (the tasklet itself takes that lock). While in host M3
+ * pending control events request resume instead of accessing registers.
+ */
+static void mhi_drv_notify(struct mhi_controller *mhi_cntrl, enum mhi_callback cb)
+{
+	struct mhi_chan *chan;
+
+	list_for_each_entry(chan, &mhi_cntrl->lpm_chans, node) {
+		mutex_lock(&chan->mutex);
+		if (chan->mhi_dev)
+			mhi_notify(chan->mhi_dev, cb);
+		mutex_unlock(&chan->mutex);
+	}
+}
+
+int mhi_pm_drv_suspend(struct mhi_controller *mhi_cntrl, unsigned int m2_timeout_ms)
+{
+	struct mhi_event *ctrl = mhi_cntrl->mhi_event;
+	struct mhi_ctxt *ctxt = mhi_cntrl->mhi_ctxt;
+	int ret = 0;
+
+	lockdep_assert_held(&mhi_cntrl->pm_mutex);
+	if (!ctxt || !ctrl || !mhi_cntrl->total_ev_rings ||
+	    ctrl->data_type != MHI_ER_CTRL || ctrl->offload_ev || ctrl->cl_manage)
+		return -EINVAL;
+	if (MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)))
+		return -EIO;
+	if (atomic_read(&mhi_cntrl->pending_pkts) || atomic_read(&mhi_cntrl->dev_wake))
+		return -EBUSY;
+
+	/* M2 is preferred. An idle M0 is also a legal handoff after the wait. */
+	wait_event_timeout(mhi_cntrl->state_event,
+			   READ_ONCE(mhi_cntrl->dev_state) == MHI_STATE_M2 ||
+			   MHI_PM_IN_ERROR_STATE(READ_ONCE(mhi_cntrl->pm_state)),
+			   msecs_to_jiffies(m2_timeout_ms));
+
+	tasklet_disable(&ctrl->task);
+	write_lock_irq(&mhi_cntrl->pm_lock);
+	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+		ret = -EIO;
+		goto unlock;
+	}
+	if (atomic_read(&mhi_cntrl->pending_pkts) || atomic_read(&mhi_cntrl->dev_wake) ||
+	    !MHI_IN_MISSION_MODE(mhi_cntrl->ee) ||
+	    !((mhi_cntrl->pm_state == MHI_PM_M0 && mhi_cntrl->dev_state == MHI_STATE_M0) ||
+	      (mhi_cntrl->pm_state == MHI_PM_M2 && mhi_cntrl->dev_state == MHI_STATE_M2))) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
+	/* Both legal states have a unique device/host pair. Save it per boot. */
+	ctxt->drv_saved_state = mhi_cntrl->dev_state;
+	if ((mhi_cntrl->pm_state == MHI_PM_M2 &&
+	     mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M0) != MHI_PM_M0) ||
+	    mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3_ENTER) != MHI_PM_M3_ENTER ||
+	    mhi_tryset_pm_state(mhi_cntrl, MHI_PM_M3) != MHI_PM_M3) {
+		mhi_cntrl->pm_state = ctxt->drv_saved_state == MHI_STATE_M2 ?
+				      MHI_PM_M2 : MHI_PM_M0;
+		ctxt->drv_saved_state = MHI_STATE_RESET;
+		ret = -EIO;
+		goto unlock;
+	}
+	mhi_cntrl->dev_state = MHI_STATE_M3_FAST;
+
+unlock:
+	write_unlock_irq(&mhi_cntrl->pm_lock);
+	/* CNSS writes registers directly. Order them before PCIe handoff. */
+	mb();
+	tasklet_enable(&ctrl->task);
+	mhi_irq_handler(0, ctrl);
+	if (!ret)
+		mhi_drv_notify(mhi_cntrl, MHI_CB_LPM_ENTER);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_pm_drv_suspend);
+
+int mhi_pm_drv_resume(struct mhi_controller *mhi_cntrl)
+{
+	struct mhi_event *ctrl = mhi_cntrl->mhi_event;
+	struct mhi_ctxt *ctxt = mhi_cntrl->mhi_ctxt;
+	enum mhi_state saved;
+	enum mhi_ee_type ee;
+	int ret = 0;
+
+	lockdep_assert_held(&mhi_cntrl->pm_mutex);
+	if (!ctxt || !ctrl || !mhi_cntrl->total_ev_rings ||
+	    ctrl->data_type != MHI_ER_CTRL || ctrl->offload_ev || ctrl->cl_manage)
+		return -EINVAL;
+
+	tasklet_disable(&ctrl->task);
+	write_lock_irq(&mhi_cntrl->pm_lock);
+	saved = ctxt->drv_saved_state;
+	if (MHI_PM_IN_ERROR_STATE(mhi_cntrl->pm_state)) {
+		ret = -EIO;
+		goto unlock;
+	}
+	if (mhi_cntrl->pm_state != MHI_PM_M3 || mhi_cntrl->dev_state != MHI_STATE_M3_FAST ||
+	    (saved != MHI_STATE_M0 && saved != MHI_STATE_M2)) {
+		ret = -EINVAL;
+		goto unlock;
+	}
+
+	/* The caller owns the link again and has already blocked L1 entry. */
+	ee = mhi_get_exec_env(mhi_cntrl);
+	if (ee == MHI_EE_RDDM && mhi_cntrl->rddm_image) {
+		if (mhi_tryset_pm_state(mhi_cntrl, MHI_PM_SYS_ERR_DETECT) != MHI_PM_SYS_ERR_DETECT) {
+			ret = -EIO;
+			goto unlock;
+		}
+		mhi_cntrl->ee = ee;
+		ctxt->drv_saved_state = MHI_STATE_RESET;
+		write_unlock_irq(&mhi_cntrl->pm_lock);
+		tasklet_enable(&ctrl->task);
+		mhi_cntrl->status_cb(mhi_cntrl, MHI_CB_EE_RDDM);
+		wake_up_all(&mhi_cntrl->state_event);
+		return -EIO;
+	}
+	if (!MHI_IN_MISSION_MODE(ee)) {
+		ret = -EIO;
+		goto unlock;
+	}
+
+	/* No device M3 transition took place. Restore the software snapshot. */
+	mhi_cntrl->pm_state = saved == MHI_STATE_M2 ? MHI_PM_M2 : MHI_PM_M0;
+	mhi_cntrl->dev_state = saved;
+	ctxt->drv_saved_state = MHI_STATE_RESET;
+	write_unlock_irq(&mhi_cntrl->pm_lock);
+
+	if (saved == MHI_STATE_M0) {
+		ret = mhi_pm_m0_transition(mhi_cntrl);
+	} else {
+		read_lock_bh(&mhi_cntrl->pm_lock);
+		if (mhi_cntrl->pm_state == MHI_PM_M2) {
+			mhi_cntrl->wake_get(mhi_cntrl, true);
+			mhi_cntrl->wake_put(mhi_cntrl, true);
+		} else {
+			ret = -EIO;
+		}
+		read_unlock_bh(&mhi_cntrl->pm_lock);
+	}
+	goto enable;
+
+unlock:
+	write_unlock_irq(&mhi_cntrl->pm_lock);
+enable:
+	tasklet_enable(&ctrl->task);
+	if (!ret) {
+		mhi_drv_notify(mhi_cntrl, MHI_CB_LPM_EXIT);
+		mhi_irq_handler(0, ctrl);
+	}
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mhi_pm_drv_resume);
+
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl)
 {
 	struct mhi_chan *itr, *tmp;

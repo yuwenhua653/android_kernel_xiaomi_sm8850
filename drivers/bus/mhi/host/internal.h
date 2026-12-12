@@ -22,6 +22,7 @@ struct mhi_ctxt {
 	dma_addr_t er_ctxt_addr;
 	dma_addr_t chan_ctxt_addr;
 	dma_addr_t cmd_ctxt_addr;
+	enum mhi_state drv_saved_state; /* host-only M3, protected by pm_lock */
 };
 
 struct bhi_vec_entry {

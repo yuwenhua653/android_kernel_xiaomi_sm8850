@@ -1330,6 +1330,7 @@ struct msm_pcie_dev_t {
 	/* Need to configure the l1ss TO when using cesta */
 	u32 l1ss_timeout_us;
 	u32 l1ss_sleep_disable;
+	bool drv_l1ss_armed;
 	u32 clkreq_gpio;
 	struct pcie_i2c_ctrl i2c_ctrl;
 	struct i2c_driver *i2c_drv;
@@ -4644,12 +4645,13 @@ static int msm_pcie_vreg_init(struct msm_pcie_dev_t *dev)
 				}
 
 				if (dev->vreg[i].opt_mode) {
-					rc = regulator_set_load(hdl, 0);
-					if (rc < 0)
+					int err = regulator_set_load(hdl, 0);
+
+					if (err < 0)
 						PCIE_ERR(dev,
 							"PCIe: RC%d can't set mode for %s: %d\n",
 							dev->rc_idx,
-							dev->vreg[i].name, rc);
+							dev->vreg[i].name, err);
 				}
 			}
 
@@ -11669,28 +11671,27 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
 	mutex_lock(&pcie_dev->setup_lock);
 
 	/* if DRV hand-off was done and DRV subsystem is powered up */
-	if (PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx) &&
+	if (!pcie_dev->pcie_sm && PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx) &&
 	    !pcie_dev->l1ss_sleep_disable)
 		rpmsg_ret = msm_pcie_drv_send_rpmsg(pcie_dev,
 					&drv_info->drv_disable_l1ss_sleep);
 
-	msm_pcie_vreg_init(pcie_dev);
+	ret = msm_pcie_vreg_init(pcie_dev);
+	if (ret)
+		goto out;
 
 	PCIE_DBG(pcie_dev, "PCIe: RC%d:enable gdsc-core\n", pcie_dev->rc_idx);
 
 	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable) {
 		ret = msm_pcie_genpd_gdsc_enable(pcie_dev, pcie_dev->gdsc_pd_core);
+		if (ret)
+			goto undo_vreg;
 
 		if (pcie_dev->gdsc_core) {
 			ret = regulator_enable(pcie_dev->gdsc_core);
 			if (ret)
-				PCIE_ERR(pcie_dev,
-				"PCIe: RC%d: failed to enable GDSC: ret %d\n",
-				pcie_dev->rc_idx, ret);
+				goto undo_genpd;
 		}
-
-		if (ret)
-			goto out;
 	}
 
 	PCIE_DBG(pcie_dev, "PCIe: RC%d:set ICC path vote\n", pcie_dev->rc_idx);
@@ -11698,7 +11699,7 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
 	ret = msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
 			pcie_dev->current_link_width, false);
 	if (ret)
-		goto out;
+		goto undo_icc;
 
 	PCIE_DBG(pcie_dev, "PCIe: RC%d:turn on unsuppressible clks\n",
 		pcie_dev->rc_idx);
@@ -11784,10 +11785,12 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
 	for (i = 0; i < pcie_dev->num_pipe_clk; i++, clk_info++) {
 		if (clk_info->hdl && !clk_info->suppressible) {
 			ret = clk_prepare_enable(clk_info->hdl);
-			if (ret)
-				PCIE_DBG(pcie_dev,
-				"PCIe: RC%d:clk_prepare_enable failed for %s\n",
-				pcie_dev->rc_idx, clk_info->name);
+			if (ret) {
+				PCIE_ERR(pcie_dev,
+					 "PCIe: RC%d:clk_prepare_enable failed for %s\n",
+					 pcie_dev->rc_idx, clk_info->name);
+				goto undo_pipe_clocks;
+			}
 		}
 	}
 
@@ -11806,8 +11809,8 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
 
 	/* if DRV hand-off was done and DRV subsystem is powered up */
 	if (PCIE_RC_DRV_ENABLED(pcie_dev->rc_idx) && !rpmsg_ret) {
-		msm_pcie_drv_send_rpmsg(pcie_dev,
-					&drv_info->drv_disable);
+		if (!pcie_dev->pcie_sm)
+			msm_pcie_drv_send_rpmsg(pcie_dev, &drv_info->drv_disable);
 		clear_bit(pcie_dev->rc_idx, &pcie_drv.rc_drv_enabled);
 	}
 
@@ -11839,8 +11842,16 @@ static int msm_pcie_drv_resume(struct msm_pcie_dev_t *pcie_dev)
 
 	return 0;
 
-	goto out;
-
+undo_pipe_clocks:
+	while (i-- > 0) {
+		clk_info = &pcie_dev->pipe_clk[i];
+		if (clk_info->hdl && !clk_info->suppressible)
+			clk_disable_unprepare(clk_info->hdl);
+	}
+	/* D0 was accepted, but the host cannot yet take back the link. */
+	if (pcie_dev->pcie_sm &&
+	    msm_pcie_cesta_enable_drv(pcie_dev, pcie_dev->drv_l1ss_armed))
+		PCIE_ERR(pcie_dev, "Failed to rearm CESTA after PIPE failure\n");
 cesta_resume_failed:
 	i = pcie_dev->num_clk;
 undo_cesta_clocks:
@@ -11849,13 +11860,18 @@ undo_cesta_clocks:
 		if (clk_info->hdl && !clk_info->suppressible)
 			clk_disable_unprepare(clk_info->hdl);
 	}
-	msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
-			  pcie_dev->current_link_width, true);
-	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable) {
-		if (pcie_dev->gdsc_core)
-			regulator_disable(pcie_dev->gdsc_core);
+undo_icc:
+	/* icc_set_tag() can already have changed the vote on failure. */
+	if (msm_pcie_icc_vote(pcie_dev,
+			      pcie_dev->pcie_sm ? pcie_dev->current_link_speed : 0,
+			      pcie_dev->pcie_sm ? pcie_dev->current_link_width : 0, true))
+		PCIE_ERR(pcie_dev, "Failed to restore DRV ICC vote\n");
+	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable && pcie_dev->gdsc_core)
+		regulator_disable(pcie_dev->gdsc_core);
+undo_genpd:
+	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable)
 		msm_pcie_genpd_gdsc_disable(pcie_dev, pcie_dev->gdsc_pd_core);
-	}
+undo_vreg:
 	msm_pcie_vreg_deinit(pcie_dev);
 
 out:
@@ -11874,7 +11890,7 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
 	unsigned long irqsave_flags, cfg_irqsave_flags;
 
 	/* If CESTA is available then drv is always supported */
-	if (!pcie_dev->pcie_sm && !drv_info->ep_connected) {
+	if (!pcie_dev->pcie_sm && (!drv_info || !drv_info->ep_connected)) {
 		PCIE_ERR(pcie_dev,
 			"PCIe: RC%d: DRV: client requests to DRV suspend while not connected\n",
 			pcie_dev->rc_idx);
@@ -11884,22 +11900,36 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
 	mutex_lock(&pcie_dev->recovery_lock);
 
 	/* disable global irq - no more linkdown/aer detection */
-	if (!pcie_dev->pcie_sm)
+	if (!pcie_dev->pcie_sm) {
 		disable_irq(pcie_dev->irq[MSM_PCIE_INT_GLOBAL_INT].num);
-
-	ret = msm_pcie_drv_send_rpmsg(pcie_dev, &drv_info->drv_enable);
-	if (ret) {
-		ret = -EBUSY;
-		goto out;
+		ret = msm_pcie_drv_send_rpmsg(pcie_dev, &drv_info->drv_enable);
+		if (ret) {
+			ret = -EBUSY;
+			goto out;
+		}
 	}
 
 	mutex_lock(&pcie_dev->setup_lock);
 	if (pcie_dev->pcie_sm) {
-		ret = msm_pcie_cesta_enable_drv(pcie_dev,
-				!(options & MSM_PCIE_CONFIG_NO_L1SS_TO));
+		pcie_dev->drv_l1ss_armed = !pcie_dev->l1ss_sleep_disable &&
+					   !(options & MSM_PCIE_CONFIG_NO_L1SS_TO);
+		ret = msm_pcie_cesta_enable_drv(pcie_dev, pcie_dev->drv_l1ss_armed);
+		if (ret)
+			goto unlock_setup;
+
+		/*
+		 * Commit the power-state tags before closing config/MSI access
+		 * and dropping clocks. CNSS treats a failed handoff as link up.
+		 */
+		ret = msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
+					pcie_dev->current_link_width, true);
 		if (ret) {
-			mutex_unlock(&pcie_dev->setup_lock);
-			goto out;
+			if (msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
+					      pcie_dev->current_link_width, false))
+				PCIE_ERR(pcie_dev, "Failed to restore D0 ICC vote\n");
+			if (msm_pcie_cesta_disable_drv(pcie_dev))
+				PCIE_ERR(pcie_dev, "Failed to cancel CESTA handoff\n");
+			goto unlock_setup;
 		}
 	}
 
@@ -11931,20 +11961,17 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
 			clk_disable_unprepare(clk_info->hdl);
 
 	/* enable L1ss sleep if client allows it */
-	if (!pcie_dev->l1ss_sleep_disable &&
-		!(options & MSM_PCIE_CONFIG_NO_L1SS_TO))
-		msm_pcie_drv_send_rpmsg(pcie_dev,
-					&drv_info->drv_enable_l1ss_sleep);
+	if (!pcie_dev->pcie_sm) {
+		if (!pcie_dev->l1ss_sleep_disable &&
+		    !(options & MSM_PCIE_CONFIG_NO_L1SS_TO))
+			msm_pcie_drv_send_rpmsg(pcie_dev, &drv_info->drv_enable_l1ss_sleep);
 
-	if (pcie_dev->pcie_sm)
-		ret = msm_pcie_icc_vote(pcie_dev, pcie_dev->current_link_speed,
-				pcie_dev->current_link_width, true);
-	else
 		ret = msm_pcie_icc_vote(pcie_dev, 0, 0, true);
-	if (ret) {
-		mutex_unlock(&pcie_dev->setup_lock);
-		mutex_unlock(&pcie_dev->recovery_lock);
-		return ret;
+		if (ret) {
+			mutex_unlock(&pcie_dev->setup_lock);
+			mutex_unlock(&pcie_dev->recovery_lock);
+			return ret;
+		}
 	}
 
 	if (!pcie_dev->gdsc_clk_drv_ss_nonvotable) {
@@ -11960,6 +11987,8 @@ static int msm_pcie_drv_suspend(struct msm_pcie_dev_t *pcie_dev,
 	mutex_unlock(&pcie_dev->recovery_lock);
 
 	return 0;
+unlock_setup:
+	mutex_unlock(&pcie_dev->setup_lock);
 out:
 	if (!pcie_dev->pcie_sm)
 		enable_irq(pcie_dev->irq[MSM_PCIE_INT_GLOBAL_INT].num);

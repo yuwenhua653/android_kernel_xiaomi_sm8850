@@ -70,6 +70,10 @@ if __name__ == "__main__":
     nfc = a.modules / "nxp/opensource/driver/nfc"
     check("nfc_wake", nfc / "i2c_drv.c", ["nfc_i2c_dev_suspend", "nfc_i2c_dev_resume"],
           types=definitions(nfc / "common_qcom.c", ["nfc_bob1_set"]))
+    check("mhi_drv_pm", a.kernel / "drivers/bus/mhi/host/pm.c",
+          ["mhi_pm_drv_suspend", "mhi_pm_drv_resume"])
+    check("pcie_cesta_pm", a.kernel / "drivers/pci/controller/pci-msm.c",
+          ["msm_pcie_drv_suspend", "msm_pcie_drv_resume"])
     qrtr = a.kernel / "net/qrtr/mhi.c"
     qrtr_types = re.search(r"struct qrtr_mhi_dev \{.*?\n\};", qrtr.read_text(), re.S)[0]
     check("qrtr_pm", qrtr, ["qcom_mhi_qrtr_queue_dl_buffers",

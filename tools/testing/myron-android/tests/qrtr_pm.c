@@ -16,7 +16,7 @@ typedef uint32_t u32;
 #define dev_err(...) ((void)0)
 struct device { void *data; };
 struct qrtr_endpoint { int unused; };
-enum mhi_state { MHI_STATE_M0, MHI_STATE_M3, MHI_STATE_SYS_ERR };
+enum mhi_state { MHI_STATE_M0, MHI_STATE_M3, MHI_STATE_M3_FAST, MHI_STATE_SYS_ERR };
 struct mhi_controller { enum mhi_state dev_state; int pm_lock, buffer_len; };
 struct mhi_device { struct device dev; struct mhi_controller *mhi_cntrl; };
 /* DRIVER TYPES */
@@ -91,6 +91,11 @@ int main(void)
  assert(!qcom_mhi_qrtr_pm_suspend_late(&mdev.dev));
  assert(!qcom_mhi_qrtr_pm_resume_early(&mdev.dev));
  assert(!prepares && !resets && prepared);
+ /* With PCIe owned by CESTA the channels must also stay intact. */
+ ctrl.dev_state = MHI_STATE_M3_FAST;
+ assert(!qcom_mhi_qrtr_pm_suspend_late(&mdev.dev));
+ assert(!qcom_mhi_qrtr_pm_resume_early(&mdev.dev));
+ assert(!prepares && !resets && prepared && !qdev.restore_channels);
  /* Abort/state change must not rebuild channels that were never stopped. */
  ctrl.dev_state = MHI_STATE_M0; link_on = true;
  assert(!qcom_mhi_qrtr_pm_resume_early(&mdev.dev));

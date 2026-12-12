@@ -670,6 +670,15 @@ void mhi_unprepare_after_power_down(struct mhi_controller *mhi_cntrl);
  */
 int mhi_pm_suspend(struct mhi_controller *mhi_cntrl);
 
+/*
+ * Host-only M3 for PCIe dynamic request voting, with the primary ring
+ * handling control events. Hold pm_mutex for each call. Restore PCIe and
+ * prevent L1 before resume, including rollback of a failed handoff.
+ */
+#define MHI_HAS_PCIE_DRV_PM 1
+int mhi_pm_drv_suspend(struct mhi_controller *mhi_cntrl, unsigned int m2_timeout_ms);
+int mhi_pm_drv_resume(struct mhi_controller *mhi_cntrl);
+
 /**
  * mhi_pm_resume - Resume MHI from suspended state
  * @mhi_cntrl: MHI controller
