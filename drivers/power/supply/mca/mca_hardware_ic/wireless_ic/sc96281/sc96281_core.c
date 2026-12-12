@@ -18,6 +18,8 @@
  */
 
 #include <linux/i2c.h>
+#include <linux/power_supply.h>
+#include <mca/common/mca_nezha_psy.h>
 #include <linux/device.h>
 #include <linux/kernel.h>
 #include <linux/interrupt.h>
@@ -31,6 +33,8 @@
 #include <linux/of_device.h>
 #include <linux/of_gpio.h>
 #include <linux/module.h>
+#include <mca/common/mca_nezha_report.h>
+#include <linux/unaligned.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/notifier.h>
 #include <linux/reboot.h>
@@ -67,6 +71,13 @@
 #include <mca/strategy/strategy_wireless_class.h>
 /* WLS_FORWARD_CHARGER_MODE in the reviewed MCA strategy header. */
 #define SC96281_MCA_FORWARD_2_1 2
+#define SC96281_MCA_FORWARD_4_1 4
+/* China OS4 firmware ABI at 0x1d4/0x1d8. Keep MCA's shared enum unchanged. */
+#define SC96281_OS4_UUID_READY BIT(4)
+#define SC96281_OS4_FC_DONE BIT(5)
+#define SC96281_OS4_FIRST_FIXED_ADAPTER 9
+#define SC96281_OS4_FIRST_VARIABLE_ADAPTER 14
+#define SC96281_OS4_LAST_VARIABLE_ADAPTER 16
 
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "sc96281"
@@ -1277,9 +1288,21 @@ static void sc96281_create_device_node(struct device *dev)
 // -------------------ops functions-------------------
 static int sc96281_enable_reverse_chg(bool enable, void *data)
 {
-	struct sc96281 *chip = (struct sc96281 *)data;
+	struct sc96281 *chip = data;
+	int ret;
 
-	return sc96281_tx_enable(chip, enable);
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready))
+		return -ESHUTDOWN;
+	/* A failed start command may still have reached the transmitter. */
+	if (enable && chip->psy && (chip->usb_blocked || chip->fod_fault))
+		return -EBUSY;
+	if (enable)
+		chip->tx_requested = true;
+	ret = sc96281_tx_enable(chip, enable);
+	if (!ret && !enable)
+		chip->tx_requested = false;
+	return ret;
 }
 
 static int sc96281_is_present(int *present, void *data)
@@ -1300,25 +1323,27 @@ static int sc96281_set_vout(int vout, void *data)
 	int8_t cep = 0;
 	struct sc96281 *chip = (struct sc96281 *)data;
 
-	if (!chip->proc_data.power_good_flag)
-		return -1;
-
+	guard(mutex)(&chip->fod_lock);
+	if (!chip->proc_data.power_good_flag || !READ_ONCE(chip->ready))
+		return -ENOTCONN;
+	vout = clamp(vout < VOUT_SET_MIN_MV ? VOUT_SET_DEFAULT_MV : vout,
+		     VOUT_SET_MIN_MV, VOUT_SET_MAX_MV);
+	if (!chip->fod_valid)
+		return -EAGAIN;
 	mutex_lock(&chip->data_transfer_lock);
 	msleep(20);
 
-	if (chip->proc_data.parallel_charge == true) {
+	if (READ_ONCE(chip->proc_data.parallel_charge)) {
 		ret = sc96281_rx_get_ce_value(chip, &cep);
 		if (ret)
 			goto exit;
 		if (ABS(cep) > ABS_CEP_VALUE &&
 		    chip->proc_data.vout_setted <= vout) {
+			ret = -EAGAIN;
 			mca_log_info("vol:%d ,cep %d, not set\n", vout, cep);
 			goto exit;
 		}
 	}
-
-	vout = (vout < VOUT_SET_MIN_MV) ? VOUT_SET_DEFAULT_MV : vout;
-	vout = (vout > VOUT_SET_MAX_MV) ? VOUT_SET_MAX_MV : vout;
 
 	ret = sc96281_rx_set_Vout(chip, (uint16_t)vout);
 	if (ret) {
@@ -1435,6 +1460,7 @@ static int sc96281_get_tx_adapter(int *adapter, void *data)
 {
 	struct sc96281 *chip = (struct sc96281 *)data;
 
+	guard(mutex)(&chip->fod_lock);
 	if (chip->proc_data.power_good_flag)
 		*adapter = chip->proc_data.adapter_type;
 	else
@@ -1445,47 +1471,155 @@ static int sc96281_get_tx_adapter(int *adapter, void *data)
 	return 0;
 }
 
+static int sc96281_adapter_from_wire(u8 type)
+{
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return type ?: ADAPTER_AUTH_FAILED;
+	if (type >= SC96281_OS4_FIRST_FIXED_ADAPTER && type <= SC96281_OS4_LAST_VARIABLE_ADAPTER)
+		return ADAPTER_XIAOMI_QC3 + type - SC96281_OS4_FIRST_FIXED_ADAPTER;
+	if (type >= ADAPTER_SDP && type <= ADAPTER_PD)
+		return type;
+	return ADAPTER_AUTH_FAILED;
+}
+
 static int sc96281_get_tx_adapter_by_i2c(int *adapter, void *data)
 {
-	struct sc96281 *chip = (struct sc96281 *)data;
-	u8 val = 0;
+	struct sc96281 *chip = data;
+	u8 type;
 	int ret;
 
-	if (!chip->proc_data.power_good_flag) {
-		*adapter = 0;
-		return 0;
-	}
-
-	/* 0x01D8: TX adapter type register */
-	ret = sc96281_read_block(chip, 0x01D8, &val, 1);
+	guard(mutex)(&chip->fod_lock);
+	if (!chip->proc_data.power_good_flag)
+		return -ENOTCONN;
+	ret = sc96281_read_block(chip, 0x01D8, &type, sizeof(type));
 	if (ret)
 		return ret;
-	chip->proc_data.adapter_type = val;
-
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && chip->proc_data.wire_adapter != type)
+		chip->fod_valid = false;
+	chip->proc_data.wire_adapter = type;
+	chip->proc_data.adapter_type = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+		sc96281_adapter_from_wire(type) : type;
 	*adapter = chip->proc_data.adapter_type;
-	mca_log_info("wls_get_adapter: %d\n", chip->proc_data.adapter_type);
-
 	return 0;
+}
+
+static int sc96281_drive_rx(struct sc96281 *chip, bool enable)
+{
+	int ret = gpio_direction_output(chip->enable_gpio, !enable);
+
+	if (ret)
+		return ret;
+	ret = gpio_get_value_cansleep(chip->enable_gpio);
+	if (ret < 0)
+		return ret;
+	return ret == !enable ? 0 : -EIO;
 }
 
 static int sc96281_set_enable_mode(bool enable, void *data)
 {
-	int ret = 0;
-	struct sc96281 *chip = (struct sc96281 *)data;
-	int en = !!enable;
-	int gpio_enable_val = 0;
+	struct sc96281 *chip = data;
+	int ret;
 
-	mca_log_info("set enable mode:%d\n", enable);
-
-	ret = gpio_direction_output(chip->enable_gpio, !en);
-	if (ret)
-		mca_log_err("set direction for enable gpio [%d] fail\n",
-			    chip->enable_gpio);
-
-	gpio_enable_val = gpio_get_value(chip->enable_gpio);
-	mca_log_info("enable gpio val is :%d\n", gpio_enable_val);
-
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready))
+		return -ESHUTDOWN;
+	/* An explicit policy request does not release a wired-input hold. */
+	if (enable && chip->psy && (chip->usb_blocked || chip->tx_requested))
+		return -EBUSY;
+	ret = sc96281_drive_rx(chip, enable);
+	chip->rx_disabled = !enable || ret;
+	if (!enable)
+		chip->fod_valid = false;
+	if (!ret && enable)
+		chip->fod_fault = false;
+	if (!ret)
+		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
 	return ret;
+}
+
+/* The stock business driver keeps the receiver asleep while USB is present
+ * and waits 375 ms before releasing it on unplug. With the independent
+ * Android supplies, follow the USB provider directly, including ADSP restart.
+ */
+static int sc96281_native_usb_state(struct sc96281 *chip, int online)
+{
+	bool block = online != 0;
+	bool changed, sleep;
+	int level, ret = 0;
+
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready))
+		return -ESHUTDOWN;
+	changed = chip->usb_blocked != block;
+	chip->usb_blocked = block;
+	if (block)
+		chip->fod_valid = false;
+	else if (chip->tx_requested)
+		return 0;
+	sleep = block || chip->rx_disabled || chip->fod_fault;
+	level = gpio_get_value_cansleep(chip->enable_gpio);
+	if (level != sleep)
+		ret = sc96281_drive_rx(chip, !sleep);
+	if (changed || level != sleep)
+		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
+	return ret;
+}
+
+static void sc96281_usb_work(struct work_struct *work)
+{
+	struct sc96281 *chip = container_of(work, struct sc96281, usb_work.work);
+	struct power_supply *usb;
+	union power_supply_propval value;
+	int ret, online = -ENODEV;
+
+	if (!READ_ONCE(chip->ready))
+		return;
+	usb = power_supply_get_by_name("usb");
+	if (usb) {
+		ret = power_supply_get_property(usb, POWER_SUPPLY_PROP_ONLINE, &value);
+		online = ret ?: value.intval;
+		power_supply_put(usb);
+	}
+	if (!online && chip->usb_blocked) {
+		unsigned long now = jiffies;
+
+		/* USB uevents during settling must not advance the deadline. */
+		if (!chip->usb_settling) {
+			chip->usb_release_at = now + msecs_to_jiffies(375);
+			chip->usb_settling = true;
+		}
+		if (time_before(now, chip->usb_release_at)) {
+			mod_delayed_work(chip->workqueue, &chip->usb_work, chip->usb_release_at - now);
+			return;
+		}
+	}
+	chip->usb_settling = false;
+	ret = sc96281_native_usb_state(chip, online);
+	if ((ret || (online != 0 && online != 1)) && chip->usb_retries < 5 &&
+	    READ_ONCE(chip->ready)) {
+		chip->usb_retries++;
+		mod_delayed_work(chip->workqueue, &chip->usb_work, msecs_to_jiffies(375));
+	} else {
+		chip->usb_retries = 0;
+	}
+}
+
+static int sc96281_usb_changed(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct sc96281 *chip = container_of(nb, struct sc96281, usb_nb);
+	struct power_supply *supply = data;
+
+	if (event == PSY_EVENT_PROP_CHANGED && !strcmp(supply->desc->name, "usb") &&
+	    READ_ONCE(chip->ready))
+		mod_delayed_work(chip->workqueue, &chip->usb_work, 0);
+	return NOTIFY_OK;
+}
+
+static void sc96281_unregister_usb(void *data)
+{
+	struct sc96281 *chip = data;
+
+	power_supply_unreg_notifier(&chip->usb_nb);
 }
 
 static int sc96281_is_car_adapter(bool *enable, void *data)
@@ -1524,9 +1658,14 @@ static int sc96281_get_rx_rtx_mode(int *mode, void *data)
 
 static int sc96281_set_input_current_limit(int value, void *data)
 {
-	mca_log_info("%d\n", value);
-	return mca_adsp_glink_write_prop(ADSP_PROP_ID_DC_INPUT_CURR_LIMIT,
-					 &value, sizeof(value));
+	int prop = ADSP_PROP_ID_DC_INPUT_CURR_LIMIT;
+
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+		if (value < 0)
+			return -EINVAL;
+		prop = ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT;
+	}
+	return mca_adsp_glink_write_prop(prop, &value, sizeof(value));
 }
 
 static int sc96281_get_rx_int_flag(int *int_flag, void *data)
@@ -1560,61 +1699,77 @@ static int sc96281_get_rx_power_mode(u8 *power_mode, void *data)
 	return ret;
 }
 
-static int sc96281_get_auth_value(int *value, void *data)
+static void sc96281_fod_failure_locked(struct sc96281 *chip, int error)
 {
-	int ret = 0;
-	struct sc96281 *chip = (struct sc96281 *)data;
-	uint32_t auth_data = 0, uuid = 0;
-	uint8_t adapter_type = ADAPTER_NONE;
+	int ret = sc96281_drive_rx(chip, false);
 
-	if (!chip->proc_data.power_good_flag) {
-		*value = 0;
-		return ret;
-	}
-
-	ret = read_cust(chip, cust_rx.mi_ctx.fun_flag, &auth_data);
-	if (ret) {
-		mca_log_err("fail, ret = %d\n", ret);
-		return ret;
-	} else {
-		mca_log_info("auth_data = 0x%x\n", auth_data);
-	}
-
-	if (auth_data & PROJECT_FLAG_ADAPTER_TYPE) {
-		ret = read_cust(chip, cust_rx.mi_ctx.adapter_type,
-				&adapter_type);
-		if (ret)
-			return ret;
-	}
-
-	if (auth_data & PROJECT_FLAG_UUID) {
-		ret = read_cust(chip, cust_rx.mi_ctx.tx_uuid, &uuid);
-		if (ret)
-			return ret;
-	}
-
-	/* Publish the cache only after every required field was read. */
-	if (auth_data & PROJECT_FLAG_ADAPTER_TYPE)
-		chip->proc_data.adapter_type = adapter_type != ADAPTER_NONE ?
-			adapter_type : ADAPTER_AUTH_FAILED;
-	if (auth_data & PROJECT_FLAG_UUID) {
-		chip->proc_data.uuid[0] = (uuid >> 24) & 0xFF;
-		chip->proc_data.uuid[1] = (uuid >> 16) & 0xFF;
-		chip->proc_data.uuid[2] = (uuid >> 8) & 0xFF;
-		chip->proc_data.uuid[3] = uuid & 0xFF;
-	}
-
-	*value = auth_data;
-
-	mca_log_info("adapter type: %d\n", chip->proc_data.adapter_type);
-	mca_log_info("uuid: 0x%x, 0x%x, 0x%x, 0x%x\n", chip->proc_data.uuid[0],
-		     chip->proc_data.uuid[1], chip->proc_data.uuid[2],
-		     chip->proc_data.uuid[3]);
-
-	return 0;
+	chip->fod_valid = false;
+	chip->fod_fault = true;
+	mod_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
+	dev_err_ratelimited(chip->dev, "RX protection failed %d, sleep returned %d\n",
+			    error, ret);
 }
 
-static int sc96281_set_fod_params(int value, void *data);
+static int sc96281_read_auth_locked(struct sc96281 *chip, int *value)
+{
+	const bool os4 = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA);
+	const u32 uuid_ready = os4 ? SC96281_OS4_UUID_READY : PROJECT_FLAG_UUID;
+	u32 flags, uuid = 0;
+	u8 adapter = 0;
+	int ret;
+
+	ret = read_cust(chip, cust_rx.mi_ctx.fun_flag, &flags);
+	if (ret)
+		goto fail;
+	if (os4 || (flags & PROJECT_FLAG_ADAPTER_TYPE)) {
+		ret = read_cust(chip, cust_rx.mi_ctx.adapter_type, &adapter);
+		if (ret)
+			goto fail;
+	}
+	if (flags & uuid_ready) {
+		ret = read_cust(chip, cust_rx.mi_ctx.tx_uuid, &uuid);
+		if (ret)
+			goto fail;
+	}
+	if (os4 || (flags & PROJECT_FLAG_ADAPTER_TYPE)) {
+		if (os4 && chip->proc_data.wire_adapter != adapter)
+			chip->fod_valid = false;
+		chip->proc_data.wire_adapter = adapter;
+		chip->proc_data.adapter_type = sc96281_adapter_from_wire(adapter);
+	}
+	if ((flags & uuid_ready) || os4) {
+		if (!os4 || get_unaligned_be32(chip->proc_data.uuid) != uuid)
+			chip->fod_valid = false;
+		put_unaligned_be32(uuid, chip->proc_data.uuid);
+	}
+	if (os4) {
+		/* Consumers compare authentication stages, not arbitrary flag bits. */
+		if (chip->proc_data.adapter_type == ADAPTER_AUTH_FAILED)
+			*value = 0;
+		else if ((flags & uuid_ready) && uuid)
+			*value = 4; /* AUTH_STATUS_UUID_OK */
+		else
+			*value = 2; /* AUTH_STATUS_USB_TYPE_OK */
+	} else {
+		*value = flags;
+	}
+	return 0;
+fail:
+	sc96281_fod_failure_locked(chip, ret);
+	return ret;
+}
+
+static int sc96281_get_auth_value(int *value, void *data)
+{
+	struct sc96281 *chip = data;
+
+	guard(mutex)(&chip->fod_lock);
+	if (!chip->proc_data.power_good_flag || chip->fod_fault)
+		return -ENOTCONN;
+	return sc96281_read_auth_locked(chip, value);
+}
+
+static int sc96281_apply_fod_locked(struct sc96281 *chip);
 
 static int sc96281_set_adapter_voltage(int voltage, void *data)
 {
@@ -1624,8 +1779,13 @@ static int sc96281_set_adapter_voltage(int voltage, void *data)
 	if ((voltage < ADAPTER_VOL_MIN_MV) || (voltage > ADAPTER_VOL_MAX_MV))
 		voltage = ADAPTER_VOL_DEFAULT_MV;
 
-	ret = sc96281_set_fod_params(0, chip);
-	if (ret) return ret;
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready) || chip->fod_fault || !chip->proc_data.power_good_flag ||
+	    gpio_get_value_cansleep(chip->enable_gpio))
+		return -ENOTCONN;
+	ret = sc96281_apply_fod_locked(chip);
+	if (ret)
+		return ret;
 	ret = write_cust(chip, cust_rx.mi_ctx.fc_volt, &voltage);
 	if (ret) {
 		mca_log_err("wls_set_adapter_voltage to %dmV fail\n", voltage);
@@ -1633,7 +1793,8 @@ static int sc96281_set_adapter_voltage(int voltage, void *data)
 	}
 	ret = sc96281_rx_set_cust_cmd(chip, CUST_CMD_RX_FAST_CHARGE);
 
-	mca_log_info("wls_set_adapter_voltage to %dmV success\n", voltage);
+	if (!ret)
+		mca_log_info("wls_set_adapter_voltage to %dmV success\n", voltage);
 
 	return ret;
 }
@@ -1642,6 +1803,7 @@ static int sc96281_get_tx_uuid(u8 *uuid, void *data)
 {
 	struct sc96281 *chip = (struct sc96281 *)data;
 
+	guard(mutex)(&chip->fod_lock);
 	if (chip->proc_data.power_good_flag)
 		memcpy(uuid, chip->proc_data.uuid,
 		       sizeof(chip->proc_data.uuid));
@@ -1651,31 +1813,135 @@ static int sc96281_get_tx_uuid(u8 *uuid, void *data)
 	return 0;
 }
 
-static int sc96281_set_fod_params(int value, void *data)
+/* OS4.0.7: Hall N low selects thick; N high/S low selects thin. */
+static u8 sc96281_fod_case(bool hall_n, bool hall_s)
+{
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return !hall_n ? 2 : !hall_s;
+	return !hall_n || !hall_s;
+}
+
+static const fod_params_t *sc96281_find_fod(const fod_params_t *rows,
+		int count, u32 uuid)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+		if ((u32)rows[i].uuid == uuid)
+			return &rows[i];
+	return NULL;
+}
+
+/* The autonomous receiver has no MCA policy voter. Fixed-ratio adapter
+ * families are identified by the receiver. For a variable-ratio pad, query
+ * the switching pump only when the wireless input is its sole supply.
+ */
+static int sc96281_fod_mode(struct sc96281 *chip, int *mode)
+{
+	bool wireless, usb, switching;
+	int ratio, ret;
+	u8 adapter = chip->proc_data.wire_adapter;
+
+	ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					   STRATEGY_STATUS_TYPE_MODE, mode);
+	if (!ret && IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+	    *mode != SC96281_MCA_FORWARD_2_1 && *mode != SC96281_MCA_FORWARD_4_1)
+		return -ENODATA;
+	if (ret != -ENODEV || !IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || !chip->psy)
+		return ret;
+	if (adapter >= ADAPTER_SDP && adapter <= ADAPTER_PD) {
+		*mode = SC96281_MCA_FORWARD_4_1; /* Normal table for a standard adapter. */
+		return 0;
+	}
+	if (adapter >= SC96281_OS4_FIRST_FIXED_ADAPTER &&
+	    adapter < SC96281_OS4_FIRST_VARIABLE_ADAPTER) {
+		*mode = SC96281_MCA_FORWARD_2_1;
+		return 0;
+	}
+	if (adapter < SC96281_OS4_FIRST_VARIABLE_ADAPTER ||
+	    adapter > SC96281_OS4_LAST_VARIABLE_ADAPTER)
+		return -ENODATA;
+	ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, VWPC_PRESENT_STAT, &wireless);
+	if (ret)
+		return ret;
+	ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, VUSB_PRESENT_STAT, &usb);
+	if (ret)
+		return ret;
+	if (!wireless || usb)
+		return -ENODATA;
+	ret = platform_class_cp_get_mode(CP_ROLE_MASTER, &ratio);
+	if (ret)
+		return ret;
+	ret = platform_class_cp_get_int_stat(CP_ROLE_MASTER, CP_SWITCHING_STAT, &switching);
+	if (ret)
+		return ret;
+	if (!switching)
+		return -ENODATA;
+	switch (ratio) {
+	case CP_MODE_FORWARD_2_1:
+		*mode = SC96281_MCA_FORWARD_2_1;
+		return 0;
+	case CP_MODE_FORWARD_4_1:
+		*mode = SC96281_MCA_FORWARD_4_1;
+		return 0;
+	default:
+		return -ENODATA;
+	}
+}
+
+static int sc96281_program_fod(int value, void *data)
 {
 	struct sc96281 *chip = data;
 	fod_params_t selected;
 	u32 uuid = ((u32)chip->proc_data.uuid[0] << 24) |
 		((u32)chip->proc_data.uuid[1] << 16) |
 		((u32)chip->proc_data.uuid[2] << 8) | chip->proc_data.uuid[3];
-	const fod_params_t *params = &chip->fod_params_default;
-	int i, mode, ret;
-	for (i = 0; i < chip->fod_params_size; i++) {
-		if ((u32)chip->fod_params[i].uuid == uuid) {
-			params = &chip->fod_params[i];
-			break;
-		}
-	}
-	if ((u32)chip->fod_params_2_1.uuid == uuid) {
-		ret = strategy_class_wireless_ops_get_adapter_charger_mode(&mode);
-		if (ret) return ret;
+	const fod_params_t *params, *two_to_one;
+	u8 case_id = READ_ONCE(chip->fod_case);
+	int mode, ret;
+
+	params = sc96281_find_fod(chip->fod_params, chip->fod_params_size, uuid);
+	if (!params)
+		params = &chip->fod_params_default;
+	two_to_one = sc96281_find_fod(chip->fod_params_2_1,
+		chip->fod_params_2_1_size, uuid);
+	if (two_to_one) {
+		ret = sc96281_fod_mode(chip, &mode);
+		if (ret)
+			return ret;
 		if (mode == SC96281_MCA_FORWARD_2_1)
-			params = &chip->fod_params_2_1;
+			params = two_to_one;
 	}
 	selected = *params;
-	if (READ_ONCE(chip->magnetic_case_flag))
+	if (case_id == 1)
 		memcpy(selected.params, selected.params_mag, sizeof(selected.params));
+	else if (case_id == 2)
+		memcpy(selected.params, selected.params_mag_thick, sizeof(selected.params));
+	else if (case_id)
+		return -EINVAL;
 	return sc96281_set_fod(chip, &selected);
+}
+
+/* fod_lock also covers the subsequent voltage or power request. */
+static int sc96281_apply_fod_locked(struct sc96281 *chip)
+{
+	int ret = sc96281_program_fod(0, chip);
+
+	chip->fod_valid = !ret;
+	if (ret)
+		sc96281_fod_failure_locked(chip, ret);
+	return ret;
+}
+
+static int sc96281_set_fod_params(int value, void *data)
+{
+	struct sc96281 *chip = data;
+
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready) || chip->fod_fault || !chip->proc_data.power_good_flag ||
+	    gpio_get_value_cansleep(chip->enable_gpio))
+		return -ENOTCONN;
+	return sc96281_apply_fod_locked(chip);
 }
 
 static int sc96281_set_debug_fod_params(void *data)
@@ -1704,7 +1970,8 @@ static int sc96281_get_rx_fastcharge_status(uint8_t *fc_flag, void *data)
 	if (ret)
 		return ret;
 
-	*fc_flag = (fastchg_result & PROJECT_FLAG_FAST_CHARGE);
+	*fc_flag = fastchg_result & (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+				     SC96281_OS4_FC_DONE : PROJECT_FLAG_FAST_CHARGE);
 
 	chip->proc_data.fc_flag = *fc_flag;
 
@@ -1872,10 +2139,13 @@ static int sc96281_do_renego(uint8_t max_power, void *data)
 
 	mca_log_info("max_power = %d\n", max_power);
 
-	if (!chip->proc_data.power_good_flag)
-		return -1;
-
-	//ret = sc96281_rx_reneg(chip, max_power);
+	guard(mutex)(&chip->fod_lock);
+	if (!READ_ONCE(chip->ready) || !chip->proc_data.power_good_flag)
+		return -ENOTCONN;
+	if (!chip->fod_valid)
+		return -EAGAIN;
+	if (max_power > U8_MAX / 2)
+		return -ERANGE;
 	max_power *= 2;
 
 	ret = write_cust(chip, cust_rx.mi_ctx.reneg_param, &max_power);
@@ -1897,7 +2167,7 @@ static int sc96281_set_parallel_charge(bool parallel, void *data)
 {
 	struct sc96281 *chip = (struct sc96281 *)data;
 
-	chip->proc_data.parallel_charge = parallel;
+	WRITE_ONCE(chip->proc_data.parallel_charge, parallel);
 	mca_log_info("set_parallel_charge: %d\n", parallel);
 
 	return 0;
@@ -2411,7 +2681,8 @@ static int sc96281_process_factory_cmd(uint8_t cmd, void *data)
 		send_data[index++] = TX_ACTION_NO_REPLY;
 		send_data[index++] = TRANS_DATA_LENGTH_2BYTE;
 		send_data[index++] = FACTORY_TEST_CMD_ADAPTER_TYPE;
-		send_data[index++] = chip->proc_data.adapter_type;
+		send_data[index++] = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) ?
+			chip->proc_data.wire_adapter : chip->proc_data.adapter_type;
 		mca_log_err("sc96281_factory_test --usb_type--%d\n",
 			    chip->proc_data.adapter_type);
 		break;
@@ -2654,6 +2925,86 @@ static __maybe_unused int sc96281_tx_get_int_flag(uint32_t txint)
 	return RTX_INT_UNKNOWN;
 }
 
+static enum power_supply_property sc96281_supply_props[] = {
+	POWER_SUPPLY_PROP_PRESENT,
+	POWER_SUPPLY_PROP_ONLINE,
+	POWER_SUPPLY_PROP_VOLTAGE_NOW,
+	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
+};
+
+static int sc96281_supply_get(struct power_supply *psy, enum power_supply_property prop,
+			      union power_supply_propval *val)
+{
+	struct sc96281 *chip = power_supply_get_drvdata(psy);
+	u16 sample;
+	u32 mode;
+	bool present;
+	int ma, ret, pg;
+
+	guard(mutex)(&chip->fod_lock);
+	pg = gpio_get_value_cansleep(chip->power_good_gpio);
+	if (pg < 0)
+		return pg;
+	present = READ_ONCE(chip->ready) && !chip->tx_requested && pg;
+	if (prop == POWER_SUPPLY_PROP_PRESENT) {
+		val->intval = present;
+		return 0;
+	}
+	if (!present || chip->usb_blocked || chip->rx_disabled || chip->ldo_off ||
+	    !chip->proc_data.power_good_flag || !chip->fod_valid ||
+	    gpio_get_value_cansleep(chip->enable_gpio)) {
+		if (prop != POWER_SUPPLY_PROP_ONLINE)
+			return -ENODATA;
+		val->intval = 0;
+		return 0;
+	}
+	switch (prop) {
+	case POWER_SUPPLY_PROP_ONLINE:
+		ret = read_cust(chip, cust_rx.mode, &mode);
+		if (ret)
+			return ret;
+		if (!(mode & WORK_MODE_RX) || (mode & (WORK_MODE_SLEEP | WORK_MODE_TX))) {
+			val->intval = 0;
+			return 0;
+		}
+		ret = sc96281_rx_get_vout(chip, &sample);
+		if (!ret)
+			val->intval = sample != 0;
+		return ret;
+	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+		ret = sc96281_rx_get_vout(chip, &sample);
+		break;
+	case POWER_SUPPLY_PROP_CURRENT_NOW:
+		ret = sc96281_rx_get_iout(chip, &sample);
+		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		ret = mca_adsp_glink_read_prop(ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT,
+					       &ma, sizeof(ma));
+		if (ret)
+			return ret;
+		if (ma < 0)
+			return -ENODATA;
+		if (ma > INT_MAX / 1000)
+			return -ERANGE;
+		val->intval = ma * 1000;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+	if (!ret)
+		val->intval = sample * 1000;
+	return ret;
+}
+
+static const struct power_supply_desc sc96281_supply_desc = {
+	.name = "wireless",
+	.type = POWER_SUPPLY_TYPE_WIRELESS,
+	.properties = sc96281_supply_props,
+	.num_properties = ARRAY_SIZE(sc96281_supply_props),
+	.get_property = sc96281_supply_get,
+};
+
 static void sc96281_hall_interrupt_work(struct work_struct *work);
 
 static void sc96281_init_detect_work(struct work_struct *work)
@@ -2661,44 +3012,74 @@ static void sc96281_init_detect_work(struct work_struct *work)
 	struct sc96281 *chip = container_of(work, struct sc96281, init_detect_work.work);
 	if (!READ_ONCE(chip->ready)) return;
 	sc96281_hall_interrupt_work(&chip->hall_interrupt_work.work);
-	schedule_delayed_work(&chip->pg_detect_work, 0);
+	queue_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
 	if (!gpio_get_value(chip->irq_gpio))
-		schedule_delayed_work(&chip->interrupt_work, 0);
+		queue_delayed_work(chip->workqueue, &chip->interrupt_work, 0);
+}
+
+/* A pad can assert PG before its RX register bank is ready. Delay the
+ * initial qualification, without publishing power or changing the limits.
+ */
+static int sc96281_native_rx_ready(struct sc96281 *chip)
+{
+	u32 mode;
+	int ret = read_cust(chip, cust_rx.mode, &mode);
+
+	if (!ret && (mode & WORK_MODE_RX) && !(mode & (WORK_MODE_SLEEP | WORK_MODE_TX))) {
+		chip->rx_start_retries = 0;
+		return 0;
+	}
+	if (++chip->rx_start_retries <= 5) {
+		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, msecs_to_jiffies(20));
+		return -EAGAIN;
+	}
+	ret = ret ?: -ETIMEDOUT;
+	sc96281_fod_failure_locked(chip, ret);
+	return ret;
 }
 
 static void sc96281_pg_det_work(struct work_struct *work)
 {
 	struct sc96281 *chip =
 		container_of(work, struct sc96281, pg_detect_work.work);
-	int ret = 0;
+	bool online, changed;
+	int flags;
 
-	if (!READ_ONCE(chip->ready)) return;
-	if (gpio_is_valid(chip->power_good_gpio)) {
-		ret = gpio_get_value(chip->power_good_gpio);
-		if (ret) {
-			if (chip->proc_data.power_good_flag) {
-				mca_log_info("wireless is already attached\n");
-				return;
-			}
-			ret = sc96281_set_fod_params(0, chip);
-			if (ret) {
-				mca_log_err("Myron initial FOD write failed: %d\n", ret);
-				return;
-			}
-			mca_log_info("power_good high, wireless attached\n");
-			chip->proc_data.power_good_flag = true;
-			mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
-					       MCA_EVENT_WIRELESS_CONNECT,
-					       NULL);
-		} else {
-			mca_log_info("power_good low, wireless detached\n");
-			chip->proc_data.power_good_flag = false;
-			mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
-					       MCA_EVENT_WIRELESS_DISCONNECT,
-					       NULL);
-			memset(&chip->proc_data, 0, sizeof(chip->proc_data));
-		}
+	if (!READ_ONCE(chip->ready))
+		return;
+	mutex_lock(&chip->fod_lock);
+	online = !chip->usb_blocked && !chip->rx_disabled && !chip->tx_requested && !chip->fod_fault &&
+		 gpio_get_value_cansleep(chip->power_good_gpio) > 0 &&
+		 !gpio_get_value_cansleep(chip->enable_gpio);
+	if (!online) {
+		chip->rx_start_retries = 0;
+		chip->ldo_off = false;
 	}
+	if (online && chip->psy && !chip->proc_data.power_good_flag &&
+	    (sc96281_native_rx_ready(chip) || sc96281_read_auth_locked(chip, &flags)))
+		online = false;
+	if (online && !chip->fod_valid && sc96281_apply_fod_locked(chip))
+		online = false;
+	changed = online != chip->proc_data.power_good_flag;
+	WRITE_ONCE(chip->proc_data.power_good_flag, online);
+	if (!online) {
+		chip->fod_valid = false;
+		memset(chip->proc_data.uuid, 0, sizeof(chip->proc_data.uuid));
+		chip->proc_data.adapter_type = ADAPTER_NONE;
+		chip->proc_data.wire_adapter = 0;
+		chip->proc_data.vout_setted = 0;
+		WRITE_ONCE(chip->proc_data.parallel_charge, false);
+		WRITE_ONCE(chip->proc_data.is_car_tx, false);
+		WRITE_ONCE(chip->proc_data.fc_flag, 0);
+		WRITE_ONCE(chip->proc_data.tx_speed, 0);
+		WRITE_ONCE(chip->proc_data.ss_voltage, 0);
+	}
+	mutex_unlock(&chip->fod_lock);
+	if (chip->psy && changed)
+		power_supply_changed(chip->psy);
+	if (changed)
+		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
+			online ? MCA_EVENT_WIRELESS_CONNECT : MCA_EVENT_WIRELESS_DISCONNECT, NULL);
 }
 
 static irqreturn_t sc96281_power_good_handler(int irq, void *dev_id)
@@ -2707,9 +3088,25 @@ static irqreturn_t sc96281_power_good_handler(int irq, void *dev_id)
 
 	mca_log_info("power_good detected\n");
 
-	schedule_delayed_work(&chip->pg_detect_work, msecs_to_jiffies(0));
+	if (READ_ONCE(chip->ready))
+		queue_delayed_work(chip->workqueue, &chip->pg_detect_work, msecs_to_jiffies(0));
 
 	return IRQ_HANDLED;
+}
+
+static void sc96281_native_ldo_event(struct sc96281 *chip, u32 irq)
+{
+	u16 iout;
+	bool off;
+
+	if (!(irq & (WP_IRQ_RX_LDO_ON | WP_IRQ_RX_LDO_OFF)))
+		return;
+	guard(mutex)(&chip->fod_lock);
+	off = !!(irq & WP_IRQ_RX_LDO_OFF);
+	/* Latched edges have no ordering. Require measured output if both arrived. */
+	if (off && (irq & WP_IRQ_RX_LDO_ON))
+		off = sc96281_rx_get_iout(chip, &iout) || !iout;
+	chip->ldo_off = off;
 }
 
 static void sc96281_interrupt_work(struct work_struct *work)
@@ -2752,6 +3149,19 @@ static void sc96281_interrupt_work(struct work_struct *work)
 		}
 		ret = sc96281_rx_clr_int(chip, regval);
 		if (ret) goto exit;
+		if (chip->psy)
+			sc96281_native_ldo_event(chip, regval);
+		if (chip->psy && (regval & WP_IRQ_RX_AUTH)) {
+			int flags;
+
+			mutex_lock(&chip->fod_lock);
+			if (chip->proc_data.power_good_flag && !chip->fod_fault &&
+			    !sc96281_read_auth_locked(chip, &flags) && !chip->fod_valid)
+				sc96281_apply_fod_locked(chip);
+			mutex_unlock(&chip->fod_lock);
+		}
+		if (chip->psy && (regval & (WP_IRQ_RX_LDO_ON | WP_IRQ_RX_LDO_OFF | WP_IRQ_RX_AUTH)))
+			power_supply_changed(chip->psy);
 		for (i = 0; i < ARRAY_SIZE(rx_irq_map); i++) {
 			if (!(rx_irq_map[i].irq_regval & regval)) continue;
 			chip->proc_data.int_flag = rx_irq_map[i].irq_flag;
@@ -2766,13 +3176,21 @@ static void sc96281_interrupt_work(struct work_struct *work)
 exit:
 	chip->proc_data.int_flag = 0;
 	mutex_unlock(&chip->wireless_chg_int_lock);
-	mca_log_info("already clear int and unlock mutex\n");
+	/* An uncleared level-low IRQ will not generate a second falling edge. */
+	if (ret && READ_ONCE(chip->ready) && !gpio_get_value_cansleep(chip->irq_gpio) &&
+	    chip->irq_retries < 3) {
+		chip->irq_retries++;
+		mod_delayed_work(chip->workqueue, &chip->interrupt_work, msecs_to_jiffies(20));
+	} else {
+		chip->irq_retries = 0;
+	}
 }
 
 static irqreturn_t sc96281_interrupt_handler(int irq, void *dev_id)
 {
 	struct sc96281 *chip = dev_id;
-	schedule_delayed_work(&chip->interrupt_work, msecs_to_jiffies(0));
+	if (READ_ONCE(chip->ready))
+		queue_delayed_work(chip->workqueue, &chip->interrupt_work, msecs_to_jiffies(0));
 	return IRQ_HANDLED;
 }
 
@@ -2785,14 +3203,19 @@ static void sc96281_hall_interrupt_work(struct work_struct *work)
 	int s = gpio_get_value(chip->hall_int_gpio);
 	int n = gpio_get_value(chip->hall_n_gpio);
 	if (!READ_ONCE(chip->ready)) return;
-	/* Preserve the donor active-low Hall convention for either pole.
-	 * Myron thin/thick calibration must be identical (checked at probe). */
+	/* Cache both poles as a single selection before programming FOD. */
+	mutex_lock(&chip->fod_lock);
+	WRITE_ONCE(chip->fod_case, sc96281_fod_case(n, s));
 	attached = !s || !n;
 	chip->hall_gpio_status = !attached;
 	WRITE_ONCE(chip->magnetic_case_flag, attached);
-	mca_log_info("Myron Hall s=%d n=%d magnetic=%d\n", s, n, attached);
-	if (chip->proc_data.power_good_flag)
-		sc96281_set_fod_params(0, chip);
+	mca_log_info("Hall s=%d n=%d magnetic=%d\n", s, n, attached);
+	if (chip->proc_data.power_good_flag && sc96281_apply_fod_locked(chip)) {
+		mutex_unlock(&chip->fod_lock);
+		mod_delayed_work(chip->workqueue, &chip->pg_detect_work, 0);
+		return;
+	}
+	mutex_unlock(&chip->fod_lock);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 		MCA_EVENT_WIRELESS_MAGNETIC_CASE_INT, attached);
 	event_data.event_len = scnprintf(event, sizeof(event), "POWER_SUPPLY_WLS_HALL=%d", attached);
@@ -2806,12 +3229,22 @@ static irqreturn_t sc96281_hall_interrupt_handler(int irq, void *dev_id)
 
 	mca_log_info("hall_int detected\n");
 
-	schedule_delayed_work(&chip->hall_interrupt_work, msecs_to_jiffies(0));
+	if (READ_ONCE(chip->ready))
+		queue_delayed_work(chip->workqueue, &chip->hall_interrupt_work, msecs_to_jiffies(0));
 
 	return IRQ_HANDLED;
 }
 
 #include "inc/sc96281_myron_dt.h"
+
+static void sc96281_sleep_rx(void *data)
+{
+	struct sc96281 *chip = data;
+	int ret = sc96281_drive_rx(chip, false);
+
+	if (ret)
+		dev_err(chip->dev, "failed to sleep receiver on release: %d\n", ret);
+}
 
 static int sc96281_parse_dt(struct sc96281 *chip)
 {
@@ -2825,8 +3258,16 @@ static int sc96281_parse_dt(struct sc96281 *chip)
 	if (ret || chip->rx_role != WIRELESS_ROLE_MASTER) return -EINVAL;
 	ret = of_property_read_u32(node, "support-hall", &chip->support_hall);
 	if (ret || chip->support_hall != 1) return -EINVAL;
-	fod = of_find_node_by_name(NULL, "mca_sc96281_fod_data");
-	if (!fod) return -ENODEV;
+	if (of_property_present(node, "mca,fod-data"))
+		fod = of_parse_phandle(node, "mca,fod-data", 0);
+	else
+		fod = of_find_node_by_name(NULL, "mca_sc96281_fod_data");
+	if (!fod)
+		return -ENODEV;
+	if (!of_device_is_compatible(fod, "mca_sc96281_fod_data")) {
+		of_node_put(fod);
+		return -EINVAL;
+	}
 	ret = sc96281_myron_parse_table(fod, "fod_params", chip->fod_params,
 			ARRAY_SIZE(chip->fod_params));
 	if (ret > 0) {
@@ -2836,7 +3277,9 @@ static int sc96281_parse_dt(struct sc96281 *chip)
 	}
 	if (ret > 0)
 		ret = sc96281_myron_parse_table(fod, "fod_params_2_1",
-				&chip->fod_params_2_1, 1);
+				chip->fod_params_2_1, ARRAY_SIZE(chip->fod_params_2_1));
+	if (ret > 0)
+		chip->fod_params_2_1_size = ret;
 	of_node_put(fod);
 	if (ret < 0) return ret;
 	chip->sc96281_pinctrl = devm_pinctrl_get_select_default(chip->dev);
@@ -2844,8 +3287,12 @@ static int sc96281_parse_dt(struct sc96281 *chip)
 	chip->enable_gpio = of_get_named_gpio(node, "sleep-rx-gpio", 0);
 	if (chip->enable_gpio < 0) return chip->enable_gpio;
 	ret = devm_gpio_request_one(chip->dev, chip->enable_gpio,
-			GPIOF_OUT_INIT_LOW, "sc96281-enable");
-	if (ret) return ret;
+			chip->usb_blocked ? GPIOF_OUT_INIT_HIGH : GPIOF_OUT_INIT_LOW, "sc96281-enable");
+	if (ret)
+		return ret;
+	ret = devm_add_action_or_reset(chip->dev, sc96281_sleep_rx, chip);
+	if (ret)
+		return ret;
 	chip->irq_gpio = of_get_named_gpio(node, "rx-int", 0);
 	chip->power_good_gpio = of_get_named_gpio(node, "pwr-det-int", 0);
 	chip->hall_int_gpio = of_get_named_gpio(node, "hall-s-int", 0);
@@ -2868,10 +3315,12 @@ static void sc96281_cancel_works(void *data)
 {
 	struct sc96281 *chip = data;
 
+	cancel_delayed_work_sync(&chip->usb_work);
 	cancel_delayed_work_sync(&chip->hall_interrupt_work);
 	cancel_delayed_work_sync(&chip->init_detect_work);
 	cancel_delayed_work_sync(&chip->pg_detect_work);
 	cancel_delayed_work_sync(&chip->interrupt_work);
+	destroy_workqueue(chip->workqueue);
 }
 
 static void sc96281_destroy_mutexes(void *data)
@@ -2881,6 +3330,8 @@ static void sc96281_destroy_mutexes(void *data)
 	mutex_destroy(&chip->i2c_rw_lock);
 	mutex_destroy(&chip->data_transfer_lock);
 	mutex_destroy(&chip->wireless_chg_int_lock);
+	mutex_destroy(&chip->fod_lock);
+	mutex_destroy(&chip->stop_lock);
 }
 
 static void sc96281_disable_wakeup(void *data)
@@ -2947,22 +3398,48 @@ static int sc96281_irq_init(struct sc96281 *chip)
 		"sc96281_hall_n_int_irq");
 }
 
-static int sc96281_shutdown_cb(struct notifier_block *nb, unsigned long code,
-			       void *unused)
+static void sc96281_stop(void *data)
 {
-	struct sc96281 *bcdev =
-		container_of(nb, struct sc96281, shutdown_notifier);
+	struct sc96281 *chip = data;
+	int ret;
 
-	if (code == SYS_POWER_OFF || code == SYS_RESTART) {
-		mca_log_info("start adsp shutdown\n");
-		if (bcdev->proc_data.power_good_flag) {
-			sc96281_set_enable_mode(false, bcdev);
-			msleep(150);
-			//TODO:set wls_iin = 0
-			sc96281_set_enable_mode(true, bcdev);
-		}
+	guard(mutex)(&chip->stop_lock);
+	if (READ_ONCE(chip->ready)) {
+		WRITE_ONCE(chip->ready, false);
+		platform_class_wireless_unregister_ops(chip->rx_role, chip, &sc96281_wls_ops);
+		disable_delayed_work_sync(&chip->usb_work);
+		disable_delayed_work_sync(&chip->init_detect_work);
+		disable_delayed_work_sync(&chip->hall_interrupt_work);
+		disable_delayed_work_sync(&chip->pg_detect_work);
+		disable_delayed_work_sync(&chip->interrupt_work);
 	}
+	mutex_lock(&chip->fod_lock);
+	if (chip->tx_requested) {
+		ret = sc96281_tx_enable(chip, false);
+		if (ret)
+			dev_err(chip->dev, "TX stop failed: %d\n", ret);
+		else
+			chip->tx_requested = false;
+	}
+	ret = sc96281_drive_rx(chip, false);
+	if (ret)
+		dev_err(chip->dev, "RX sleep failed: %d\n", ret);
+	chip->fod_valid = false;
+	if (chip->proc_data.power_good_flag) {
+		WRITE_ONCE(chip->proc_data.power_good_flag, false);
+		mutex_unlock(&chip->fod_lock);
+		if (chip->psy)
+			power_supply_changed(chip->psy);
+		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT, MCA_EVENT_WIRELESS_DISCONNECT, NULL);
+	} else {
+		mutex_unlock(&chip->fod_lock);
+	}
+}
 
+static int sc96281_shutdown_cb(struct notifier_block *nb, unsigned long code, void *unused)
+{
+	if (code == SYS_POWER_OFF || code == SYS_RESTART || code == SYS_HALT)
+		sc96281_stop(container_of(nb, struct sc96281, shutdown_notifier));
 	return NOTIFY_DONE;
 }
 
@@ -3007,6 +3484,8 @@ static int sc96281_charger_probe(struct i2c_client *client,
 
 	mutex_init(&chip->i2c_rw_lock);
 	mutex_init(&chip->data_transfer_lock);
+	mutex_init(&chip->fod_lock);
+	mutex_init(&chip->stop_lock);
 	mutex_init(&chip->wireless_chg_int_lock);
 	ret = devm_add_action_or_reset(chip->dev, sc96281_destroy_mutexes,
 					chip);
@@ -3015,17 +3494,22 @@ static int sc96281_charger_probe(struct i2c_client *client,
 
 	//sc96281_create_device_node(&(client->dev));
 
+	chip->usb_blocked = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && !nezha_has_business_charger();
 	ret = sc96281_parse_dt(chip);
 	if (ret)
 		return ret;
 
+	INIT_DELAYED_WORK(&chip->usb_work, sc96281_usb_work);
 	INIT_DELAYED_WORK(&chip->interrupt_work, sc96281_interrupt_work);
 	INIT_DELAYED_WORK(&chip->pg_detect_work, sc96281_pg_det_work);
 	INIT_DELAYED_WORK(&chip->init_detect_work, sc96281_init_detect_work);
 	INIT_DELAYED_WORK(&chip->hall_interrupt_work,
 			  sc96281_hall_interrupt_work);
 
-	/* Register this before IRQ resources, so they stop before work is drained. */
+	chip->workqueue = alloc_ordered_workqueue("sc96281-%s", 0, dev_name(chip->dev));
+	if (!chip->workqueue)
+		return -ENOMEM;
+	/* IRQ resources unwind before the ordered device workqueue. */
 	ret = devm_add_action_or_reset(chip->dev, sc96281_cancel_works, chip);
 	if (ret)
 		return ret;
@@ -3035,6 +3519,37 @@ static int sc96281_charger_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 
+	if (chip->usb_blocked) {
+		static char *consumers[] = { "battery" };
+		struct power_supply_config cfg = {
+			.drv_data = chip,
+			.of_node = chip->dev->of_node,
+			.supplied_to = consumers,
+			.num_supplicants = ARRAY_SIZE(consumers),
+		};
+
+		chip->psy = devm_nezha_register_source(chip->dev, &sc96281_supply_desc, &cfg);
+		if (IS_ERR(chip->psy))
+			return dev_err_probe(chip->dev, PTR_ERR(chip->psy), "register wireless supply\n");
+		chip->usb_nb.notifier_call = sc96281_usb_changed;
+		ret = power_supply_reg_notifier(&chip->usb_nb);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(chip->dev, sc96281_unregister_usb, chip);
+		if (ret)
+			return ret;
+	}
+	WRITE_ONCE(chip->fod_case, sc96281_fod_case(
+		gpio_get_value(chip->hall_n_gpio), gpio_get_value(chip->hall_int_gpio)));
+	WRITE_ONCE(chip->magnetic_case_flag, !!chip->fod_case);
+	chip->hall_gpio_status = !chip->magnetic_case_flag;
+	ret = platform_class_wireless_register_ops(chip->rx_role, chip, &sc96281_wls_ops);
+	if (ret)
+		return ret;
+	WRITE_ONCE(chip->ready, true);
+	ret = devm_add_action_or_reset(chip->dev, sc96281_stop, chip);
+	if (ret)
+		return ret;
 	chip->shutdown_notifier.notifier_call = sc96281_shutdown_cb;
 	chip->shutdown_notifier.priority = 255;
 	ret = register_reboot_notifier(&chip->shutdown_notifier);
@@ -3045,36 +3560,23 @@ static int sc96281_charger_probe(struct i2c_client *client,
 	if (ret)
 		return ret;
 
-	ret = platform_class_wireless_register_ops(chip->rx_role, chip,
-						   &sc96281_wls_ops);
-	if (ret) {
-		mca_log_err("register ops fail\n");
-		goto err_dev;
-	}
-
-	WRITE_ONCE(chip->ready, true);
-	schedule_delayed_work(&chip->init_detect_work, msecs_to_jiffies(1000));
-	if (chip->support_hall)
-		schedule_delayed_work(&chip->hall_interrupt_work,
-				      msecs_to_jiffies(1200));
+	if (chip->psy)
+		queue_delayed_work(chip->workqueue, &chip->usb_work, 0);
+	queue_delayed_work(chip->workqueue, &chip->init_detect_work, 0);
 
 	mca_log_err("sc96281 probe success!\n");
 	return ret;
 
-err_dev:
-	mca_log_err("sc96281 probe failed!\n");
-	return ret;
 }
 
 static void sc96281_charger_remove(struct i2c_client *client)
 {
-	/* Managed actions release the notifier, IRQs, work and owned GPIO. */
+	sc96281_stop(i2c_get_clientdata(client));
 }
 
 static void sc96281_charger_shutdown(struct i2c_client *client)
 {
-	//struct sc96281 *sc = i2c_get_clientdata(client);
-	return;
+	sc96281_stop(i2c_get_clientdata(client));
 }
 
 static struct of_device_id sc96281_charger_match_table[] = {
@@ -3104,12 +3606,7 @@ static struct i2c_driver sc96281_wireless_charger_driver = {
     .id_table	= sc96281_id,
 };
 
-static int __init sc96281_myron_init(void)
-{
-	return i2c_add_driver(&sc96281_wireless_charger_driver);
-}
-module_init(sc96281_myron_init);
-/* No module_exit: MCA retains callbacks and has no synchronized unregister API. */
+module_i2c_driver(sc96281_wireless_charger_driver);
 
 MODULE_DESCRIPTION("SC SC96281 Wireless Charge Driver");
 MODULE_AUTHOR("tianye9@xiaomi.com");

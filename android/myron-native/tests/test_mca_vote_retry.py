@@ -9,7 +9,7 @@ import tempfile
 
 
 def function(text, name):
-    m = re.search(r'^(?:static\s+)?(?:int|void|char\s*\*)\s*'+name+r'\s*\(', text, re.M)
+    m = re.search(r'^(?:static\s+)?(?:bool|int|void|char\s*\*)\s*'+name+r'\s*\(', text, re.M)
     if not m:
         raise ValueError(name)
     i = text.index('{', m.end())
@@ -54,7 +54,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held);m->held=0; }
     for name in ['client_vote', 'mca_votable']:
         code += re.search(r'struct '+name+r'\s*\{.*?\n\};', s, re.S)[0]+'\n'
     code += re.search(r'enum mca_votable_type\s*\{.*?\};', h, re.S)[0]+'\n'
-    for name in ['mca_lock_votable','mca_unlock_votable','mca_get_client_id',
+    for name in ['mca_votable_unavailable','mca_lock_votable','mca_unlock_votable','mca_get_client_id',
                  'mca_get_client_str','mca_vote_min','mca_vote_max','mca_vote_or',
                  'mca_vote_and','mca_get_effective_result_locked','mca_vote','mca_rerun_election']:
         code += function(s, name)+'\n'
@@ -104,6 +104,10 @@ int main(void) {
  cb_ret=0;assert(!mca_vote(&v,"a",true,900) && calls==3 && v.voted_on);finish(&v);
  init(&v,MCA_VOTE_MIN);cb_ret=1;assert(mca_vote(&v,"a",true,900)==1 && v.voted_on);
  assert(!mca_vote(&v,"a",true,900) && calls==1);finish(&v);
+ init(&v,MCA_VOTE_MIN);v.owned=true;cb_ret=1;
+ assert(mca_vote(&v,"a",true,900)==1 && !v.voted_on);
+ cb_ret=0;assert(!mca_vote(&v,"a",true,900) && calls==2 && v.voted_on);
+ cb_ret=1;assert(mca_rerun_election(&v)==1 && !v.voted_on);finish(&v);
  for(int kind=0;kind<3;kind++) {
   init(&v,MCA_VOTE_MIN);
   if(kind==0)v.callback=NULL;if(kind==1)v.force_active=true;if(kind==2)v.override_result=500;

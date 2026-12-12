@@ -58,6 +58,8 @@ enum mca_wireless_thermal_mode_ele {
 	THERMAL_MODE_WIRELESS_AUTHEN_80W,
 	THERMAL_MODE_WIRELESS_AUTHEN_VOICE_BOX,
 	THERMAL_MODE_WIRELESS_AUTHEN_MAGNET_30W,
+	THERMAL_MODE_WIRELESS_LEGACY_MAX,
+	THERMAL_MODE_WIRELESS_XIAOMI_CAR = THERMAL_MODE_WIRELESS_LEGACY_MAX,
 	THERMAL_MODE_WIRELESS_MAX,
 };
 
@@ -85,6 +87,7 @@ struct mca_wireless_thermal_data {
 	int wireless_authen_80w;
 	int wireless_authen_voice_box;
 	int wireless_authen_magnet_30w;
+	int wireless_xiaomi_car;
 };
 
 struct mca_thermal_ctrl_info {
@@ -120,10 +123,17 @@ struct mca_sic_data sic_init_list[POWER_MAX_LIST] = {
 #define BATT_CELL_SELECT_MAX 3
 
 struct mca_thermal_info {
+	bool stopping;
+	bool wired_clear_pending, wireless_clear_pending;
+	bool sic_power_pending;
+	bool strategy_registered, smartchg_registered, sysfs_created, log_registered;
+	int wireless_thermal_removed, wired_thermal_removed;
+	int wired_flip_thermal_removed, wireless_flip_thermal_removed;
 	struct device *dev;
 	struct thermal_cooling_device *tcd;
 	struct delayed_work init_voter_work;
 	int support_wireless;
+	bool wireless_car_column;
 	int wireless_phone_level;
 	struct mca_thermal_data wired_thermal_data[MAX_THERMAL_LEVEL];
 	struct mca_wireless_thermal_data

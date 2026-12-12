@@ -10,9 +10,11 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/unaligned.h>
 
 #include <linux/power/bq27xxx_battery.h>
+#include "mca/include/mca/common/mca_nezha_psy.h"
 
 static DEFINE_IDA(battery_id);
 
@@ -62,6 +64,9 @@ static int bq27xxx_battery_i2c_read(struct bq27xxx_device_info *di, u8 reg,
 	if (ret < 0)
 		return ret;
 
+	if (ret != ARRAY_SIZE(msg))
+		return -EIO;
+
 	if (!single)
 		ret = get_unaligned_le16(data);
 	else
@@ -98,7 +103,7 @@ static int bq27xxx_battery_i2c_write(struct bq27xxx_device_info *di, u8 reg,
 	if (ret < 0)
 		return ret;
 	if (ret != 1)
-		return -EINVAL;
+		return -EIO;
 	return 0;
 }
 
@@ -111,11 +116,26 @@ static int bq27xxx_battery_i2c_bulk_read(struct bq27xxx_device_info *di, u8 reg,
 	if (!client->adapter)
 		return -ENODEV;
 
+	/* The BQ27Z561 MAC response is 36 bytes including checksum and
+	 * length. Read it in one transfer on raw I2C-capable controllers.
+	 */
+	if (len > I2C_SMBUS_BLOCK_MAX) {
+		struct i2c_msg msgs[] = {
+			{ .addr = client->addr, .len = 1, .buf = &reg },
+			{ .addr = client->addr, .flags = I2C_M_RD, .len = len, .buf = data },
+		};
+
+		if (len > U16_MAX || !i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+			return -EOPNOTSUPP;
+		ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+		return ret == ARRAY_SIZE(msgs) ? 0 : (ret < 0 ? ret : -EIO);
+	}
+
 	ret = i2c_smbus_read_i2c_block_data(client, reg, len, data);
 	if (ret < 0)
 		return ret;
 	if (ret != len)
-		return -EINVAL;
+		return -EIO;
 	return 0;
 }
 
@@ -124,12 +144,14 @@ static int bq27xxx_battery_i2c_bulk_write(struct bq27xxx_device_info *di,
 {
 	struct i2c_client *client = to_i2c_client(di->dev);
 	struct i2c_msg msg;
-	u8 buf[33];
+	u8 buf[1 + 2 + BQ27Z561_DIGEST_SIZE + 2];
 	int ret;
 
 	if (!client->adapter)
 		return -ENODEV;
 
+	if (len < 0 || len > sizeof(buf) - 1)
+		return -EMSGSIZE;
 	buf[0] = reg;
 	memcpy(&buf[1], data, len);
 
@@ -142,7 +164,7 @@ static int bq27xxx_battery_i2c_bulk_write(struct bq27xxx_device_info *di,
 	if (ret < 0)
 		return ret;
 	if (ret != 1)
-		return -EINVAL;
+		return -EIO;
 	return 0;
 }
 
@@ -158,7 +180,7 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
 	struct bq27xxx_device_info *di;
 	int ret;
-	char *name;
+	const char *name;
 	long num;
 
 	/* Get new ID for the new battery device */
@@ -171,9 +193,17 @@ static int bq27xxx_battery_i2c_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld", id->name, num);
-	if (!name)
-		return -ENOMEM;
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) && id->driver_data == BQ27Z561 &&
+	    device_property_read_bool(&client->dev, "xiaomi,report-cell-manufacturer") &&
+	    nezha_business_owns_battery()) {
+		/* The MCA gauge bridge follows the phandle under either policy. */
+		name = "bms";
+	} else if (device_property_read_string(&client->dev, "label", &name)) {
+		name = devm_kasprintf(&client->dev, GFP_KERNEL, "%s-%ld",
+				      id->name, num);
+		if (!name)
+			return -ENOMEM;
+	}
 
 	di = devm_kzalloc(&client->dev, sizeof(*di), GFP_KERNEL);
 	if (!di)

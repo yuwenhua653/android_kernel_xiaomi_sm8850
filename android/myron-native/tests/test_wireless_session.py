@@ -36,8 +36,13 @@ static void free_node(void *p) { if(p) allocations--; free(p); }
 #define kfree(p) free_node(p)
 #define __ffs(n) __builtin_ctzl(n)
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
-#define wake_up(p) (++*(p))
-#define wake_up_interruptible(p) wake_up(p)
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+struct work_struct { int scheduled; };
+struct delayed_work { struct work_struct work; };
+static void schedule_delayed_work(struct delayed_work *w,int delay) {
+    assert(!delay); w->work.scheduled++;
+}
 struct list_head { struct list_head *next,*prev; };
 static void list_add(struct list_head *n, struct list_head *h) {
     n->next=h->next; n->prev=h; h->next->prev=n; h->next=n;
@@ -59,8 +64,10 @@ struct trans_data_lis_node { struct list_head lnode; TRANS_DATA_FLAG data_flag; 
 struct strategy_wireless_irq_node { struct list_head node; int int_mask; };
 struct strategy_wireless_dev {
     struct list_head header, irq_header;
-    int irq_list_lock, irq_wait_que, head_cnt, mutex_lock_sts;
-    int online, session_lock, list_lock, wait_que, irq_node_cnt, wl_irq_running;
+    int irq_list_lock, head_cnt, mutex_lock_sts;
+    int online, session_lock, list_lock, irq_node_cnt, wl_irq_running;
+    bool ready, stopping;
+    struct delayed_work trans_data_work, process_irq_work;
     struct { int int_flag; } proc_data;
 };
 static int icl, events[16], count, connects, disconnects, tx_count;
@@ -84,11 +91,12 @@ static void strategy_wireless_chg_handler(struct strategy_wireless_dev *s) {
                  'strategy_wireless_process_trans',
                  'strategy_wireless_process_online_change',
                  'strategy_wireless_split_irq_index',
-                 'strategy_wireless_process_irq'):
+                 'strategy_wireless_process_irq',
+                 'strategy_wireless_process_irq_work'):
         code += function(source, name) + '\n'
     code += r'''
 static void init(struct strategy_wireless_dev *s) {
-    *s=(struct strategy_wireless_dev){.wl_irq_running=1};
+    *s=(struct strategy_wireless_dev){.wl_irq_running=1,.ready=true};
     s->header.next=s->header.prev=&s->header;
     s->irq_header.next=s->irq_header.prev=&s->irq_header;
     icl=-1; count=connects=disconnects=tx_count=0; assert(!allocations);
@@ -119,10 +127,11 @@ int main(void) {
     /* LDO_ON before delayed CONNECT: keep it queued until zero-ICL init finishes. */
     init(&s);
     strategy_wireless_split_irq_index(&s,1<<1);
-    assert(!strategy_wireless_process_irq(&s));
+    assert(s.process_irq_work.work.scheduled==1);
+    strategy_wireless_process_irq_work(&s.process_irq_work.work);
     assert(count==0 && s.irq_node_cnt==1 && icl==-1);
     strategy_wireless_process_online_change(1,&s);
-    assert(icl==0 && s.irq_wait_que>=2);
+    assert(icl==0 && s.process_irq_work.work.scheduled>=2);
     strategy_wireless_process_irq(&s);
     assert(icl==750 && count==1 && connects==1); idle(&s);
     strategy_wireless_process_online_change(1,&s);
@@ -155,10 +164,13 @@ int main(void) {
     strategy_wireless_process_online_change(1,&s);
     strategy_wireless_process_irq(&s);
     assert(count==1 && icl==750); idle(&s);
-    /* Stopping the worker while offline must still satisfy wait_event. */
+    /* The one-shot worker must not process events after shutdown. */
     strategy_wireless_process_online_change(0,&s);
-    s.wl_irq_running=0;
-    assert(strategy_wireless_process_irq(&s)); idle(&s);
+    s.stopping=true; s.wl_irq_running=0;
+    strategy_wireless_split_irq_index(&s,1<<1);
+    strategy_wireless_add_trans_task_to_queue(&s,5,1234);
+    strategy_wireless_process_irq_work(&s.process_irq_work.work);
+    assert(count==1 && !tx_count); idle(&s);
     puts("PASS: RX/TX queue isolation, early/late RX, initialization, duplicate CONNECT, FIFO, disconnect, reconnect, stop");
 }
 '''

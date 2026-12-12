@@ -369,6 +369,7 @@ typedef struct fod_params_t {
 	int uuid;
 	fod_type_t params[DEFAULT_FOD_PARAM_LEN];
 	fod_type_t params_mag[DEFAULT_FOD_PARAM_LEN];
+	fod_type_t params_mag_thick[DEFAULT_FOD_PARAM_LEN];
 } fod_params_t;
 
 typedef struct fw_params_t {
@@ -730,6 +731,7 @@ struct sc96281_chg_proc_data {
 	uint8_t fc_flag;
 	int tx_speed;
 	uint16_t adapter_type;
+	u8 wire_adapter;
 	uint8_t uuid[4];
 	uint8_t epp_tx_id_h;
 	uint8_t epp_tx_id_l;
@@ -759,7 +761,23 @@ struct sc96281 {
 	int hall_int_irq;
 	int hall_n_gpio;
 	int hall_n_irq;
+	struct power_supply *psy;
 	bool ready;
+	bool fod_valid;
+	bool fod_fault;
+	bool tx_requested;
+	bool usb_blocked;
+	bool rx_disabled;
+	bool usb_settling;
+	unsigned long usb_release_at;
+	bool ldo_off;
+	unsigned int usb_retries;
+	unsigned int rx_start_retries;
+	struct notifier_block usb_nb;
+	struct delayed_work usb_work;
+	unsigned int irq_retries;
+	struct mutex stop_lock;
+	struct workqueue_struct *workqueue;
 	//pinctrl
 	struct pinctrl *sc96281_pinctrl;
 	struct pinctrl_state *pinctrl_stat;
@@ -789,7 +807,9 @@ struct sc96281 {
 	// fod & debug_fod
 	fod_params_t fod_params[FOD_PARA_MAX_GROUP];
 	fod_params_t fod_params_default;
-	fod_params_t fod_params_2_1;
+	fod_params_t fod_params_2_1[FOD_PARA_MAX_GROUP];
+	int fod_params_2_1_size;
+	u8 fod_case;
 	uint8_t wls_debug_one_fod_index;
 	int wls_debug_set_fod_type;
 	fod_type_t wls_debug_one_fod_param;
@@ -798,6 +818,7 @@ struct sc96281 {
 	//lock
 	struct mutex i2c_rw_lock;
 	struct mutex data_transfer_lock;
+	struct mutex fod_lock;
 	struct mutex wireless_chg_int_lock;
 	//notifier
 	struct notifier_block shutdown_notifier;

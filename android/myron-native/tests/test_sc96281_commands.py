@@ -44,6 +44,11 @@ def main():
 #define mca_log_info(...) ((void)0)
 #define mutex_lock(p) (++*(p))
 #define mutex_unlock(p) (--*(p))
+static int *mock_lock(int *lock) { assert(!*lock); ++*lock; return lock; }
+static void mock_unlock(int **lock) { assert(**lock==1); --**lock; }
+#define guard(type) __attribute__((cleanup(mock_unlock))) int *held = mock_lock
+#define READ_ONCE(x) (x)
+#define clamp(x,l,h) ((x)<(l)?(l):((x)>(h)?(h):(x)))
 #define msleep(n) ((void)(n))
 #define ABS(n) ((n) < 0 ? -(n) : (n))
 #define ABS_CEP_VALUE 3
@@ -55,7 +60,8 @@ typedef struct { uint8_t header, msg[7]; } ask_pkt_t;
 typedef ask_pkt_t fsk_pkt_t;
 struct sc96281 {
  struct { bool power_good_flag, parallel_charge; int vout_setted; } proc_data;
- int data_transfer_lock;
+ bool ready, fod_valid;
+ int data_transfer_lock, fod_lock;
 };
 enum { AP_CMD_RX_VOUT_CHANGE=1, AP_CMD_MAX_I_CHANGE, AP_CMD_OVP_CHANGE,
  AP_CMD_OCP_CHANGE, AP_CMD_OTP_CHANGE, AP_CMD_RX_SEND_EPT,
@@ -93,12 +99,18 @@ static int sc96281_rx_get_ce_value(struct sc96281 *sc, int8_t *cep) {
  sc.proc_data.power_good_flag=true;
  sc.proc_data.parallel_charge=true;
  sc.proc_data.vout_setted=5000;
- writes=commands=0; cep_result=-EIO; cep_value=0;
+ writes=commands=0;
+ assert(sc96281_set_vout(9000,&sc)==-ENOTCONN && !sc.fod_lock); cases++;
+ sc.ready=true;
+ assert(sc96281_set_vout(9000,&sc)==-EAGAIN && !sc.fod_lock); cases++;
+ assert(!writes && !commands && sc.proc_data.vout_setted==5000);
+ sc.fod_valid=true;
+ cep_result=-EIO; cep_value=0;
  assert(sc96281_set_vout(9000, &sc)==-EIO);
  assert(!writes && !commands && sc.proc_data.vout_setted==5000);
  assert(sc.data_transfer_lock==0); cases++;
  cep_result=0; cep_value=8;
- assert(sc96281_set_vout(9000, &sc)==0 && !writes && !commands);
+ assert(sc96281_set_vout(9000, &sc)==-EAGAIN && !writes && !commands);
  assert(sc.proc_data.vout_setted==5000 && sc.data_transfer_lock==0); cases++;
  cep_value=0; write_result=-EIO;
  assert(sc96281_set_vout(9000, &sc)==-EIO);
@@ -109,6 +121,10 @@ static int sc96281_rx_get_ce_value(struct sc96281 *sc, int8_t *cep) {
  cmd_result=0;
  assert(sc96281_set_vout(9000, &sc)==0);
  assert(sc.proc_data.vout_setted==9000 && sc.data_transfer_lock==0); cases++;
+ assert(!sc.fod_lock);
+ assert(sc96281_set_vout(35000,&sc)==0 && sc.proc_data.vout_setted==VOUT_SET_MAX_MV); cases++;
+ assert(sc96281_set_vout(100,&sc)==0 && sc.proc_data.vout_setted==VOUT_SET_DEFAULT_MV); cases++;
+ assert(!sc.data_transfer_lock && !sc.fod_lock);
  printf("PASS: %d production command cases; payload errors; trigger errors; CEP; cached voltage\n", cases);
 }
 '''

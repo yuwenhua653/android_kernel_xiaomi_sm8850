@@ -27,7 +27,8 @@ a = p.parse_args()
 base = a.kernel_root / 'drivers/power/supply/mca/mca_strategy/strategy_charger'
 s = (a.source or base / 'mca_charger_thermal.c').read_text()
 header = (base / 'inc/mca_charger_thermal.h').read_text()
-names = ['mca_wireless_charger_thermal_handle_limit',
+names = ['mca_thermal_record_error', 'mca_thermal_retry',
+         'mca_wireless_charger_thermal_handle_limit',
          'mca_charger_thermal_flip_handle_limit',
          'mca_wireless_charger_thermal_flip_handle_limit',
          'mca_charger_thermal_handle_limit',
@@ -45,6 +46,8 @@ code = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#define READ_ONCE(x) (x)
+#define msecs_to_jiffies(ms) (ms)
 #define min(a,b) ((a)<(b)?(a):(b))
 #define mca_log_info(...) ((void)0)
 #define mca_log_err(...) ((void)0)
@@ -57,8 +60,6 @@ code = r'''
 #define XM_CHARGER_TYPE_PD_VERIFY 13
 #define MCA_CHARGER_THERMAL_SYSFS_ATTRS_SIZE 8
 #define FG_IC_MASTER 0
-typedef uint64_t u64;
-struct timespec64 { long long tv_sec; };
 struct delayed_work { int unused; };
 struct device { void *data; };
 struct thermal_cooling_device { void *devdata; };
@@ -69,16 +70,18 @@ static struct mca_sysfs_attr_info attribute;
 static struct mca_sysfs_attr_info mca_charger_thermal_sysfs_field_tbl[8];
 static int votes,events;
 static void *dev_get_drvdata(struct device *d) { return d->data; }
-static void ktime_get_boottime_ts64(struct timespec64 *ts) { ts->tv_sec=100; }
-static int mca_qcom_smem_is_zero_speed(void) { return 0; }
+static int schedule_delayed_work(struct delayed_work *w, int ms) {
+ /* Valid votes and invalid requests must never schedule a retry. */
+ assert(0 && "unexpected retry"); return 0;
+}
 static int mca_strategy_func_process(int s,int e,int v) { events++;return 0; }
 static int mca_vote(struct mca_votable *v,const char *name,bool en,int val) {
  assert(v); v->value=val;v->enabled=en;votes++;return 0;
 }
-static void mca_rerun_election(struct mca_votable *v) { assert(v); }
+static int mca_rerun_election(struct mca_votable *v) { assert(v); return 0; }
 static struct mca_sysfs_attr_info *mca_sysfs_lookup_attr(const char *n,void *t,int size) { return &attribute; }
-static void platform_fg_ops_get_batt_cell_info(int ic,const char **name) { *name="test"; }
-/* Model Linux decimal kstrtoint: bounded conversion, at most one trailing LF. */
+static int platform_fg_ops_get_batt_cell_info(int ic,const char **name) { *name="test";return 0; }
+/* Model Linux kstrtoint: bounded conversion, at most one trailing LF. */
 static int kstrtoint(const char *s,unsigned base,int *v) {
  char *end;long n;
  if(!*s || *s==' ' || *s=='\t' || *s=='\n') return -EINVAL;
@@ -91,7 +94,6 @@ static int kstrtoint(const char *s,unsigned base,int *v) {
 }
 ''' + header + r'''
 static struct mca_thermal_info info;
-static struct mca_thermal_info *g_wlscharger_thermal_info=&info;
 static void mca_charger_thermal_update_chg_curr(struct mca_thermal_info *p) { }
 ''' + '\n'.join(function(s, n) for n in names) + r'''
 static struct mca_votable wired[THERMAL_MODE_MAX],wireless[THERMAL_MODE_WIRELESS_MAX],flip;
@@ -101,6 +103,7 @@ static struct thermal_cooling_device cdev={&info};
 static int cases;
 static void reset(int max) {
  memset(&info,0,sizeof(info));memset(wired,0,sizeof(wired));memset(wireless,0,sizeof(wireless));
+ info.support_wireless=1;info.wireless_car_column=true;
  info.dev=&dev;info.batt_cell_name="test";info.online=info.wls_online=1;
  info.wired_ctrl_info.voter_ok=info.wireless_ctrl_info.voter_ok=1;
  info.wired_ctrl_info.max_level=info.wireless_ctrl_info.max_level=max;
@@ -140,11 +143,23 @@ static void test_sysfs(void) {
   }
  }
 }
+/* Even a stale DT maximum cannot authorize writing past either table. */
+static void test_absolute_limits(void) {
+ const int attrs[]={MCA_THERMAL_WIRED_CTRL_LIMIT,MCA_THERMAL_WIRELESS_CTRL_LIMIT,MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT};
+ for(int mode=0;mode<2;mode++)for(unsigned a=0;a<3;a++) {
+  reset(MAX_THERMAL_LEVEL+1);info.support_base_flip=mode;
+  attribute.sysfs_attr_name=attrs[a];info.smartchg_data.wls_super_sts=(a==2);
+  struct mca_thermal_info before=info;
+  char buf[32];snprintf(buf,sizeof(buf),"%d",MAX_THERMAL_LEVEL+1-mode);
+  assert(mca_charger_thermal_sysfs_store(&dev,&attr,buf,strlen(buf))==-EINVAL);
+  assert(!memcmp(&before,&info,sizeof(info)) && votes==0 && events==0);cases++;
+ }
+}
 static void test_cooling(void) {
- for(int max=0;max<=MAX_THERMAL_LEVEL;max++)for(int mode=0;mode<2;mode++) {
+ for(int max=0;max<=MAX_THERMAL_LEVEL+1;max++)for(int mode=0;mode<2;mode++) {
   reset(max);info.support_base_flip=mode;unsigned long limit,cur;
   assert(mca_charger_thermal_get_max_level(&cdev,&limit)==0);
-  assert(limit==(unsigned long)(mode && max==16?15:max));cases++;
+  assert(limit==(unsigned long)min(max,MAX_THERMAL_LEVEL-mode));cases++;
   for(unsigned long v=0;v<=limit;v++) {
    assert(mca_charger_thermal_set_cur_level(&cdev,v)==0);
    assert(mca_charger_thermal_get_cur_level(&cdev,&cur)==0 && cur==v);
@@ -160,33 +175,39 @@ static void test_cooling(void) {
 }
 static void test_consumer_bounds(void) {
  const int bad[]={-1,INT_MIN,17,INT_MAX};
+ for(int max=MAX_THERMAL_LEVEL;max<=MAX_THERMAL_LEVEL+1;max++)
  for(unsigned b=0;b<4;b++)for(int quick=0;quick<2;quick++) {
-  reset(16);info.smartchg_data.wls_super_sts=quick;
+  reset(max);info.smartchg_data.wls_super_sts=quick;
   if(quick) info.wireless_ctrl_info.quickchg_limit_level=bad[b];
   else info.wireless_ctrl_info.limit_level=bad[b];
-  mca_wireless_charger_thermal_handle_limit(&info.wireless_ctrl_info,info.wireless_thermal_data,info.wireless_voter);
+  assert(mca_wireless_charger_thermal_handle_limit(&info,&info.wireless_ctrl_info,info.wireless_thermal_data,info.wireless_voter)==-EINVAL);
   assert(!votes && !events);cases++;
   info.wired_ctrl_info.limit_level=bad[b];
-  mca_charger_thermal_handle_limit(&info.wired_ctrl_info,info.wired_thermal_data,info.wired_voter);
+  assert(mca_charger_thermal_handle_limit(&info,&info.wired_ctrl_info,info.wired_thermal_data,info.wired_voter)==-EINVAL);
   assert(!votes);cases++;
   info.wireless_ctrl_info.limit_level=bad[b];
-  mca_charger_thermal_flip_handle_limit(&info.wired_ctrl_info,info.wired_flip_thermal_data,&flip);
-  mca_wireless_charger_thermal_flip_handle_limit(&info.wireless_ctrl_info,info.wireless_flip_thermal_data,&flip);
+  assert(mca_charger_thermal_flip_handle_limit(&info,&info.wired_ctrl_info,info.wired_flip_thermal_data,&flip)==-EINVAL);
+  assert(mca_wireless_charger_thermal_flip_handle_limit(&info,&info.wireless_ctrl_info,info.wireless_flip_thermal_data,&flip)==-EINVAL);
   assert(!votes);cases++;
  }
  reset(16);info.wired_ctrl_info.limit_level=info.wireless_ctrl_info.limit_level=16;
- mca_charger_thermal_flip_handle_limit(&info.wired_ctrl_info,info.wired_flip_thermal_data,&flip);
- mca_wireless_charger_thermal_flip_handle_limit(&info.wireless_ctrl_info,info.wireless_flip_thermal_data,&flip);
+ assert(mca_charger_thermal_flip_handle_limit(&info,&info.wired_ctrl_info,info.wired_flip_thermal_data,&flip)==-EINVAL);
+ assert(mca_wireless_charger_thermal_flip_handle_limit(&info,&info.wireless_ctrl_info,info.wireless_flip_thermal_data,&flip)==-EINVAL);
  assert(!votes);cases++;
  /* Valid table limits continue to take the lower configured current. */
  reset(16);info.wireless_ctrl_info.limit_level=16;info.wireless_ctrl_info.chg_curr=700;
- mca_wireless_charger_thermal_handle_limit(&info.wireless_ctrl_info,info.wireless_thermal_data,info.wireless_voter);
+ assert(mca_wireless_charger_thermal_handle_limit(&info,&info.wireless_ctrl_info,info.wireless_thermal_data,info.wireless_voter)==0);
  for(int i=0;i<THERMAL_MODE_WIRELESS_MAX;i++)assert(wireless[i].enabled && wireless[i].value==700);
+ cases++;
+ /* A ten-column table must leave the car-only voter untouched. */
+ reset(MAX_THERMAL_LEVEL);info.wireless_car_column=false;info.wireless_ctrl_info.limit_level=1;
+ assert(mca_wireless_charger_thermal_handle_limit(&info,&info.wireless_ctrl_info,info.wireless_thermal_data,info.wireless_voter)==0);
+ assert(votes==THERMAL_MODE_WIRELESS_LEGACY_MAX && !wireless[THERMAL_MODE_WIRELESS_XIAOMI_CAR].enabled);
  cases++;
 }
 int main(int argc, char **argv) {
  assert(argc==2);
- if(!strcmp(argv[1],"all") || !strcmp(argv[1],"sysfs")) test_sysfs();
+ if(!strcmp(argv[1],"all") || !strcmp(argv[1],"sysfs")) { test_sysfs(); test_absolute_limits(); }
  if(!strcmp(argv[1],"all") || !strcmp(argv[1],"cooling")) test_cooling();
  if(!strcmp(argv[1],"all") || !strcmp(argv[1],"consumer")) test_consumer_bounds();
  printf("PASS: %d MCA thermal range/rejected-write/cooling/table-vote cases\n",cases);

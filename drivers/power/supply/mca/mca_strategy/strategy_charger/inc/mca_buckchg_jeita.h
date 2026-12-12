@@ -19,6 +19,8 @@
 #ifndef __MCA_BUCKCHG_JEITA_H__
 #define __MCA_BUCKCHG_JEITA_H__
 
+#include <linux/mutex.h>
+
 #define MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL 1000
 #define MCA_BUCKCHG_JEITA_UPDATE_FAST_INTERVAL 5000
 #define MCA_BUCKCHG_JEITA_UPDATE_NORMAL_INTERVAL 3000
@@ -79,6 +81,8 @@ struct mca_buckchg_jeita_proc_data {
 	int cur_jeita_index;
 	int temp_hys_en;
 	int max_chg_curr;
+	int last_chg_curr;
+	int last_fastcharge_mode;
 };
 
 struct mca_buck_jeita_smartchg_data {
@@ -89,6 +93,11 @@ struct mca_buck_jeita_smartchg_data {
 struct mca_buckchg_jeita_dev {
 	struct device *dev;
 	int online;
+	bool usb_online, wireless_online;
+	bool stopping;
+	bool strategy_registered;
+	bool smartchg_registered;
+	struct mutex event_lock;
 	int voter_ok;
 	int dtpt_status;
 	int has_gbl_batt_para;
@@ -117,6 +126,11 @@ struct mca_buckchg_jeita_dev {
 	struct mca_buck_jeita_smartchg_data smartchg_data;
 	bool baacfg_update;
 	int vterm;
+	/* Optional OS4 weak-adapter termination limits for the selected pack. */
+	int weak_delta_mv;
+	int weak_iterm_ma;
+	unsigned int weak_adapter;
+	bool weak_vote_retry;
 	int jeita_hot_termination_hyst;
 	int cold_zone;
 };

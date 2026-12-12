@@ -18,6 +18,15 @@ def main():
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdbool.h>
+#include <limits.h>
+#define CONFIG_TARGET_PRODUCT_MYRON 1
+#define CONFIG_TARGET_PRODUCT_NEZHA 0
+#define IS_ENABLED(v) (v)
+#define READ_ONCE(v) (v)
+#define check_mul_overflow(a,b,out) __builtin_mul_overflow(a,b,out)
+#define strategy_class_fg_ops_get_voltage(v) (assert(0), -EIO)
+#define strategy_class_fg_ops_get_current(v) (assert(0), -EIO)
 enum power_supply_property { POWER_SUPPLY_PROP_PRESENT,
  POWER_SUPPLY_PROP_ONLINE, POWER_SUPPLY_PROP_VOLTAGE_NOW,
  POWER_SUPPLY_PROP_CURRENT_NOW, POWER_SUPPLY_PROP_TEMP,
@@ -59,6 +68,11 @@ int main(void) {
    assert(wireless_psy_get_prop(&psy, props[i], &value) == -ENODATA);
    assert(value.intval == -123);
  }
+ result = 0; sample = INT_MAX; value.intval = -123;
+ assert(wireless_psy_get_prop(&psy, POWER_SUPPLY_PROP_VOLTAGE_NOW, &value) == -ERANGE);
+ assert(value.intval == -123);
+ sample = -5;
+ assert(wireless_psy_get_prop(&psy, POWER_SUPPLY_PROP_TEMP, &value) == 0 && value.intval == -50);
  result = -1; value.intval = -123;
  assert(wireless_psy_get_prop(&psy, POWER_SUPPLY_PROP_PRESENT, &value) == -ENODATA);
  assert(value.intval == -123);

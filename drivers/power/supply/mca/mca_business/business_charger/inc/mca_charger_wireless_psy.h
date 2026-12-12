@@ -27,16 +27,11 @@ struct wireless_psy_info {
 	struct device *dev;
 	struct power_supply_desc *wireless_psy_desc;
 	struct power_supply *wireless_psy;
-	struct power_supply *batt_psy;
-	int present;
 	int online;
-	int ibat;
-	int vbat;
 };
 
 struct wireless_psy_info *
 business_charger_wireless_psy_init(struct device *dev);
-void business_charger_wireless_psy_deinit(struct wireless_psy_info *info);
 void business_charger_update_wireless_psy(struct wireless_psy_info *info);
 
 #endif /* __CHARGER_WIRELESS_PSY_H__ */

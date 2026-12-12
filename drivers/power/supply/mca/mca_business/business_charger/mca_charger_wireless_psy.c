@@ -30,7 +30,9 @@
 #include <mca/common/mca_log.h>
 #include <mca/strategy/strategy_class.h>
 #include "inc/mca_charger_wireless_psy.h"
+#include <mca/strategy/strategy_fg_class.h>
 #include <mca/platform/platform_wireless_class.h>
+#include <linux/overflow.h>
 #include <mca/strategy/strategy_wireless_class.h>
 
 #ifndef MCA_LOG_TAG
@@ -54,51 +56,54 @@ static int wireless_psy_get_prop(struct power_supply *psy,
 				 union power_supply_propval *val)
 {
 	struct wireless_psy_info *info = power_supply_get_drvdata(psy);
-	int sample = 0;
-	int rc;
+	const bool myron = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON);
+	const bool nezha = IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA);
+	int sample = 0, scale = 1, ret;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_PRESENT:
-		rc = mca_strategy_func_get_status(
-			STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
-			STRATEGY_STATUS_TYPE_ONLINE, &sample);
+		ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+						   STRATEGY_STATUS_TYPE_ONLINE, &sample);
 		break;
 	case POWER_SUPPLY_PROP_ONLINE:
-		sample = info->online;
-		rc = 0;
-		break;
+		val->intval = READ_ONCE(info->online);
+		return 0;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
-		rc = platform_class_wireless_get_vout(WIRELESS_ROLE_MASTER,
-						      &sample);
-		if (!rc)
-			sample *= 1000; /* RX mV -> power_supply uV */
-		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
-		rc = platform_class_wireless_get_iout(WIRELESS_ROLE_MASTER,
-						      &sample);
-		if (!rc)
-			sample *= 1000; /* RX mA -> power_supply uA */
+		if (!myron && !nezha) {
+			if (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW)
+				return strategy_class_fg_ops_get_voltage(&val->intval);
+			return strategy_class_fg_ops_get_current(&val->intval);
+		}
+		if (nezha && !READ_ONCE(info->online))
+			return -ENODATA;
+		if (psp == POWER_SUPPLY_PROP_VOLTAGE_NOW)
+			ret = platform_class_wireless_get_vout(WIRELESS_ROLE_MASTER, &sample);
+		else
+			ret = platform_class_wireless_get_iout(WIRELESS_ROLE_MASTER, &sample);
+		if (!ret && sample < 0)
+			return -ERANGE;
+		scale = 1000; /* RX mV/mA to power_supply uV/uA */
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
-		rc = platform_class_wireless_get_temp(WIRELESS_ROLE_MASTER,
-						      &sample);
-		if (!rc)
-			sample *= 10; /* RX Celsius -> tenths of a degree */
+		if (!myron)
+			return -ENODATA;
+		ret = platform_class_wireless_get_temp(WIRELESS_ROLE_MASTER, &sample);
+		scale = 10; /* Celsius to tenths of a degree */
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT_MAX:
-		/* No qualified capability/limit provider; do not invent a value. */
 		return -ENODATA;
 	default:
-		return -EINVAL;
+		return myron ? -EINVAL : -ENODATA;
 	}
 
-	/* Offline RX and failed I2C reads are unavailable, never stale samples. */
-	if (rc < 0)
-		return -ENODATA;
-
+	if (ret)
+		return myron ? -ENODATA : ret;
+	if (check_mul_overflow(sample, scale, &sample))
+		return -ERANGE;
 	val->intval = sample;
 	return 0;
 }
@@ -112,7 +117,7 @@ static int wireless_psy_set_prop(struct power_supply *psy,
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		info->online = val->intval;
+		WRITE_ONCE(info->online, val->intval);
 		break;
 	default:
 		mca_log_err("Set prop %d is not supported in wireless psy\n",
@@ -154,12 +159,14 @@ static struct power_supply_desc _wireless_psy_desc = {
 
 void business_charger_update_wireless_psy(struct wireless_psy_info *info)
 {
-	power_supply_changed(info->wireless_psy);
-	if (!info->batt_psy)
-		info->batt_psy = power_supply_get_by_name("battery");
+	struct power_supply *battery;
 
-	if (info->batt_psy)
-		power_supply_changed(info->batt_psy);
+	power_supply_changed(info->wireless_psy);
+	battery = power_supply_get_by_name("battery");
+	if (battery) {
+		power_supply_changed(battery);
+		power_supply_put(battery);
+	}
 }
 
 static int charger_wireless_psy_init(struct wireless_psy_info *info)
@@ -188,26 +195,14 @@ struct wireless_psy_info *business_charger_wireless_psy_init(struct device *dev)
 
 	info = devm_kzalloc(dev, sizeof(*info), GFP_KERNEL);
 	if (!info)
-		return NULL;
+		return ERR_PTR(-ENOMEM);
 
 	info->dev = dev;
 	rc = charger_wireless_psy_init(info);
 	if (rc < 0) {
 		mca_log_err("Couldn't init wireless psy rc=%d\n", rc);
-		return NULL;
+		return ERR_PTR(rc);
 	}
 
-	info->batt_psy = power_supply_get_by_name("battery");
-	if (!info->batt_psy)
-		mca_log_err("get batt psy fail\n");
-
 	return info;
-}
-
-void business_charger_wireless_psy_deinit(struct wireless_psy_info *info)
-{
-	if (!info || !info->wireless_psy)
-		return;
-
-	power_supply_unregister(info->wireless_psy);
 }

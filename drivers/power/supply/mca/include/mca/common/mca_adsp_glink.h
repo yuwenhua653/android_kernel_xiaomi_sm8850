@@ -5,6 +5,7 @@
 
 enum mca_adsp_prop_id {
 	ADSP_PROP_ID_DC_INPUT_CURR_LIMIT = 0,
+	ADSP_PROP_ID_NEZHA_WLS_INPUT_CURR_LIMIT = 0x1003,
 };
 
 struct mca_adsp_glink_ops {
@@ -15,15 +16,14 @@ struct mca_adsp_glink_ops {
 
 int mca_adsp_glink_write_prop(int prop_id, void *value, size_t size);
 int mca_adsp_glink_read_prop(int prop_id, void *value, size_t size);
-/* Unregister from sleepable context outside an MCA ops callback.
- * Keep ops and priv valid until unregister returns.
- */
-void mca_adsp_glink_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv);
 int mca_adsp_glink_resister_ops(struct mca_adsp_glink_ops *ops, void *priv);
+
+/* Sleepable context outside callbacks; drain provider work after unregister. */
+int mca_adsp_glink_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv);
+int mca_adsp_glink_qbg_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv);
 
 int mca_adsp_glink_qbg_write_prop(int prop_id, void *value, size_t size);
 int mca_adsp_glink_qbg_read_prop(int prop_id, void *value, size_t size);
-void mca_adsp_glink_qbg_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv);
 int mca_adsp_glink_qbg_resister_ops(struct mca_adsp_glink_ops *ops, void *priv);
 
 #endif /* _MCA_COMMON_MCA_ADSP_GLINK_H_ */

@@ -56,6 +56,9 @@
 #include <linux/of.h>
 
 #include <linux/power/bq27xxx_battery.h>
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+#include "mca/include/mca/common/mca_nezha_report.h"
+#endif
 
 #define BQ27XXX_MANUFACTURER	"Texas Instruments"
 
@@ -78,6 +81,7 @@
 #define BQ27000_FLAG_CHGS	BIT(7) /* Charge state flag */
 
 /* BQ27Z561 has different layout for Flags register */
+#define BQ27Z561_REG_CURRENT	0x0c
 #define BQ27Z561_FLAG_FDC	BIT(4) /* Battery fully discharged */
 #define BQ27Z561_FLAG_FC	BIT(5) /* Battery fully charged */
 #define BQ27Z561_FLAG_DIS_CH	BIT(6) /* Battery is discharging */
@@ -812,6 +816,7 @@ static enum power_supply_property bq27z561_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_VOLTAGE_NOW,
 	POWER_SUPPLY_PROP_CURRENT_NOW,
+	POWER_SUPPLY_PROP_CURRENT_AVG,
 	POWER_SUPPLY_PROP_CAPACITY,
 	POWER_SUPPLY_PROP_CAPACITY_LEVEL,
 	POWER_SUPPLY_PROP_TEMP,
@@ -820,6 +825,7 @@ static enum power_supply_property bq27z561_props[] = {
 	POWER_SUPPLY_PROP_TECHNOLOGY,
 	POWER_SUPPLY_PROP_CHARGE_FULL,
 	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_CYCLE_COUNT,
 	POWER_SUPPLY_PROP_POWER_AVG,
@@ -1571,6 +1577,8 @@ static int bq27xxx_battery_read_soc(struct bq27xxx_device_info *di)
 
 	if (soc < 0)
 		dev_dbg(di->dev, "error reading State-of-Charge\n");
+	else if (di->chip == BQ27Z561 && soc > 100)
+		return -ENODATA;
 
 	return soc;
 }
@@ -1844,7 +1852,7 @@ static bool bq27xxx_battery_is_full(struct bq27xxx_device_info *di, int flags)
 }
 
 /*
- * Return the battery average current in µA and the status
+ * Return the reported current in µA and the charging status.
  * Note that current can be negative signed as well
  * Or 0 if something fails.
  */
@@ -1858,7 +1866,10 @@ static int bq27xxx_battery_current_and_status(
 	int curr;
 	int flags;
 
-	curr = bq27xxx_read(di, BQ27XXX_REG_AI, false);
+	if (di->chip == BQ27Z561)
+		curr = di->bus.read(di, BQ27Z561_REG_CURRENT, false);
+	else
+		curr = bq27xxx_read(di, BQ27XXX_REG_AI, false);
 	if (curr < 0) {
 		dev_err(di->dev, "error reading current\n");
 		return curr;
@@ -2050,6 +2061,43 @@ static int bq27xxx_simple_value(int value,
 	return 0;
 }
 
+/* BQ27Z561 DeviceChemistry (0x004b) encodes the Nezha cell manufacturer
+ * in payload byte 1. Send only the query, then verify its echo and checksum.
+ */
+static int bq27z561_cell_manufacturer(struct bq27xxx_device_info *di, const char **name)
+{
+	static const char *const vendors[] = {
+		['A' - 'A'] = "samsung", ['B' - 'A'] = "sony", ['C' - 'A'] = "sanyo",
+		['D' - 'A'] = "lg", ['E' - 'A'] = "panasonic", ['F' - 'A'] = "atl",
+		['G' - 'A'] = "byd", ['H' - 'A'] = "tws", ['I' - 'A'] = "lishen",
+		['J' - 'A'] = "coslight", ['L' - 'A'] = "lwn",
+	};
+	u8 frame[36], sum = 0;
+	int ret, i, index;
+
+	if (!di->bus.write || !di->bus.read_bulk)
+		return -EOPNOTSUPP;
+	guard(mutex)(&di->lock);
+	ret = di->bus.write(di, 0x3e, 0x004b, false);
+	if (ret)
+		return ret;
+	usleep_range(4000, 4100);
+	ret = di->bus.read_bulk(di, 0x3e, frame, sizeof(frame));
+	if (ret)
+		return ret;
+	if (frame[0] != 0x4b || frame[1] || frame[35] < 8 || frame[35] > sizeof(frame))
+		return -EPROTO;
+	for (i = 0; i < frame[35] - 2; i++)
+		sum += frame[i];
+	if (frame[34] != (u8)~sum)
+		return -EBADMSG;
+	index = (int)frame[3] - 'A';
+	if (index < 0 || index >= ARRAY_SIZE(vendors) || !vendors[index])
+		return -ENODATA;
+	*name = vendors[index];
+	return 0;
+}
+
 static int bq27xxx_battery_get_property(struct power_supply *psy,
 					enum power_supply_property psp,
 					union power_supply_propval *val)
@@ -2075,6 +2123,12 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = di->cache.flags < 0 ? 0 : 1;
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_AVG:
+		ret = bq27xxx_read(di, BQ27XXX_REG_AI, false);
+		if (ret < 0)
+			return ret;
+		val->intval = (s16)ret * 1000;
+		return 0;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		ret = bq27xxx_battery_current_and_status(di, val, NULL, NULL);
 		break;
@@ -2102,6 +2156,8 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		else
 			val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		return bq27xxx_battery_read_rc(di, val);
 	case POWER_SUPPLY_PROP_CHARGE_NOW:
 		if (di->regs[BQ27XXX_REG_NAC] != INVALID_REG_ADDR)
 			ret = bq27xxx_battery_read_nac(di, val);
@@ -2134,6 +2190,9 @@ static int bq27xxx_battery_get_property(struct power_supply *psy,
 		ret = bq27xxx_battery_read_health(di, val);
 		break;
 	case POWER_SUPPLY_PROP_MANUFACTURER:
+		if (di->chip == BQ27Z561 &&
+		    of_property_read_bool(di->dev->of_node, "xiaomi,report-cell-manufacturer"))
+			return bq27z561_cell_manufacturer(di, &val->strval);
 		val->strval = BQ27XXX_MANUFACTURER;
 		break;
 	default:
@@ -2150,6 +2209,180 @@ static void bq27xxx_external_power_changed(struct power_supply *psy)
 	/* After charger plug in/out wait 0.5s for things to stabilize */
 	mod_delayed_work(system_wq, &di->work, HZ / 2);
 }
+
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+/* The consumer holds a managed device link to the I2C supplier. Keep the
+ * complete manufacturer-access transaction under the gauge's polling lock.
+ */
+static struct bq27xxx_device_info *bq27z561_nezha_supplier(struct power_supply *psy)
+{
+	struct bq27xxx_device_info *di;
+
+	if (!psy || psy->desc->get_property != bq27xxx_battery_get_property)
+		return ERR_PTR(-ENODEV);
+	di = power_supply_get_drvdata(psy);
+	if (di->chip != BQ27Z561 || !of_property_read_bool(di->dev->of_node,
+							    "xiaomi,report-cell-manufacturer"))
+		return ERR_PTR(-ENODEV);
+	if (!di->bus.write || !di->bus.write_bulk || !di->bus.read_bulk)
+		return ERR_PTR(-EOPNOTSUPP);
+	return di;
+}
+
+static u8 bq27z561_checksum(const u8 *bytes, size_t len)
+{
+	u8 sum = 0;
+
+	while (len--)
+		sum += *bytes++;
+	return ~sum;
+}
+
+int bq27z561_nezha_challenge(struct power_supply *psy, const u8 *challenge, u8 *digest)
+{
+	struct bq27xxx_device_info *di = bq27z561_nezha_supplier(psy);
+	u8 frame[BQ27Z561_DIGEST_SIZE + 4] = {};
+	int ret;
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	if (!challenge || !digest)
+		return -EINVAL;
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	memcpy(frame + 2, challenge, BQ27Z561_DIGEST_SIZE);
+	frame[sizeof(frame) - 2] = bq27z561_checksum(challenge, BQ27Z561_DIGEST_SIZE);
+	frame[sizeof(frame) - 1] = sizeof(frame);
+	ret = di->bus.write_bulk(di, 0x3e, frame, sizeof(frame));
+	if (!ret) {
+		msleep(400);
+		ret = di->bus.read_bulk(di, 0x40, frame, BQ27Z561_DIGEST_SIZE);
+		if (!ret)
+			memcpy(digest, frame, BQ27Z561_DIGEST_SIZE);
+	}
+	memzero_explicit(frame, sizeof(frame));
+	return ret;
+}
+EXPORT_SYMBOL_GPL(bq27z561_nezha_challenge);
+
+static int bq27z561_manufacturer_locked(struct bq27xxx_device_info *di, u8 *frame)
+{
+	int ret;
+
+	ret = di->bus.write(di, 0x3e, 0x004c, false);
+	if (ret)
+		return ret;
+	usleep_range(4000, 4100);
+	ret = di->bus.read_bulk(di, 0x3e, frame, 36);
+	if (ret)
+		return ret;
+	/* The fifth payload byte is the pack's supported power code. */
+	if (frame[0] != 0x4c || frame[1] || frame[35] < 9 || frame[35] > 36)
+		return -EPROTO;
+	return frame[34] == bq27z561_checksum(frame, frame[35] - 2) ? 0 : -EBADMSG;
+}
+
+int bq27z561_nezha_pack_power(struct power_supply *psy, int *watts)
+{
+	static const u8 ratings[] = { 10, 15, 18, 25, 33, 35, 40, 55, 60, 67,
+				      80, 90, 100, 120, 140, 160, 180, 200, 220, 240 };
+	struct bq27xxx_device_info *di = bq27z561_nezha_supplier(psy);
+	u8 frame[36], code;
+	int ret;
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	if (!watts)
+		return -EINVAL;
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	ret = bq27z561_manufacturer_locked(di, frame);
+	if (ret)
+		return ret;
+	code = frame[6];
+	if (code >= '0' && code <= '9')
+		*watts = ratings[code - '0'];
+	else if (code >= 'A' && code <= 'J')
+		*watts = ratings[10 + code - 'A'];
+	else
+		return -ENODATA;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(bq27z561_nezha_pack_power);
+
+/* Both branches of the Nezha OS4 gauge driver send two data bytes. */
+int bq27z561_nezha_fastcharge(struct power_supply *psy, bool enable)
+{
+	struct bq27xxx_device_info *di = bq27z561_nezha_supplier(psy);
+	u8 mac[] = { enable ? 0x3e : 0x3f, 0, enable, 0 };
+	u8 finish[] = { bq27z561_checksum(mac, sizeof(mac)), sizeof(mac) + 2 };
+	int ret;
+
+	if (IS_ERR(di))
+		return PTR_ERR(di);
+	guard(mutex)(&di->lock);
+	if (di->removed)
+		return -ENODEV;
+	ret = di->bus.write_bulk(di, 0x3e, mac, sizeof(mac));
+	if (ret)
+		return ret;
+	return di->bus.write_bulk(di, 0x60, finish, sizeof(finish));
+}
+EXPORT_SYMBOL_GPL(bq27z561_nezha_fastcharge);
+
+static void bq27z561_remove_pack_group(void *group)
+{
+	platform_device_unregister(group);
+}
+
+/*
+ * Keep a BMS on the I2C device for the power-supplies phandle and its
+ * managed supplier link. Only the pack advertises type Battery. Both
+ * descriptors read the same gauge cache and propagate its errors.
+ */
+static int bq27z561_report_pack(struct bq27xxx_device_info *di,
+				struct power_supply_desc *pack,
+				const struct power_supply_config *cfg)
+{
+	static char *consumers[] = { "bms" };
+	struct power_supply_config pack_cfg = {
+		.drv_data = di,
+		.no_wakeup_source = true,
+		.supplied_to = consumers,
+		.num_supplicants = ARRAY_SIZE(consumers),
+	};
+	struct power_supply_desc *bms;
+	struct platform_device *group;
+	struct power_supply *gauge;
+	int ret;
+
+	group = nezha_report_group(di->dev, true);
+	if (IS_ERR(group))
+		return PTR_ERR(group);
+	if (!group) {
+		di->bat = devm_power_supply_register(di->dev, pack, cfg);
+		return PTR_ERR_OR_ZERO(di->bat);
+	}
+	ret = devm_add_action_or_reset(di->dev, bq27z561_remove_pack_group, group);
+	if (ret)
+		return ret;
+
+	bms = devm_kmemdup(di->dev, pack, sizeof(*pack), GFP_KERNEL);
+	if (!bms)
+		return -ENOMEM;
+	bms->name = "bms";
+	bms->type = POWER_SUPPLY_TYPE_UNKNOWN;
+	bms->external_power_changed = power_supply_changed;
+
+	di->bat = devm_nezha_report(di->dev, group, pack, &pack_cfg);
+	if (IS_ERR(di->bat))
+		return PTR_ERR(di->bat);
+	gauge = devm_power_supply_register(di->dev, bms, cfg);
+	return PTR_ERR_OR_ZERO(gauge);
+}
+#endif
 
 int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 {
@@ -2187,10 +2420,18 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	if (ret)
 		return ret;
 
-	di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
-	if (IS_ERR(di->bat))
-		return dev_err_probe(di->dev, PTR_ERR(di->bat),
-				     "failed to register battery\n");
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)
+	if (di->chip == BQ27Z561 && !strcmp(di->name, "battery") &&
+	    of_property_read_bool(di->dev->of_node, "xiaomi,report-cell-manufacturer")) {
+		ret = bq27z561_report_pack(di, psy_desc, &psy_cfg);
+	} else
+#endif
+	{
+		di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
+		ret = PTR_ERR_OR_ZERO(di->bat);
+	}
+	if (ret)
+		return dev_err_probe(di->dev, ret, "failed to register battery\n");
 
 	bq27xxx_battery_settings(di);
 	bq27xxx_battery_update(di);

@@ -4,14 +4,10 @@
 #include <linux/types.h>
 
 /*
- * BASP (battery aging safety/spec) blob layout, parsed by mca_smart_charge.c
- * from mmap'd memory via sizeof()/offsetof().
- *
- * WARNING: the open-source drop ships NO definition for these structs. The
- * layout below is INFERRED from field usage only and is NOT verified against
- * the real binary format. It lets the module build; the BAA/spec-override
- * runtime path is unreliable and should be treated as unsupported until the
- * true layout is obtained.
+ * Legacy BASP/BAA structures retained for source compatibility with providers.
+ * Their layout was inferred from field usage and is NOT verified against the
+ * vendor wire ABI. No userspace BASP blob dispatcher is exposed by smartchg.
+ * These types must not be treated as a validated writable charging interface.
  */
 struct smart_batt_spec_curve {
 	int mv;
@@ -77,7 +73,12 @@ struct mca_smartchg_if_ops {
 			       int normal_size);
 };
 
+/* Registration copies the table; callbacks/data must remain valid until
+ * unregister(type, data) completes. A slot cannot be silently replaced.
+ * Neither operation may be called from a smartchg interface callback.
+ */
 int mca_smartchg_if_ops_register(struct mca_smartchg_if_ops *ops);
+int mca_smartchg_if_ops_unregister(unsigned int type, void *data);
 void mca_smartchg_set_scene(int scene);
 int mca_smartchg_get_scene(void);
 void mca_smartchg_set_board_temp(int board_temp);

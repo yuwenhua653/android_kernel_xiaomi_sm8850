@@ -25,6 +25,9 @@ code=r'''
 #include <stdint.h>
 #include <stdio.h>
 #define FG_IC_MASTER 0
+#define READ_ONCE(x) (x)
+static void mutex_lock(int *p) { assert(!*p); ++*p; }
+static void mutex_unlock(int *p) { assert(*p==1); --*p; }
 #define STRATEGY_FG_DEFAULT_ITERM 300
 #define STRATEGY_FG_DEFAULT_VTERM 4400
 #define mca_log_info(...) ((void)0)
@@ -36,12 +39,13 @@ code+=r'''
 struct mca_wireless_quick_charge_volt_para { int voltage,current_max,current_min; };
 struct mca_wireless_quick_charge_volt_para_info { int volt_para_size;struct mca_wireless_quick_charge_volt_para *volt_para; };
 struct mca_wireless_quick_charge_info {
- int force_stop;
+ int force_stop, data_lock;
+ bool ready, stopping;
  struct { int charge_flag,enable_quickchg,cur_cp_mode,vbus,ibus;
  struct mca_wireless_quick_charge_volt_para_info *cur_volt_para[1]; } proc_data;
 };
 static int mca_wireless_quick_charge_select_max_ibat(struct mca_wireless_quick_charge_info *i) {(void)i;return 1000;}
-'''+function(w,'mca_wireless_quick_charge_get_status')+r'''
+'''+function(w,'mca_wireless_quick_charge_get_status_locked')+'\n'+function(w,'mca_wireless_quick_charge_get_status')+r'''
 struct strategy_fg {
  int voter_ok,iterm_voter,vterm_voter,batt_voltage,power_present,fast_charge,charging_done;
  int batt_current,start_force_full,force_report_full_work;
@@ -67,6 +71,8 @@ static void reset(struct strategy_fg *fg) {
 }
 int main(void){
  struct mca_wireless_quick_charge_info info={0};int value=123;
+ assert(mca_wireless_quick_charge_get_status(STRATEGY_STATUS_TYPE_JEITA_FFC_ITERM,&value,&info)==-ENODEV && !info.data_lock && value==123);cases++;
+ info.ready=true;
  assert(mca_wireless_quick_charge_get_status(STRATEGY_STATUS_TYPE_JEITA_FFC_ITERM,&value,&info)==-ENODATA && value==123);cases++;
  struct mca_wireless_quick_charge_volt_para_info v={0};info.proc_data.cur_volt_para[0]=&v;
  assert(mca_wireless_quick_charge_get_status(STRATEGY_STATUS_TYPE_JEITA_FFC_ITERM,&value,&info)==-ENODATA && value==123);cases++;
@@ -75,6 +81,8 @@ int main(void){
  assert(mca_wireless_quick_charge_get_status(STRATEGY_STATUS_TYPE_JEITA_FFC_ITERM,&value,&info)==-ENODATA);cases++;
  v.volt_para_size=2;
  assert(!mca_wireless_quick_charge_get_status(STRATEGY_STATUS_TYPE_JEITA_FFC_ITERM,&value,&info) && value==200);cases++;
+ info.stopping=true;
+ assert(mca_wireless_quick_charge_get_status(STRATEGY_STATUS_TYPE_JEITA_FFC_ITERM,&value,&info)==-ENODEV && !info.data_lock && value==200);cases++;
  struct strategy_fg fg={.voter_ok=1,.iterm_voter=1,.vterm_voter=2,.batt_voltage=4400,
  .power_present=1,.fast_charge=1,.batt_current=-100000};
  for(online=0;online<=1;online++)for(int cp=0;cp<=1;cp++){

@@ -20,8 +20,10 @@
 #ifndef __MCA_BASIC_WIRELESS_H__
 #define __MCA_BASIC_WIRELESS_H__
 
-#include <linux/wait.h>
+#include <mca/common/mca_charge_interface.h>
+
 #include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <mca/strategy/strategy_wireless_class.h>
 
 #define MCA_WLS_CHG_CURRENT_DEFAULT_VALUE 100
@@ -387,16 +389,17 @@ struct strategy_wireless_irq_node {
 };
 
 struct strategy_wireless_dev {
+	bool ready, stopping, hardware_ready;
+	bool strategy_registered, charge_if_registered, smartchg_registered;
+	bool sysfs_created, wakeup_enabled;
+	struct mca_charge_if_ops charge_if_ops;
 	struct device *dev;
 	int strategy_init_done;
-	struct power_supply *batt_psy;
 
 	struct list_head header;
-	wait_queue_head_t wait_que;
 	spinlock_t list_lock;
 	/* RX nodes have a different layout from the TX nodes in header. */
 	struct list_head irq_header;
-	wait_queue_head_t irq_wait_que;
 	spinlock_t irq_list_lock;
 	/* Serialize session initialization/reset against RX event handling. */
 	struct mutex session_lock;
@@ -417,6 +420,7 @@ struct strategy_wireless_dev {
 	struct mca_votable *auth_80w_voter;
 	struct mca_votable *auth_voice_box_voter;
 	struct mca_votable *auth_magnet_30w_voter;
+	struct mca_votable *auth_car_voter;
 	struct mca_votable *sw_qc_ichg_voter;
 	struct mca_votable *sw_thermal_ichg_voter;
 	struct mca_votable *wls_input_suspend_voter;

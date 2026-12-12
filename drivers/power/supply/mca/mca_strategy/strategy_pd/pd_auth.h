@@ -27,8 +27,6 @@
 
 struct pd_auth_strategy {
 	struct device *dev;
-	int verify_porcess_end;
-	int pd_verified_type;
 };
 
 enum pd_auth_attr_list {

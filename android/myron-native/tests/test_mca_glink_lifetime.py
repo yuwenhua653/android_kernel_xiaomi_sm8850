@@ -17,6 +17,7 @@ s=s[:s.index('static const struct of_device_id')].replace('struct mutex', 'pthre
 h=(b/'include/mca/common/mca_adsp_glink.h').read_text()
 code=Path(__file__).with_name('mca_lifetime_host.h').read_text()
 code+=r'''
+#define IS_ENABLED(x) 0
 struct completion {pthread_mutex_t lock;pthread_cond_t cond;bool done;};
 static void init_completion(struct completion *c){mutex_init(&c->lock);pthread_cond_init(&c->cond,NULL);c->done=false;}
 static void reinit_completion(struct completion *c){mutex_lock(&c->lock);c->done=false;mutex_unlock(&c->lock);}
@@ -96,13 +97,15 @@ static void *ops_remover(void *p){mca_adsp_glink_unregister_ops(&ops,&token);ato
 int main(void) {
  struct platform_device p={0};int value=7,cases=0;
  assert(mca_adsp_glink_read_prop(1,&value,sizeof(value))==-ENODEV);
- assert(mca_adsp_glink_read_prop(1,NULL,4)==-EINVAL);cases+=2;
+ assert(mca_adsp_glink_read_prop(1,NULL,4)==-EINVAL);
+ assert(mca_adsp_glink_read_prop(1,&value,0)==-EINVAL);cases+=3;
  register_error=-EPROBE_DEFER;assert(mca_adsp_glink_probe(&p)==-EPROBE_DEFER);free(allocation);register_error=0;cases++;
  for(int cycle=0;cycle<64;cycle++) {
   assert(!mca_adsp_glink_resister_ops(&ops,&token));
   ups=0;assert(!mca_adsp_glink_probe(&p));struct mca_adsp_glink_dev *m=p.data;
   run_work(&m->sync_work);assert(ups==1);
-  mca_adsp_glink_unregister_ops(&ops,&token);
+  assert(!mca_adsp_glink_unregister_ops(&ops,&token));
+  assert(mca_adsp_glink_unregister_ops(&ops,&token)==-ENOENT);
   reply_kind=0;value=0;assert(!mca_adsp_glink_read_prop(7,&value,sizeof(value)) && value==42);
   assert(!mca_adsp_glink_write_prop(7,&value,sizeof(value)));
   assert(!mca_adsp_glink_qbg_read_prop(7,&value,sizeof(value)));

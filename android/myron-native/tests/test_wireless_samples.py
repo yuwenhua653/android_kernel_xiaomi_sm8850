@@ -52,12 +52,12 @@ struct strategy_wireless_dev {
    int start_wls_loop_cnt,magnet_tx_flag,adapter_type,qc_type;
    enum XM_WLS_CHGR_STAGE chgr_stage; } proc_data;
 };
-static int missing,gets,puts_count,refs,property_ret,status_sample,health_sample;
+static int missing,get_count,puts_count,refs,property_ret,status_sample,health_sample;
 static int iout_ret,iout_sample,qc_ret,qc_sample,soc_sample;
 static int votes,vote_en,vote_value,vout_writes,tx_calls,icon_calls,uevents;
 static struct power_supply battery;
 static struct power_supply *power_supply_get_by_name(const char *name) {
- assert(!strcmp(name,"battery"));gets++;if(missing)return NULL;refs++;return &battery;
+ assert(!strcmp(name,"battery"));get_count++;if(missing)return NULL;refs++;return &battery;
 }
 static void power_supply_put(struct power_supply *p) { assert(p==&battery && refs>0);refs--;puts_count++; }
 static int power_supply_get_property(struct power_supply *p,enum power_supply_property prop,union power_supply_propval *v) {
@@ -99,7 +99,7 @@ static void init(struct strategy_wireless_dev *s) {
  s->proc_data.batt_soc=99;s->proc_data.chgr_status=POWER_SUPPLY_STATUS_CHARGING;
  s->proc_data.chgr_stage=WLS_TAPER_MODE;s->proc_data.epp=s->proc_data.fc_flag=1;
  s->proc_data.start_wls_loop_cnt=START_WLS_LOOP_CHECK_CNT-1;
- missing=gets=puts_count=property_ret=iout_ret=qc_ret=0;
+ missing=get_count=puts_count=property_ret=iout_ret=qc_ret=0;
  status_sample=POWER_SUPPLY_STATUS_CHARGING;health_sample=POWER_SUPPLY_HEALTH_GOOD;
  iout_sample=700;qc_sample=0;soc_sample=99;
  votes=tx_calls=vout_writes=icon_calls=uevents=0;vote_value=900;vote_en=1;
@@ -122,7 +122,7 @@ int main(void) {
   else assert(vote_en && vote_value==900);
   assert(s.proc_data.start_wls_loop_cnt==START_WLS_LOOP_CHECK_CNT-1+valid_qc);
   assert(vout_writes==(valid_qc && !qc_sample));
-  assert(gets==1 && puts_count==1 && !refs);cases++;
+  assert(get_count==1 && puts_count==1 && !refs);cases++;
  }
  const int socs[]={-EIO,-1,0,98,99,100,101,INT_MAX};
  for(unsigned a=0;a<4;a++)for(unsigned b=0;b<8;b++) {
@@ -135,17 +135,17 @@ int main(void) {
   if(property_ret || !valid_soc)assert(s.proc_data.chgr_stage==WLS_TAPER_MODE);
   else if(soc_sample==100)assert(s.proc_data.chgr_stage==WLS_FULL_MODE);
   else if(soc_sample<99)assert(s.proc_data.chgr_stage==WLS_NORMAL_MODE);
-  assert(gets==puts_count && !refs);cases++;
+  assert(get_count==puts_count && !refs);cases++;
  }
  init(&s);missing=1;strategy_wireless_get_charging_info(&s);
  assert(s.proc_data.chgr_status==POWER_SUPPLY_STATUS_CHARGING && s.proc_data.chgr_stage==WLS_TAPER_MODE);
- assert(gets==1 && !puts_count && !refs);cases++;
+ assert(get_count==1 && !puts_count && !refs);cases++;
  for(int value=-1;value<=6;value++) {
   init(&s);status_sample=value;int output=777;
   int ret=strategy_wireless_get_batt_chgr_status(&s,&output);
   if(value>=POWER_SUPPLY_STATUS_UNKNOWN && value<=POWER_SUPPLY_STATUS_FULL)assert(!ret && output==value);
   else assert(ret==-ERANGE && output==777);
-  assert(gets==puts_count && !refs);cases++;
+  assert(get_count==puts_count && !refs);cases++;
  }
  const int healths[]={POWER_SUPPLY_HEALTH_COLD,POWER_SUPPLY_HEALTH_OVERHEAT,POWER_SUPPLY_HEALTH_GOOD};
  for(unsigned a=0;a<4;a++)for(unsigned b=0;b<3;b++)for(int cold=0;cold<2;cold++)for(int hot=0;hot<2;hot++) {
@@ -154,7 +154,7 @@ int main(void) {
   assert(s.batt_cold==(property_ret?cold:health_sample==POWER_SUPPLY_HEALTH_COLD));
   assert(s.batt_overhot==(property_ret?hot:health_sample==POWER_SUPPLY_HEALTH_OVERHEAT));
   assert(icon_calls==!property_ret && uevents==!property_ret);
-  assert(gets==puts_count && !refs);cases++;
+  assert(get_count==puts_count && !refs);cases++;
  }
  init(&s);missing=1;s.batt_overhot=1;
  strategy_wireless_process_battery_health_change(&s);
@@ -162,7 +162,7 @@ int main(void) {
  /* A valid sample recovers after failure; no synthetic limit or leaked reference. */
  init(&s);iout_ret=-EIO;strategy_wireless_get_charging_info(&s);assert(votes==0);
  iout_ret=0;strategy_wireless_get_charging_info(&s);assert(votes==1 && vote_value==950);
- assert(gets==puts_count && !refs);cases++;
+ assert(get_count==puts_count && !refs);cases++;
  printf("PASS: %d wireless sample/error/recovery/reference cases\n",cases);
 }
 '''

@@ -9,6 +9,7 @@
 #include <linux/completion.h>
 #include <linux/workqueue.h>
 #include <linux/list.h>
+#include <linux/rculist.h>
 #include <linux/string.h>
 #include <linux/err.h>
 #include <linux/mod_devicetable.h>
@@ -58,6 +59,7 @@ struct mca_adsp_glink_dev {
 	/* Serialize state delivery against queued UP work and removal. */
 	struct mutex state_lock;
 	bool stopping;
+	bool published;
 	struct completion ack;
 	spinlock_t pending_lock;
 	bool pending;
@@ -79,6 +81,7 @@ struct mca_adsp_ops_node {
 	struct mca_adsp_glink_ops *ops;
 };
 
+/* Serialize transactions with rw_lock while SRCU pins the transport. */
 static struct mca_adsp_glink_dev __rcu *g_mca_adsp_glink;
 static DEFINE_MUTEX(g_mca_adsp_probe_lock);
 static DEFINE_MUTEX(g_mca_adsp_ops_lock);
@@ -253,7 +256,7 @@ static int mca_adsp_glink_add_ops(struct list_head *head,
 	return 0;
 }
 
-static void mca_adsp_glink_del_ops(struct list_head *head,
+static int mca_adsp_glink_del_ops(struct list_head *head,
 				   struct mca_adsp_glink_ops *ops, void *priv)
 {
 	struct mca_adsp_ops_node *n, *old = NULL;
@@ -269,7 +272,10 @@ static void mca_adsp_glink_del_ops(struct list_head *head,
 	mutex_unlock(&g_mca_adsp_ops_lock);
 	/* Drain even if another unregister already removed this registration. */
 	synchronize_srcu(&g_mca_adsp_ops_srcu);
+	if (!old)
+		return -ENOENT;
 	kfree(old);
+	return 0;
 }
 
 int mca_adsp_glink_resister_ops(struct mca_adsp_glink_ops *ops, void *priv)
@@ -278,11 +284,11 @@ int mca_adsp_glink_resister_ops(struct mca_adsp_glink_ops *ops, void *priv)
 }
 EXPORT_SYMBOL(mca_adsp_glink_resister_ops);
 
-void mca_adsp_glink_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv)
+int mca_adsp_glink_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv)
 {
-	mca_adsp_glink_del_ops(&g_mca_adsp_glink_ops_head, ops, priv);
+	return mca_adsp_glink_del_ops(&g_mca_adsp_glink_ops_head, ops, priv);
 }
-EXPORT_SYMBOL_GPL(mca_adsp_glink_unregister_ops);
+EXPORT_SYMBOL(mca_adsp_glink_unregister_ops);
 
 int mca_adsp_glink_qbg_write_prop(int prop_id, void *value, size_t size)
 {
@@ -290,6 +296,8 @@ int mca_adsp_glink_qbg_write_prop(int prop_id, void *value, size_t size)
 	struct mca_adsp_glink_req_msg msg = { 0 };
 	int ret, idx;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return -EOPNOTSUPP;
 	if (!value || !size || size >= MCA_ADSP_PROP_DATA_LEN)
 		return -EINVAL;
 
@@ -340,6 +348,8 @@ int mca_adsp_glink_qbg_read_prop(int prop_id, void *value, size_t size)
 	struct mca_adsp_glink_req_msg msg = { 0 };
 	int ret, idx;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return -EOPNOTSUPP;
 	if (!value || !size || size >= MCA_ADSP_PROP_DATA_LEN)
 		return -EINVAL;
 
@@ -390,15 +400,17 @@ EXPORT_SYMBOL(mca_adsp_glink_qbg_read_prop);
 
 int mca_adsp_glink_qbg_resister_ops(struct mca_adsp_glink_ops *ops, void *priv)
 {
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		return -EOPNOTSUPP;
 	return mca_adsp_glink_add_ops(&g_mca_adsp_glink_qbg_ops_head, ops, priv);
 }
 EXPORT_SYMBOL(mca_adsp_glink_qbg_resister_ops);
 
-void mca_adsp_glink_qbg_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv)
+int mca_adsp_glink_qbg_unregister_ops(struct mca_adsp_glink_ops *ops, void *priv)
 {
-	mca_adsp_glink_del_ops(&g_mca_adsp_glink_qbg_ops_head, ops, priv);
+	return mca_adsp_glink_del_ops(&g_mca_adsp_glink_qbg_ops_head, ops, priv);
 }
-EXPORT_SYMBOL_GPL(mca_adsp_glink_qbg_unregister_ops);
+EXPORT_SYMBOL(mca_adsp_glink_qbg_unregister_ops);
 
 static int
 mca_adsp_glink_handle_notification(struct mca_adsp_glink_dev *mca,
@@ -465,12 +477,24 @@ static int mca_adsp_glink_callback(void *priv, void *data, size_t len)
 
 	memcpy(&hdr, data, sizeof(hdr));
 	if (hdr.owner != MCA_ADSP_GLINK_OWNER &&
-	    hdr.owner != MCA_ADSP_GLINK_QBG_OWNER)
+	    (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || hdr.owner != MCA_ADSP_GLINK_QBG_OWNER))
 		return 0;
 
 	if (hdr.type == MCA_ADSP_GLINK_MSG_NOTIFY) {
 		if (len != sizeof(struct mca_adsp_glink_notify_msg))
 			return 0;
+		/* Nezha listeners enqueue their work. Order admission with link-loss
+		 * invalidation without holding the transaction lock in the RX path.
+		 */
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA)) {
+			int ret = 0;
+
+			mutex_lock(&mca->state_lock);
+			if (mca->published && mca->glink_state == PMIC_GLINK_STATE_UP)
+				ret = mca_adsp_glink_handle_notification(mca, data);
+			mutex_unlock(&mca->state_lock);
+			return ret;
+		}
 		/* No notification opcode value is defined by this wire contract. */
 		return mca_adsp_glink_handle_notification(mca, data);
 	}
@@ -513,7 +537,7 @@ static void mca_adsp_glink_sync_work(struct work_struct *work)
 
 	/* A queued UP must not be delivered after a newer DOWN notification. */
 	mutex_lock(&mca->state_lock);
-	if (!mca->stopping && mca->glink_state == PMIC_GLINK_STATE_UP)
+	if (mca->published && mca->glink_state == PMIC_GLINK_STATE_UP)
 		mca_adsp_glink_notify_state(PMIC_GLINK_STATE_UP);
 	mutex_unlock(&mca->state_lock);
 }
@@ -537,10 +561,12 @@ static void mca_adsp_glink_state_cb(void *priv, enum pmic_glink_state state)
 		complete(&mca->ack);
 	}
 	spin_unlock_irqrestore(&mca->pending_lock, flags);
-	if (state == PMIC_GLINK_STATE_UP)
-		queue_work(system_wq, &mca->sync_work);
-	else
-		mca_adsp_glink_notify_state(state);
+	if (mca->published) {
+		if (state == PMIC_GLINK_STATE_UP)
+			queue_work(system_wq, &mca->sync_work);
+		else
+			mca_adsp_glink_notify_state(state);
+	}
 	mutex_unlock(&mca->state_lock);
 }
 
@@ -583,7 +609,10 @@ static int mca_adsp_glink_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, mca);
+	mutex_lock(&mca->state_lock);
 	rcu_assign_pointer(g_mca_adsp_glink, mca);
+	mca->published = true;
+	mutex_unlock(&mca->state_lock);
 	/* Existing consumers must resynchronize after a provider rebind. */
 	queue_work(system_wq, &mca->sync_work);
 	mca_log_info("probe ok\n");
@@ -602,6 +631,7 @@ static void mca_adsp_glink_remove(struct platform_device *pdev)
 	RCU_INIT_POINTER(g_mca_adsp_glink, NULL);
 	mutex_lock(&mca->state_lock);
 	spin_lock_irqsave(&mca->pending_lock, flags);
+	mca->published = false;
 	mca->stopping = true;
 	mca->glink_state = PMIC_GLINK_STATE_DOWN;
 	if (mca->pending) {
@@ -624,6 +654,8 @@ static const struct of_device_id mca_adsp_match_table[] = {
 	{ .compatible = "mca,adsp_glink" },
 	{},
 };
+
+MODULE_DEVICE_TABLE(of, mca_adsp_match_table);
 
 static struct platform_driver mca_adsp_driver = {
 	.driver = {

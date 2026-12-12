@@ -62,15 +62,20 @@ def main():
 #define kmalloc(n,f) malloc(n)
 #define kfree(p) free(p)
 #define __ffs(n) __builtin_ctzl(n)
-#define wake_up(p) ((void)0)
+#define schedule_delayed_work(work,time) assert((time)==0)
+#define gpio_get_value_cansleep(gpio) 0
+#define msecs_to_jiffies(ms) (ms)
+#define mod_delayed_work(wq,work,time) do { assert((time)==20); retry++; } while (0)
 #define RTX_MODE 1
 #define STRATEGY_FUNC_TYPE_REV_WIRELESS 1
 #define STRATEGY_FUNC_TYPE_BASIC_WIRELESS 2
 #define MCA_EVENT_WIRELESS_INT_CHANGE 8
 struct work_struct { int unused; };
 struct sc96281 { struct { struct work_struct work; } interrupt_work;
-    bool ready; int wireless_chg_int_lock;
-    struct { int int_trx_mode, int_flag; } proc_data; };
+    bool ready, fod_fault, fod_valid;
+    int wireless_chg_int_lock, fod_lock, irq_retries;
+    void *psy;
+    struct { int int_trx_mode, int_flag; bool power_good_flag; } proc_data; };
 struct list_head { struct list_head *next, *prev; };
 static void list_add(struct list_head *n, struct list_head *h) {
     n->next=h->next; n->prev=h; h->next->prev=n; h->next=n;
@@ -81,9 +86,21 @@ static void list_del(struct list_head *n) { n->prev->next=n->next; n->next->prev
 #define list_first_entry(h,t,m) container_of((h)->next,t,m)
 struct strategy_wireless_irq_node { struct list_head node; int int_mask; };
 struct strategy_wireless_dev { struct list_head header, irq_header; int irq_list_lock, irq_wait_que, list_lock, wait_que, irq_node_cnt, wl_irq_running, online, session_lock;
+    bool ready, stopping;
     struct { int int_flag; } proc_data; };
 static int decoded[128], count, mode, failure, cleared;
+static int retry, auth_calls, fod_calls, notifications;
 static uint32_t raw;
+static void sc96281_native_ldo_event(struct sc96281 *c, uint32_t bits) {
+    assert(c->psy && cleared && bits==raw);
+}
+static int sc96281_read_auth_locked(struct sc96281 *c, int *flags) {
+    assert(c->fod_lock && cleared); auth_calls++; *flags=4; return 0;
+}
+static int sc96281_apply_fod_locked(struct sc96281 *c) {
+    assert(c->fod_lock && auth_calls); fod_calls++; return 0;
+}
+static void power_supply_changed(void *psy) { assert(psy); notifications++; }
 static struct strategy_wireless_dev info;
 static void mutex_lock(int *p) { assert(!*p); ++*p; }
 static void mutex_unlock(int *p) { assert(*p==1); --*p; }
@@ -110,15 +127,21 @@ static void mca_strategy_func_process(int type, int event, int value) {
     tests = r'''
 static int cases;
 static void check(uint32_t bits, int tx, int fail, bool ready) {
-    struct sc96281 chip={.ready=ready};
+    struct sc96281 chip={.ready=ready,.psy=&info,.proc_data.power_good_flag=true};
+    retry=auth_calls=fod_calls=notifications=0;
     int expected[128]={0}, actual[128]={0}, sequence[128]={0}, n=0;
     int_map_t *map=tx?tx_irq_map:rx_irq_map;
     unsigned len=tx?ARRAY_SIZE(tx_irq_map):ARRAY_SIZE(rx_irq_map);
     mode=tx; raw=bits; failure=fail; count=cleared=0;
-    info=(struct strategy_wireless_dev){.online=1}; info.header.next=info.header.prev=&info.header;
+    info=(struct strategy_wireless_dev){.ready=true,.online=1}; info.header.next=info.header.prev=&info.header;
     info.irq_header.next=info.irq_header.prev=&info.irq_header;
     sc96281_interrupt_work(&chip.interrupt_work.work);
     strategy_wireless_process_irq(&info);
+    bool rx=ready && !tx && !fail;
+    assert(!chip.fod_lock && !info.irq_list_lock && !info.session_lock);
+    assert(retry==(ready && fail) && chip.irq_retries==retry);
+    assert(auth_calls==(rx && (bits & WP_IRQ_RX_AUTH)) && fod_calls==auth_calls);
+    assert(notifications==(rx && (bits & (WP_IRQ_RX_LDO_ON | WP_IRQ_RX_LDO_OFF | WP_IRQ_RX_AUTH))));
     assert(!chip.wireless_chg_int_lock && !chip.proc_data.int_flag);
     assert(!info.irq_node_cnt && !info.list_lock && list_empty(&info.irq_header));
     if (!fail && ready) for(unsigned i=0;i<len;i++) if(bits & map[i].irq_regval) {expected[map[i].irq_flag]++; sequence[n++]=map[i].irq_flag;}
@@ -145,6 +168,17 @@ int main(void) {
         check(UINT32_MAX,tx,0,false);
         for(int fail=1;fail<=3;fail++) check(UINT32_MAX,tx,fail,true);
     }
+    /* A pre-CONNECT event must wait for an online session. */
+    count=0; info.online=0;
+    strategy_wireless_split_irq_index(&info,BIT(RX_INT_LDO_ON));
+    strategy_wireless_process_irq(&info);
+    assert(!count && info.irq_node_cnt==1 && !info.session_lock); cases++;
+    info.online=1;
+    strategy_wireless_process_irq(&info);
+    assert(count==1 && decoded[0]==RX_INT_LDO_ON && !info.irq_node_cnt); cases++;
+    info.stopping=true;
+    strategy_wireless_split_irq_index(&info,BIT(RX_INT_LDO_ON));
+    assert(!info.irq_node_cnt); cases++;
     printf("PASS: %d IRQ cases; actual RX FIFO/decoder; TX indices; read/clear failures; ready guard\n",cases);
 }
 '''

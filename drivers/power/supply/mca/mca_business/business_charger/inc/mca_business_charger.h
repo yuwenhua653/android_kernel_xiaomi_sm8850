@@ -21,6 +21,7 @@
 
 #include <linux/types.h>
 #include <linux/wait.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <mca/strategy/strategy_class.h>
 #include <mca/common/mca_voter.h>
@@ -69,6 +70,16 @@ struct business_charger {
 	struct notifier_block debug_nb;
 	struct list_head header;
 	spinlock_t list_lock;
+	struct task_struct *thread;
+	unsigned int notifier_count;
+	bool stopping;
+	bool sysfs_created;
+	bool log_registered;
+	struct mca_debugfs_group *debugfs;
+	struct mutex rx_lock;
+	unsigned long rx_release_at;
+	bool rx_usb_present;
+	bool rx_settling;
 	wait_queue_head_t wait_que;
 	struct wakeup_source *online_wake_lock;
 	struct delayed_work delay_report_status_work;

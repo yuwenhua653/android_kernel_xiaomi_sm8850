@@ -5,6 +5,7 @@
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <mca/common/mca_log.h>
+#include <mca/common/mca_nezha_psy.h>
 #include <mca/protocol/protocol_class.h>
 #include <mca/protocol/protocol_pd_class.h>
 #include <mca/strategy/strategy_class.h>
@@ -31,14 +32,6 @@ static const char *const power_supply_usb_type_text[] = {
 	"PD_PPS",  "Unknown",	"ACA",	     "DCP",
 };
 
-/* Indexed by strategy_class_wireless_ops_get_wls_type() (xm_wls_charger_type). */
-static const char *const power_supply_wls_type_text[] = {
-	"Unknown",
-	"BPP",
-	"EPP",
-	"HPP",
-};
-
 static ssize_t real_type_show(const struct class *class,
 			      const struct class_attribute *attr, char *buf)
 {
@@ -56,6 +49,21 @@ static ssize_t real_type_show(const struct class *class,
 	return snprintf(buf, PAGE_SIZE, "%s\n", s);
 }
 static CLASS_ATTR_RO(real_type);
+
+static struct attribute *mca_qcom_type_attrs[] = {
+	&class_attr_real_type.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(mca_qcom_type);
+
+#if IS_ENABLED(CONFIG_MYRON_MCA_COMPLETE_SERVICES)
+/* Indexed by strategy_class_wireless_ops_get_wls_type() (xm_wls_charger_type). */
+static const char *const power_supply_wls_type_text[] = {
+	"Unknown",
+	"BPP",
+	"EPP",
+	"HPP",
+};
 
 static ssize_t usb_real_type_show(const struct class *class,
 				  const struct class_attribute *attr, char *buf)
@@ -603,6 +611,7 @@ static struct attribute *mca_qcom_sysfs_attrs[] = {
 	NULL,
 };
 ATTRIBUTE_GROUPS(mca_qcom_sysfs);
+#endif
 
 static int mca_qcom_sysfs_probe(struct platform_device *pdev)
 {
@@ -619,7 +628,11 @@ static int mca_qcom_sysfs_probe(struct platform_device *pdev)
 						     "mi,support_multi_typec",
 						     NULL) != NULL;
 	info->class.name = "qcom-battery";
-	info->class.class_groups = mca_qcom_sysfs_groups;
+	info->class.class_groups = mca_qcom_type_groups;
+#if IS_ENABLED(CONFIG_MYRON_MCA_COMPLETE_SERVICES)
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) || nezha_has_business_charger())
+		info->class.class_groups = mca_qcom_sysfs_groups;
+#endif
 	platform_set_drvdata(pdev, info);
 
 	ret = class_register(&info->class);
@@ -642,6 +655,7 @@ static const struct of_device_id match_table[] = {
 	{ .compatible = "mca,qcom_sysfs" },
 	{},
 };
+MODULE_DEVICE_TABLE(of, match_table);
 
 static struct platform_driver mca_qcom_sysfs_driver = {
 	.driver = {

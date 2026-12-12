@@ -22,6 +22,7 @@ code = r'''
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
+#define READ_ONCE(x) (x)
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +52,7 @@ for name in ['XM_WLS_CHGR_STAGE','WLS_FORWARD_CHARGER_MODE','mca_wireless_basic_
 code += re.search(r'enum mca_quick_chg_status\s*\{.*?\};',(b/'include/mca/strategy/strategy_class.h').read_text(),re.S)[0]
 code += r'''
 struct strategy_wireless_dev {
+ bool ready, stopping;
  struct delayed_work rx_alarm_work;
  int rx_max_iout[2],rx_temp,project_vendor,charge_limit_voter,input_limit_voter;
  int sw_cv_running,ffc_temp_low,ffc_temp_high;
@@ -104,7 +106,7 @@ for name in ['strategy_wireless_epp_train_tx_work','strategy_wireless_epp_musica
 code += r'''
 static int cases;
 static void init(struct strategy_wireless_dev *s) {
- *s=(struct strategy_wireless_dev){.rx_max_iout={1000,1500},.rx_temp=95,
+ *s=(struct strategy_wireless_dev){.ready=true,.rx_max_iout={1000,1500},.rx_temp=95,
   .project_vendor=WLS_CHIP_VENDOR_SC96281,.input_limit_voter=1,.charge_limit_voter=2,
   .ffc_temp_low=0,.ffc_temp_high=50};
  s->proc_data.forward_charger_mode=FORWARD_2_1_CHARGER_MODE;

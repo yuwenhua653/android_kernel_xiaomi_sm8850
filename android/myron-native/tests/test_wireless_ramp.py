@@ -31,7 +31,9 @@ code = r'''
 #define CHARGER_STATUS_TAPER 4
 #define container_of(p,t,m) ((t *)((char *)(p)-offsetof(t,m)))
 struct work_struct { int unused; };
-struct strategy_wireless_dev { int online,input_limit_voter;bool switching_bridge;
+struct strategy_wireless_dev {
+ bool ready, stopping;
+ int online,input_limit_voter;bool switching_bridge;
  struct { struct work_struct work; } wls_drawload_work;
  struct { int epp,tx_max_power; } proc_data; };
 static struct strategy_wireless_dev *active;
@@ -66,7 +68,7 @@ for name in ['strategy_wireless_stepper_pmic_icl','strategy_wireless_bridge_icl_
 code += r'''
 static int cases;
 static void reset(struct strategy_wireless_dev *s) {
- *s=(struct strategy_wireless_dev){.online=1};active=s;
+ *s=(struct strategy_wireless_dev){.ready=true,.online=1};active=s;
  calls=fail_at=sleeps=unplug_at=bridge_read_ret=bridge_status=vout_ret=iout_ret=0;
  set_ret=sets=vote_ret=release_calls=bridge_calls=bridge_ret=status_reads=status_ret=0;
  vout=6000;iout=300;

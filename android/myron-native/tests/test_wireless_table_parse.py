@@ -47,6 +47,9 @@ struct device_node { struct prop *props; int count; };
 struct mca_wireless_quick_charge_info {
  struct mca_wireless_quick_charge_batt_para_info batt_para[2],base_flip_para[2];
  int support_base_flip,batt_para_cc_thr[2];
+ struct {
+  struct mca_wireless_quick_charge_volt_para_info *cur_volt_para[2], *cur_volt_paraller[2];
+ } proc_data;
 };
 static int alloc_calls,read_calls,fail_alloc,fail_read,live,cases;
 static void *allocations[256];
@@ -96,7 +99,7 @@ for j,(node,props) in enumerate(fixture['nodes'].items()):
         entries.append('{'+json.dumps(name)+f',{len(values)},'+(f'p{j}_{i},NULL' if kind=='strings' else f'NULL,p{j}_{i}')+'}')
     code+=f'static struct prop props{j}[]={{'+','.join(entries)+'};\n'
     code+=f'static struct device_node node{j}={{props{j},sizeof(props{j})/sizeof(props{j}[0])}};\n'
-for n in ['mca_wireless_quick_charge_parse_stage_para','mca_wireless_quick_charge_parse_volt_para','mca_wireless_quick_charge_free_temp_para','mca_wireless_quick_charge_parse_temp_para']:
+for n in ['mca_wireless_quick_charge_parse_stage_para','mca_wireless_quick_charge_parse_volt_para','mca_wireless_quick_free_batt','mca_wireless_quick_charge_parse_temp_para']:
     code+=function(s,n)+'\n'
 code+=r'''
 static void reset(void) { alloc_calls=read_calls=fail_alloc=fail_read=0; }
@@ -106,6 +109,7 @@ static void check_table(struct device_node *n,const char *name) {
  assert(info.batt_para[0].temp_para_size==7 && live>0);
  int na=alloc_calls,nr=read_calls;
  struct mca_wireless_quick_charge_batt_para_info original=info.batt_para[0];int initial_live=live;
+ info.proc_data.cur_volt_para[0]=&original.temp_info[0].volt_info;
  /* Every failure must leave an already published table and its data intact. */
  for(int i=1;i<=na;i++){
   reset();fail_alloc=i;
@@ -130,7 +134,11 @@ static void check_table(struct device_node *n,const char *name) {
  for(int mode=-1;mode<=3;mode+=4){
   assert(mca_wireless_quick_charge_parse_temp_para(n,0,name,&info,mode)==-EINVAL);cases++;
  }
- mca_wireless_quick_charge_free_temp_para(&info.batt_para[0]);assert(!live);cases++;
+ assert(info.proc_data.cur_volt_para[0]==&original.temp_info[0].volt_info);
+ reset();
+ assert(!mca_wireless_quick_charge_parse_temp_para(n,0,name,&info,0));
+ assert(!info.proc_data.cur_volt_para[0] && live==initial_live);cases++;
+ mca_wireless_quick_free_batt(&info.batt_para[0]);assert(!live);cases++;
 }
 int main(void) {
  check_table(&node0,"wls_batt_para_atl");check_table(&node0,"wls_batt_para_cos");

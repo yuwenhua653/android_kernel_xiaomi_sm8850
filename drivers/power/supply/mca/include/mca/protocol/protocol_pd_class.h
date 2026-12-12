@@ -2,6 +2,7 @@
 #define _MCA_PROTOCOL_PROTOCOL_PD_CLASS_H_
 
 #include <linux/types.h>
+#include <linux/usb/pd.h>
 #include <mca/protocol/protocol_class.h>
 
 #define PROTOCOL_PD_MAX_PDO_NUMS	7
@@ -9,6 +10,7 @@
 #define USBPD_UVDM_SS_LEN 8
 #define USBPD_UVDM_AUTH_FIRST 4
 #define USBPD_UVDM_AUTH_WORDS 4
+#define USBPD_UVDM_REQUEST_KEEP_PDO 0xfe
 
 enum mca_pd_dr_request {
 	XM_REQUEST_PD_DR_UNKNOWN = 0,
@@ -41,6 +43,17 @@ struct pd_pdo {
 	/* Stock provider record discriminator: 0=fixed, 3=augmented. */
 	int pdo_type;
 };
+
+/* Source capability format returned by the OS4 charger firmware. */
+static inline bool protocol_pd_usable_pdo(const struct pd_pdo *pdo)
+{
+	if (pdo->min_volt <= 0 || pdo->max_current <= 0)
+		return false;
+	if (pdo->pdo_type == PDO_TYPE_FIXED)
+		return pdo->min_volt == pdo->max_volt;
+	return pdo->pdo_type == PDO_TYPE_APDO && pdo->max_volt > pdo->min_volt &&
+		pdo->max_volt <= 22000 && pdo->max_current >= 500;
+}
 
 struct usbpd_vdm_data {
 	int ta_version;
@@ -110,6 +123,16 @@ struct protocol_class_pd_ops {
 	int (*protocol_pd_get_support_keep_pdo)(int *support, void *data);
 };
 
+struct protocol_pd_identity_ops {
+	int (*get_usb_vendor_id)(unsigned int *value, void *data);
+	int (*get_product_vdo)(unsigned int *value, void *data);
+};
+
+int protocol_class_pd_register_identity_ops(unsigned int port_num,
+		struct protocol_class_pd_ops *ops, void *data,
+		const struct protocol_pd_identity_ops *identity);
+int protocol_class_pd_get_usb_vendor_id(unsigned int port_num, unsigned int *usb_vendor_id);
+int protocol_class_pd_get_product_vdo(unsigned int port_num, unsigned int *product_vdo);
 int protocol_class_pd_register_ops(unsigned int port_num, struct protocol_class_pd_ops *ops, void *data);
 int protocol_class_pd_get_pps_max_power(unsigned int port_num, unsigned int *max_power);
 int protocol_class_pd_set_pps_pdo_select(unsigned int port_num, int volt, int curr);

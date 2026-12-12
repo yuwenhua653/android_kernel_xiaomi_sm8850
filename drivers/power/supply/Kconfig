@@ -1018,4 +1018,103 @@ config FUEL_GAUGE_MM8013
 	  the state of charge, temperature, cycle count, actual and design
 	  capacity, etc.
 
+config XIAOMI_MCA_CORE
+	tristate "Xiaomi MCA charging framework"
+	depends on SYSFS && OF && MI_HARDWARE_ID
+	default MYRON_MCA_BASE
+	help
+	  Build the MCA sysfs, notifier, hardware identification, logging,
+	  device tree, voting and workqueue modules.
+
+config XIAOMI_MCA_CLASSES
+	tristate "Xiaomi MCA charger and protocol classes"
+	depends on XIAOMI_MCA_CORE && TREE_SRCU
+	default MYRON_MCA_PLATFORM
+	help
+	  Build the charger, charge pump, gauge, load switch, BC1.2, PD and
+	  QC class interfaces. Hardware drivers register their operations
+	  separately.
+
+config XIAOMI_MCA_SC8581
+	tristate "Southchip SC8581 family charge pump"
+	depends on XIAOMI_MCA_CLASSES && I2C && GPIOLIB
+	default MYRON_CHARGE_IC
+	help
+	  Register the board charge pump with the MCA platform class.
+	  Supports the SC8585 master used on Nezha.
+
+config XIAOMI_MCA_ADSP_PD
+	tristate "Xiaomi MCA Qualcomm ADSP Power Delivery provider"
+	depends on XIAOMI_MCA_CLASSES && QTI_PMIC_GLINK
+	default MYRON_MCA_SERVICES
+	help
+	  Build the MCA GLINK transport and the USB PD protocol provider.
+
+config XIAOMI_MCA_PD_AUTH
+	tristate "Xiaomi MCA USB PD adapter authentication interface"
+	depends on XIAOMI_MCA_ADSP_PD && SYSFS
+	default MYRON_MCA_SERVICES
+	help
+	  Expose the adapter challenge and response interface to the vendor verifier.
+
+config XIAOMI_MCA_QCOM_SYSFS
+	tristate "Xiaomi MCA Qualcomm battery class"
+	depends on XIAOMI_MCA_CLASSES && SYSFS
+	default MYRON_MCA_COMPLETE_SERVICES
+	help
+	  Provide the adapter type used by the vendor verifier. Additional
+	  policy attributes require the complete MCA services.
+
+config XIAOMI_MCA_CHARGE_INTERFACE
+	tristate "Xiaomi MCA charge control interface"
+	depends on XIAOMI_MCA_CORE && TREE_SRCU
+	default MYRON_MCA_INTERFACE
+	help
+	  Expose registered charger policy callbacks through the MCA interface.
+	  Does not provide a policy, and reports absent operations as unsupported.
+
+config XIAOMI_MCA_STRATEGY_CLASS
+	tristate "Xiaomi MCA charging strategy registries"
+	depends on XIAOMI_MCA_CORE && TREE_SRCU
+	default MYRON_MCA_SERVICES
+	help
+	  Build strategy dispatch and fuel-gauge strategy registries. This does
+	  not enable charging policy or board-specific protection monitors.
+
+config XIAOMI_MCA_NEZHA_FG_PSY
+	tristate "Nezha MCA fuel gauge bridge"
+	depends on TARGET_PRODUCT_NEZHA && OF && XIAOMI_MCA_STRATEGY_CLASS
+	depends on BATTERY_BQ27XXX_I2C && XIAOMI_MCA_CLASSES
+	help
+	  Expose the existing BQ27Z561 power supply to MCA strategy consumers.
+	  Supply battery telemetry and the OS4 verifier interface for a single
+	  pack. Gate gauge fast-mode writes on the verdict and board rating.
+
+config XIAOMI_MCA_NEZHA_SUBPMIC
+	tristate "Nezha OS4 sub-PMIC basic charging provider"
+	depends on TARGET_PRODUCT_NEZHA && XIAOMI_MCA_ADSP_PD && XIAOMI_MCA_STRATEGY_CLASS
+	help
+	  Provide USB telemetry, BC1.2 charger type and basic buck operations
+	  using the Nezha OS4 firmware protocol. Charging policy and wireless
+	  receiver support must be supplied separately.
+
+config XIAOMI_MCA_NEZHA_WIRED_POLICY
+	tristate "Nezha OS4 wired charging policy"
+	depends on XIAOMI_MCA_NEZHA_SUBPMIC && XIAOMI_MCA_NEZHA_FG_PSY
+	depends on XIAOMI_MCA_CHARGE_INTERFACE && XIAOMI_MCA_PD_AUTH && XIAOMI_MCA_SC8581
+	depends on MIEV && SCSI && THERMAL && m
+	help
+	  Build the Nezha single-pack buck and charge-pump strategies, wired
+	  charger event routing, JEITA, thermal and board protection modules.
+	  The SC96281 driver retains ownership of the wireless supply.
+
+config XIAOMI_MCA_WIRED_STRATEGIES
+	def_tristate MYRON_MCA_COMPLETE_SERVICES || XIAOMI_MCA_NEZHA_WIRED_POLICY
+
+config XIAOMI_MCA_WIRED_PROTECTION
+	def_tristate MYRON_MCA_SERVICES || XIAOMI_MCA_NEZHA_WIRED_POLICY
+
+config XIAOMI_MCA_CHARGE_MIEVENT
+	def_tristate MYRON_MCA_PLATFORM || XIAOMI_MCA_NEZHA_WIRED_POLICY
+
 endif # POWER_SUPPLY

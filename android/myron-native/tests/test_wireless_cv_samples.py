@@ -21,6 +21,7 @@ code = r'''
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
+#define READ_ONCE(x) (x)
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -49,6 +50,7 @@ for name in ['XM_WLS_CHGR_STAGE','batt_chgr_status']:
 code += re.search(r'enum mca_quick_chg_status\s*\{.*?\};',(b/'include/mca/strategy/strategy_class.h').read_text(),re.S)[0]
 code += r'''
 struct strategy_wireless_dev {
+ bool ready, stopping;
  struct delayed_work monitor_work,sw_cv_work,base_flip_sw_cv_work;
  int thermal_phone_flag,input_limit_voter,chg_enable_voter,wls_input_suspend_voter;
  int vterm_voter,iterm_voter,charge_limit_voter,sw_cv_running,support_base_flip;
@@ -92,7 +94,7 @@ for name in ['strategy_wireless_buckchg_sw_cv_workfunc','strategy_wireless_buckc
 code += r'''
 static int cases;
 static void init(struct strategy_wireless_dev *s) {
- *s=(struct strategy_wireless_dev){.input_limit_voter=1,.chg_enable_voter=2,
+ *s=(struct strategy_wireless_dev){.ready=true,.input_limit_voter=1,.chg_enable_voter=2,
   .wls_input_suspend_voter=3,.vterm_voter=4,.iterm_voter=5,.charge_limit_voter=6,
   .pmic_fv_compensation=20};
  s->proc_data.chgr_stage=WLS_NORMAL_MODE;s->proc_data.vbat_cell_mv=4444;s->proc_data.ibat_ma=-777777;

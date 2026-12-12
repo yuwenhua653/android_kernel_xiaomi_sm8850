@@ -29,6 +29,8 @@ def main():
 #define mca_log_info(...) ((void)0)
 #define mutex_lock(p) (++*(p))
 #define mutex_unlock(p) (--*(p))
+static bool nezha;
+#define IS_ENABLED(x) (nezha)
 #define PRIVATE_CMD_CTRL_PRI_PKT 1
 #define TX_ACTION_NO_REPLY 2
 #define TRANS_DATA_LENGTH_1BYTE 0x18
@@ -41,7 +43,7 @@ enum {FACTORY_TEST_CMD_RX_IOUT=1,FACTORY_TEST_CMD_RX_VOUT,
 '''
     mocks = r'''
 struct sc96281 {
- struct { bool power_good_flag; int tx_speed, adapter_type; } proc_data;
+ struct { bool power_good_flag; int tx_speed, adapter_type; uint8_t wire_adapter; } proc_data;
  int data_transfer_lock;
  ask_pkt_t sent_pri_packet;
  struct {uint8_t fw_rx_id,fw_tx_id,hw_id_h,hw_id_l;} *wls_fw_data;
@@ -99,6 +101,14 @@ int main(void) {
   read_result=0;
   assert(sc96281_process_factory_cmd(cmd,&sc)==0 && sends==1);
   assert(last_sent.msg[0]==cmd && last_sent.msg[1]==0x34 && last_sent.msg[2]==0x12);cases++;
+ }
+ sc.proc_data.adapter_type=7;
+ sc.proc_data.wire_adapter=9;
+ for(int mode=0;mode<2;mode++) {
+  nezha=mode;
+  assert(sc96281_process_factory_cmd(FACTORY_TEST_CMD_ADAPTER_TYPE,&sc)==0);
+  assert(last_sent.msg[0]==FACTORY_TEST_CMD_ADAPTER_TYPE);
+  assert(last_sent.msg[1]==(mode?9:7));cases++;
  }
  printf("PASS: %d production state cases; signed temperature; retry/cache; failed samples\n",cases);
 }
