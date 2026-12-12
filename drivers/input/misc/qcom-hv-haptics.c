@@ -800,6 +800,15 @@ struct haptics_play_info {
 	bool			in_calibration;
 };
 
+/* Boot calibration status consumed by the Xiaomi audio HAL. */
+enum haptics_f0_status {
+	HAPTICS_F0_RANGE_ERROR_AFTER_AUTO_RES = -2,
+	HAPTICS_F0_RANGE_ERROR = -1,
+	HAPTICS_F0_INIT = 0,
+	HAPTICS_F0_FINISHED = 1,
+	HAPTICS_F0_VALID = 2,
+};
+
 struct haptics_hw_config {
 	struct hv_clamp_cfg	clamp;
 	struct brake_cfg	brake;
@@ -808,6 +817,7 @@ struct haptics_hw_config {
 	u32			custom_vmax_mv;
 	u32			f0_vmax_mv;
 	u32			f0_min_hz, f0_max_hz, f0_default_hz, f0_cal_count;
+	enum haptics_f0_status	f0_check;
 	u32			t_lra_us;
 	u32			cl_t_lra_us;
 	u32			lra_min_mohms;
@@ -1317,16 +1327,25 @@ static int haptics_adjust_lra_period(struct haptics_chip *chip, u32 *t_lra_us)
 	((chip->wa_flags & SLEEP_CLK_32K_SCALE) ? 600 : 586)
 #define CL_TLRA_ERROR_RANGE_PCT			20
 /* Songyuan's Nezha calibration bounds, without weakening generic guards. */
-static void haptics_nezha_calibration_fallback(struct haptics_hw_config *config)
+static void haptics_nezha_calibration_fallback(struct haptics_hw_config *config,
+					      bool auto_res_done)
 {
 	u32 hz;
 
-	if (!config->f0_default_hz || !config->cl_t_lra_us)
+	if (!config->cl_t_lra_us)
 		return;
+	if (!config->f0_default_hz) {
+		WRITE_ONCE(config->f0_check, HAPTICS_F0_FINISHED);
+		return;
+	}
 	hz = USEC_PER_SEC / config->cl_t_lra_us;
 	if (hz < config->f0_min_hz || hz > config->f0_max_hz) {
 		config->cl_t_lra_us = USEC_PER_SEC / config->f0_default_hz;
 		config->rc_clk_cal_count = config->f0_cal_count;
+		WRITE_ONCE(config->f0_check, auto_res_done ?
+			   HAPTICS_F0_RANGE_ERROR_AFTER_AUTO_RES : HAPTICS_F0_RANGE_ERROR);
+	} else {
+		WRITE_ONCE(config->f0_check, HAPTICS_F0_VALID);
 	}
 }
 
@@ -1339,6 +1358,9 @@ static int haptics_get_closeloop_lra_period(
 	bool auto_res_done;
 	u64 tmp;
 	int rc;
+
+	if (in_boot && IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		WRITE_ONCE(config->f0_check, HAPTICS_F0_INIT);
 
 	/* read RC_CLK_CAL enabling mode */
 	rc = haptics_read(chip, chip->cfg_addr_base,
@@ -1479,8 +1501,8 @@ static int haptics_get_closeloop_lra_period(
 		return -EINVAL;
 	}
 
-	if (in_boot)
-		haptics_nezha_calibration_fallback(config);
+	if (in_boot && IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA))
+		haptics_nezha_calibration_fallback(config, auto_res_done);
 
 	if ((abs(config->t_lra_us - config->cl_t_lra_us) * 100 / config->t_lra_us) >
 			CL_TLRA_ERROR_RANGE_PCT) {
@@ -6618,6 +6640,18 @@ static ssize_t lra_frequency_hz_show(const struct class *c,
 }
 static CLASS_ATTR_RO(lra_frequency_hz);
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+static ssize_t mi_f0_check_show(const struct class *c,
+				const struct class_attribute *attr, char *buf)
+{
+	const struct haptics_chip *chip = container_of_const(c, struct haptics_chip,
+							   hap_class);
+
+	return sysfs_emit(buf, "%d\n", READ_ONCE(chip->config.f0_check));
+}
+static CLASS_ATTR_RO(mi_f0_check);
+#endif
+
 static ssize_t lra_f0_cal_in_play_show(const struct class *c,
 	const struct class_attribute *attr, char *buf)
 {
@@ -6770,6 +6804,9 @@ static CLASS_ATTR_RW(swr_play);
 static struct attribute *hap_class_attrs[] = {
 	&class_attr_lra_calibration.attr,
 	&class_attr_lra_frequency_hz.attr,
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	&class_attr_mi_f0_check.attr,
+#endif
 	&class_attr_lra_f0_cal_in_play.attr,
 	&class_attr_lra_impedance.attr,
 	&class_attr_primitive_duration.attr,

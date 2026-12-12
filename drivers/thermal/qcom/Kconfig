@@ -21,6 +21,12 @@ config QCOM_SPMI_ADC_TM5
 	  Thermal client sets threshold temperature for both warm and cool and
 	  gets updated when a threshold is reached.
 
+config XIAOMI_NEZHA_THERMAL_MESSAGE
+	tristate "Xiaomi Nezha board thermal interface"
+	depends on TARGET_PRODUCT_NEZHA && OF && THERMAL
+	help
+	  Expose the calibrated board sample published by mi_thermald.
+
 config QCOM_SPMI_TEMP_ALARM
 	tristate "Qualcomm SPMI PMIC Temperature Alarm"
 	depends on OF && SPMI && IIO

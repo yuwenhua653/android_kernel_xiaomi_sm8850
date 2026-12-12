@@ -28,3 +28,5 @@ qti_qmi_cdev-y := qmi_cooling.o thermal_mitigation_device_service_v01.o
 obj-$(CONFIG_QTI_QMI_SENSOR_V2) += qti_qmi_sensor_v2.o
 qti_qmi_sensor_v2-y := qmi_sensors_v2.o thermal_sensor_service_v02.o
 obj-$(CONFIG_QTI_THERMAL_VENDOR_HOOK) += qti_thermal_vendor_hooks.o
+CFLAGS_mi_thermal_interface.o += -I$(srctree)/drivers/power/supply/mca/include
+obj-$(CONFIG_XIAOMI_NEZHA_THERMAL_MESSAGE) += mi_thermal_interface.o

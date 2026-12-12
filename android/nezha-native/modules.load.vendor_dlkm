@@ -122,6 +122,7 @@ qti_qmi_cdev.ko
 qti_qmi_sensor_v2.ko
 qti_userspace_cdev.ko
 qti_thermal_vendor_hooks.ko
+mi_thermal_interface.ko
 qti_dynamic_hw_trip.ko
 msm_geni_serial.ko
 msm_sharedmem.ko
