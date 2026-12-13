@@ -11408,7 +11408,26 @@ static void __exit ufshcd_core_exit(void)
 	scsi_unregister_driver(&ufs_dev_wlun_template.gendrv);
 }
 
+#if defined(CONFIG_TARGET_PRODUCT_MYRON) && !defined(MODULE)
+/*
+ * Myron OS4 firmware can pass initcall_blacklist=ufshcd_core_init.
+ * The built-in core must register ufs_device_wlun before disk LUNs
+ * can bind. Keep one entry at the usual device initcall level.
+ */
+static int __init myron_ufshcd_core_init(void)
+{
+	int ret = ufshcd_core_init();
+
+	if (ret)
+		pr_err("myron: UFS device WLUN driver registration failed (%d)\n", ret);
+	else
+		pr_info("myron: UFS device WLUN driver registered\n");
+	return ret;
+}
+module_init(myron_ufshcd_core_init);
+#else
 module_init(ufshcd_core_init);
+#endif
 module_exit(ufshcd_core_exit);
 
 MODULE_AUTHOR("Santosh Yaragnavi <santosh.sy@samsung.com>");
