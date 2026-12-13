@@ -1050,6 +1050,14 @@ config XIAOMI_MCA_ADSP_PD
 	help
 	  Build the MCA GLINK transport and the USB PD protocol provider.
 
+config XIAOMI_MCA_MYRON_OS406
+	bool "Myron OS4.0.6 charging firmware protocol"
+	depends on TARGET_PRODUCT_MYRON
+	help
+	  Select the sub-PMIC and USB PD property maps for Myron running
+	  OS4.0.6 firmware. The legacy charge pump presence property is
+	  input suspend on this firmware. Leave this off for OS3.
+
 config XIAOMI_MCA_PD_AUTH
 	tristate "Xiaomi MCA USB PD adapter authentication interface"
 	depends on XIAOMI_MCA_ADSP_PD && SYSFS

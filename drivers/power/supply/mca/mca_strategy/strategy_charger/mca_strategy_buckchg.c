@@ -16,6 +16,7 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/atomic.h>
 #include <linux/module.h>
 #include <linux/stat.h>
 #include <linux/init.h>
@@ -3686,13 +3687,43 @@ static const struct of_device_id match_table[] = {
 	{},
 };
 
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+static int myron_buckchg_probe(struct platform_device *pdev)
+{
+	static atomic_t waited = ATOMIC_INIT(0);
+	int i, ret;
+
+	if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) <= 0) {
+		/* Only wait on first probe. Subsequent attempts may defer immediately. */
+		if (atomic_xchg(&waited, 1))
+			return -EPROBE_DEFER;
+		pr_info("MYRON_CHG5 waiting for sub-PMIC\n");
+		for (i = 0; i < 16; i++) {
+			msleep(20);
+			if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) > 0)
+				break;
+		}
+		if (i == 16)
+			return -EPROBE_DEFER;
+	}
+
+	ret = strategy_buckchg_class_probe(pdev);
+	pr_info("MYRON_CHG5 sub-PMIC ready, buck probe rc=%d\n", ret);
+	return ret;
+}
+#endif
+
 static struct platform_driver strategy_buckchg_class_driver = {
 	.driver	= {
 		.name = "strategy_buckchg_class",
 		.owner = THIS_MODULE,
 		.of_match_table = match_table,
 	},
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+	.probe = myron_buckchg_probe,
+#else
 	.probe = strategy_buckchg_class_probe,
+#endif
 	.remove = strategy_buckchg_class_remove,
 	.shutdown = strategy_buckchg_class_shutdown,
 };
@@ -3712,3 +3743,6 @@ module_exit(strategy_buckchg_class_exit);
 MODULE_DESCRIPTION("strategy buckchg class");
 MODULE_AUTHOR("liyuze1@xiaomi.com");
 MODULE_LICENSE("GPL v2");
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+MODULE_SOFTDEP("pre: mca_qcom_subpmic_proxy");
+#endif

@@ -54,6 +54,36 @@ enum mca_subpmic_prop {
 	SUBPMIC_PROP_OTG_BOOST_EN_STATUS = 0x200d,
 	SUBPMIC_PROP_OTG_GATE_EN_STATUS = 0x200e,
 	SUBPMIC_PROP_BOOST_ENABLE = 0x200f,
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+	/* Myron OS4.0.6. OTG and CID are read from the ADSP. */
+	SUBPMIC_PROP_OTG_CFG = 0x2010,
+	SUBPMIC_PROP_CID_CFG = 0x2011,
+	SUBPMIC_PROP_BOOST_VOLTAGE = 0x2012,
+	SUBPMIC_PROP_QC_VOLT = 0x2013,
+	SUBPMIC_PROP_AICL_ENABLE = 0x2014,
+	SUBPMIC_PROP_RERUN_AICL = 0x2015,
+	SUBPMIC_PROP_RESTART_AICL = 0x2016,
+	SUBPMIC_PROP_USB_AICL_CONT_THD = 0x2017,
+	SUBPMIC_PROP_OPT_FWS = 0x2019,
+	SUBPMIC_PROP_USB_ADAP_OVERRIDE = 0x201a,
+	SUBPMIC_PROP_QC3_VOLT = 0x201b,
+	SUBPMIC_PROP_INPUT_SUSPEND = 0x201c,
+	SUBPMIC_PROP_CP_STATE = 0x201d,
+	SUBPMIC_PROP_QC_VOLT_CMD = 0x201e,
+	SUBPMIC_PROP_LPD_SBU1 = 0x201f,
+	SUBPMIC_PROP_LPD_SBU2 = 0x2020,
+	SUBPMIC_PROP_LPD_CC1 = 0x2021,
+	SUBPMIC_PROP_LPD_CC2 = 0x2022,
+	SUBPMIC_PROP_LPD_DP = 0x2023,
+	SUBPMIC_PROP_LPD_DM = 0x2024,
+	SUBPMIC_PROP_LPD_CONTROL = 0x2025,
+	SUBPMIC_PROP_LPD_UART_CONTROL = 0x2026,
+	SUBPMIC_PROP_PACK_VBAT = 0x2027,
+	SUBPMIC_PROP_PACK_IBAT = 0x2028,
+	SUBPMIC_PROP_EU_MODEL = 0x2029,
+	SUBPMIC_PROP_AICL_STATUS = 0x202a, /* Four-word response */
+	SUBPMIC_PROP_PACK_TBAT = 0x202b,
+#else
 	SUBPMIC_PROP_BOOST_VOLTAGE = 0x2010,
 	SUBPMIC_PROP_QC_VOLT = 0x2011,
 	SUBPMIC_PROP_AICL_ENABLE = 0x2012,
@@ -81,6 +111,7 @@ enum mca_subpmic_prop {
 	SUBPMIC_PROP_EU_MODEL = 0x2028,
 	SUBPMIC_PROP_AICL_STATUS = 0x2029,
 	SUBPMIC_PROP_PACK_TBAT = 0x202a,
+#endif
 	SUBPMIC_PROP_USB_ONLINE = 0x20001,
 	SUBPMIC_PROP_BUS_VOLT = 0x20002,
 	SUBPMIC_PROP_USB_SNS_VOLT = 0x20003,
@@ -421,6 +452,10 @@ static int qcom_subpmic_get_pack_tbat(void *data, int *val)
 
 static int qcom_subpmic_get_aicl_status(void *data, int *val)
 {
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+	/* The OS4.0.6 ICL record is four words. This API returns one. */
+	return val ? -EOPNOTSUPP : -EINVAL;
+#else
 	int value, ret;
 
 	if (!val)
@@ -430,6 +465,7 @@ static int qcom_subpmic_get_aicl_status(void *data, int *val)
 	if (!ret)
 		*val = value;
 	return ret;
+#endif
 }
 
 static int qcom_subpmic_get_otg_gate_enable_status(void *data, int *val)
@@ -912,6 +948,24 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 	}
 	mca_log_err("Success to send cp state, rc=%d\n", 0);
 
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+	rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_OTG_CFG,
+				      &sc->otg_cfg.otg_boost_src,
+				      sizeof(sc->otg_cfg.otg_boost_src));
+	if (rc != 0) {
+		mca_log_err("Failed to read otg cfg, rc=%d\n", rc);
+		goto retry;
+	}
+	mca_log_err("MYRON_CHG6 read OTG cfg, rc=%d\n", rc);
+
+	rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_CID_CFG, &sc->support_cid,
+				      sizeof(sc->support_cid));
+	if (rc != 0) {
+		mca_log_err("Failed to read cid cfg, rc=%d\n", rc);
+		goto retry;
+	}
+	mca_log_err("MYRON_CHG6 read CID cfg, rc=%d\n", rc);
+#else
 	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_OTG_CFG, &sc->otg_cfg,
 				       sizeof(sc->otg_cfg));
 	if (rc != 0) {
@@ -930,15 +984,19 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 		goto retry;
 	}
 	mca_log_err("Success to send cid cfg, rc=%d\n", 0);
-
+#endif
 	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_EU_MODEL, &sc->eu_model,
 				       sizeof(sc->eu_model));
 	if (rc != 0) {
 		mca_log_err("Failed to send eu model, rc=%d\n", rc);
 		goto retry;
 	}
+#ifdef CONFIG_XIAOMI_MCA_MYRON_OS406
+	mca_log_err("MYRON_CHG6 406 sync done, rc=%d\n", 0);
+#else
 	mca_log_err("Success to send eu model, rc=%d\n", 0);
 success:
+#endif
 	spin_lock_irqsave(&sc->sync_lock, flags);
 	if (generation == sc->sync_generation)
 		sc->sync_retries = 0;
