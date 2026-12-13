@@ -11264,24 +11264,25 @@ static void __exit ufshcd_core_exit(void)
 	scsi_unregister_driver(&ufs_dev_wlun_template.gendrv);
 }
 
-#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && !defined(MODULE)
+#if !defined(MODULE) && \
+	(defined(CONFIG_TARGET_PRODUCT_MYRON) || defined(CONFIG_TARGET_PRODUCT_NEZHA))
 /*
- * Nezha firmware blacklists ufshcd_core_init. This build uses the
- * built-in UFS core to register ufs_device_wlun. Without that supplier
- * every disk LUN stays deferred. Use a board-specific initcall name
- * at the same init level and keep the common registration path.
+ * Myron and Nezha firmware can blacklist ufshcd_core_init by name.
+ * These kernels use the built-in core to register ufs_device_wlun.
+ * Keep the normal init level and register the supplier exactly once,
+ * otherwise all disk LUNs remain deferred.
  */
-static int __init nezha_ufshcd_core_init(void)
+static int __init sm8850_ufshcd_core_init(void)
 {
 	int ret = ufshcd_core_init();
 
 	if (ret)
-		pr_err("nezha: UFS device WLUN driver registration failed (%d)\n", ret);
+		pr_err("sm8850: UFS device WLUN driver registration failed (%d)\n", ret);
 	else
-		pr_info("nezha: UFS device WLUN driver registered\n");
+		pr_info("sm8850: UFS device WLUN driver registered\n");
 	return ret;
 }
-module_init(nezha_ufshcd_core_init);
+module_init(sm8850_ufshcd_core_init);
 #else
 module_init(ufshcd_core_init);
 #endif
