@@ -8,7 +8,7 @@ import os,re,subprocess,tempfile
 root=Path(__file__).resolve().parents[1]
 base=root/'drivers/power/supply/mca/mca_strategy/strategy_charger'
 def fn(s,n):
- m=re.search(r'static\s+(?:int|void)\s+'+n+r'\([^;]*?\n\{',s);assert m,n
+ m=re.search(r'static\s+(?:int|void|bool)\s+'+n+r'\([^;]*?\n\{',s);assert m,n
  p=m.end();d=1
  while d:
   if s[p]=='{':d+=1
@@ -25,6 +25,8 @@ pre=r'''
 #include <errno.h>
 #define GFP_KERNEL 0
 #define EPROBE_DEFER 517
+#define IS_ENABLED(x) (x)
+#define STRATEGY_STATUS_TYPE_CHARGING 2
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define IS_ERR(x) ((uintptr_t)(x)>=(uintptr_t)-4095)
@@ -52,6 +54,13 @@ pre=r'''
 #define mca_log_err(...) ((void)0)
 struct device { void *data; };
 struct platform_device { struct device dev; };
+static int dev_err_probe(struct device *dev,int err,const char *msg) {assert(dev&&err<0&&msg);return err;}
+static int pmic_ready=1,buck_ready_state=1;
+static int platform_class_buckchg_ops_is_init_ok(int role) {assert(role==MAIN_BUCK_CHARGER);return pmic_ready;}
+static int mca_strategy_func_get_status(int role,int key,int *v) {
+ assert(role==STRATEGY_FUNC_TYPE_BUCK_CHARGE&&key==STRATEGY_STATUS_TYPE_CHARGING);
+ *v=buck_ready_state;return 0;
+}
 struct notifier_block { void *notifier_call; int priority; };
 struct mca_charge_if_ops { void *data; };
 struct mca_smartchg_if_ops { void *data; };
@@ -136,6 +145,7 @@ for kind in ('buck','qc'):
  cbs=set(re.findall(r'mca_create_owned_votable\(\s*"[^"]+",\s*\w+,\s*(\w+)',init))
  callbacks=''.join('static int '+n+'(struct mca_votable *v,void *d,int x,const char *s){(void)v;(void)d;(void)x;(void)s;return 0;}\n' for n in sorted(cbs))
  if kind=='buck':
+  body=fn(s,'strategy_buckchg_waiting_for_pmic')+fn(s,'strategy_buckchg_init_auth_limits')+body
   h=(base/'inc/mca_strategy_buckchg.h').read_text();defs='\n'.join(re.findall(r'^#define STATEGY_\w+[^\n]*',h,re.M))+'\n'
   voters=['chg_enable_voter','input_suppend_voter','input_limit_voter','charge_limit_voter','iterm_voter','vterm_voter','input_voltage_voter','buck_5v_in_voter','buck_5v_ich_voter','buck_9v_in_voter','buck_9v_ich_voter']
   ws=re.findall(r'INIT_DELAYED_WORK\(&info->(\w+),',probe)
@@ -198,9 +208,15 @@ static void mca_quick_charge_shutdown(void) {}
  for(int n=1;n<=total;n++){reset(n);int ret='''+names[2]+'''(&p);assert(ret==-EIO);if(nworks&&disable_count)check_drained();else assert(!active_slots);}
  reset(0);assert(!'''+names[2]+'''(&p));'''+names[3]+'''(&p);check_drained();
 '''
+ ready='pmic_ready' if kind=='buck' else 'buck_ready_state'
+ test+=f''' if(CONFIG_TARGET_PRODUCT_NEZHA) {{
+  reset(0);{ready}=0;assert({names[2]}(&p)==-EPROBE_DEFER&&!allocated&&!steps);{ready}=1;
+ }}
+'''
  if kind=='qc':test+=''' reset(0);borrowed_flip=false;assert(!mca_quick_charge_probe(&p));mca_quick_charge_remove(&p);check_drained();reset(0);folded=true;borrowed_flip=false;assert(mca_quick_charge_probe(&p)==-EPROBE_DEFER&&!active_slots);'''
  test+=' reset(0);puts("PASS: actual '+kind+' probe fault injection, 11 owned voters, registry unwind, disabled work and re-probe");}\n'
  with tempfile.TemporaryDirectory(prefix='mca-provider-'+kind+'-') as d:
   p=Path(d);(p/'test.c').write_text(pre+defs+decl+callbacks+stubs+body+test)
-  subprocess.run([os.getenv('CC','cc'),'-std=gnu11','-O1','-g','-Werror=implicit-function-declaration','-fsanitize=address,undefined',str(p/'test.c'),'-o',str(p/'test')],check=True)
-  subprocess.run([str(p/'test')],check=True,timeout=30,env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0'))
+  for nezha in (0,1):
+   subprocess.run([os.getenv('CC','cc'),f'-DCONFIG_TARGET_PRODUCT_NEZHA={nezha}','-std=gnu11','-O1','-g','-Werror=implicit-function-declaration','-fsanitize=address,undefined',str(p/'test.c'),'-o',str(p/'test')],check=True)
+   subprocess.run([str(p/'test')],check=True,timeout=30,env=dict(os.environ,ASAN_OPTIONS='detect_leaks=0'))
