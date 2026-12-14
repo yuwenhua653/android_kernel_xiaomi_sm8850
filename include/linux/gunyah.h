@@ -596,6 +596,8 @@ struct gunyah_vcpu {
 	struct kref kref;
 };
 
+void gunyah_vcpu_put(struct gunyah_vcpu *vcpu);
+
 enum gunyah_error
 gunyah_hypercall_vcpu_run(u64 capid, unsigned long *resume_data,
 			  struct gunyah_hypercall_vcpu_run_resp *resp);

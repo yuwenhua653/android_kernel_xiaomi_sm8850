@@ -42,6 +42,14 @@ static void vcpu_release(struct kref *kref)
 	kfree(priv);
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+void gunyah_vcpu_put(struct gunyah_vcpu *vcpu)
+{
+	kref_put(&vcpu->kref, vcpu_release);
+}
+EXPORT_SYMBOL_GPL(gunyah_vcpu_put);
+#endif
+
 /**
  * gunyah_vcpu_wakeup_timer_fn() - hrtimer callback for EXPECTS_WAKEUP_OR_TIMEOUT
  * @timer: Pointer to the hrtimer embedded in the vCPU's private wrapper struct

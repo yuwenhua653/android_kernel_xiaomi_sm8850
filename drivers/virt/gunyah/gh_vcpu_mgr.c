@@ -27,6 +27,7 @@ struct gh_proxy_vcpu {
 	gh_capid_t cap_id;
 	gh_label_t idx;
 	bool wdog_frozen;
+	bool owns_vcpu_ref;
 	char ws_name[32];
 	struct wakeup_source *ws;
 	struct task_struct *vcpu_thread;
@@ -501,11 +502,38 @@ static int gh_vcpu_mgr_reg_rm_cbs(void)
 	return 0;
 }
 
+static int gh_wait_for_vcpu_wakeup(struct gunyah_vcpu *vcpu, bool pinned)
+{
+	int ret;
+
+	if (pinned) {
+		/*
+		 * The OEM guest may stay idle through suspend. Allow the
+		 * freezer to park this thread without holding run_lock.
+		 * Unpopulate signals ready before acquiring the same lock.
+		 */
+		mutex_unlock(&vcpu->run_lock);
+		ret = wait_for_completion_state(&vcpu->ready,
+						TASK_INTERRUPTIBLE | TASK_FREEZABLE);
+		mutex_lock(&vcpu->run_lock);
+		if (vcpu->vcpu_run->immediate_exit || !vcpu->rsc)
+			return -EINTR;
+	} else {
+		ret = wait_for_completion_interruptible(&vcpu->ready);
+	}
+
+	reinit_completion(&vcpu->ready);
+	return ret;
+}
+
 static int __maybe_unused gh_vcpu_kthread(void *data)
 {
 	struct gh_proxy_vcpu *proxy_vcpu = (struct gh_proxy_vcpu *)data;
 	struct gh_proxy_vm *vm = proxy_vcpu->vm;
 	struct gunyah_vcpu *vcpu = proxy_vcpu->gunyah_vcpu;
+	struct gunyah_vm *ghvm = vcpu->ghvm;
+	bool pinned = IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+		      proxy_vcpu->owns_vcpu_ref;
 	unsigned long resume_data[3] = { 0 };
 	struct gunyah_hypercall_vcpu_run_resp vcpu_run_resp;
 	enum gunyah_error gunyah_error = GUNYAH_ERROR_OK;
@@ -516,7 +544,7 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 	while (!kthread_should_stop() && !ret) {
 		u16 vmid;
 		mutex_lock(&vcpu->run_lock);
-		if (vcpu->vcpu_run->immediate_exit) {
+		if (vcpu->vcpu_run->immediate_exit || (pinned && !vcpu->rsc)) {
 			ret = -EINTR;
 			mutex_unlock(&vcpu->run_lock);
 			break;
@@ -547,9 +575,7 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 				}
 				fallthrough;
 			case GUNYAH_VCPU_STATE_EXPECTS_WAKEUP:
-				ret = wait_for_completion_interruptible(
-					&vcpu->ready);
-				reinit_completion(&vcpu->ready);
+				ret = gh_wait_for_vcpu_wakeup(vcpu, pinned);
 				break;
 			case GUNYAH_VCPU_STATE_BLOCKED:
 				schedule();
@@ -586,7 +612,9 @@ static int __maybe_unused gh_vcpu_kthread(void *data)
 	gh_cleanup_proxy_vcpu(proxy_vcpu, vm);
 	up_write(&gh_vm_rwsem);
 
-	gunyah_vm_put(vcpu->ghvm);
+	if (pinned)
+		gunyah_vcpu_put(vcpu);
+	gunyah_vm_put(ghvm);
 
 	return ret;
 }
@@ -618,9 +646,14 @@ static void android_rvh_gh_before_vcpu_release(void *unused, u16 vmid,
 	if (vcpu->vcpu_run->immediate_exit ||
 	    vcpu->state == GUNYAH_VCPU_RUN_STATE_SYSTEM_DOWN)
 		goto unlock;
-	/* VM instance already get a vcpu kref, only need to get VM kref here */
 	if (!gunyah_vm_get(vcpu->ghvm))
 		goto unlock;
+
+	/* Explicit unbind can drop the VM's vCPU reference while we wait. */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && vmid == QCOM_SCM_VMID_OEMVM) {
+		kref_get(&vcpu->kref);
+		proxy_vcpu->owns_vcpu_ref = true;
+	}
 
 	proxy_vcpu->gunyah_vcpu = vcpu;
 
@@ -633,6 +666,11 @@ static void android_rvh_gh_before_vcpu_release(void *unused, u16 vmid,
 		pr_err("Failed to create vcpu kthread for VM=%d vcpu=%d\n",
 		       vmid, vcpu_id);
 		gunyah_vm_put(vcpu->ghvm);
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+		    proxy_vcpu->owns_vcpu_ref) {
+			proxy_vcpu->owns_vcpu_ref = false;
+			gunyah_vcpu_put(vcpu);
+		}
 		goto unlock;
 	}
 
