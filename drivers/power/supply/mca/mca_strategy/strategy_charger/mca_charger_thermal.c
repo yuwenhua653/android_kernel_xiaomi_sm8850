@@ -102,7 +102,8 @@ static int mca_wireless_charger_thermal_handle_limit(struct mca_thermal_info *in
 	int *th_data = NULL;
 	int chg_curr[THERMAL_MODE_WIRELESS_MAX] = { 0 };
 	int phone_flag = 0;
-	int i;
+	bool quick, use_quick, have_request = true;
+	int i, current_cap;
 	int thermal_level = 0;
 	int columns;
 	int ret = 0;
@@ -116,15 +117,39 @@ static int mca_wireless_charger_thermal_handle_limit(struct mca_thermal_info *in
 		return mca_thermal_retry(info, -EAGAIN);
 
 	columns = info->wireless_car_column ? THERMAL_MODE_WIRELESS_MAX : THERMAL_MODE_WIRELESS_LEGACY_MAX;
-	thermal_level = info->smartchg_data.wls_super_sts ?
-				ctrl->quickchg_limit_level :
-				ctrl->limit_level;
+	quick = READ_ONCE(info->smartchg_data.wls_super_sts);
+	use_quick = quick;
+	/*
+	 * Both Myron paths index the same wireless table. A mode transition
+	 * can arrive before the first level for that path. Retain the other
+	 * path's valid request until a level (including 0) is supplied.
+	 * Do not copy levels between the two userspace attributes.
+	 */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && !info->support_base_flip) {
+		bool regular_valid = smp_load_acquire(&info->wls_level_valid);
+		bool quick_valid = smp_load_acquire(&info->wls_quick_level_valid);
+
+		have_request = regular_valid || quick_valid ||
+			       smp_load_acquire(&info->wls_current_valid);
+		if (regular_valid != quick_valid)
+			use_quick = quick_valid;
+	}
+	current_cap = READ_ONCE(ctrl->chg_curr);
+	thermal_level = use_quick ?
+				READ_ONCE(ctrl->quickchg_limit_level) :
+				READ_ONCE(ctrl->limit_level);
 
 	if (thermal_level < 0 || thermal_level > ctrl->max_level ||
 	    thermal_level > MAX_THERMAL_LEVEL) {
 		mca_log_err("thermal level invalid\n");
 		return -EINVAL;
 	}
+
+	/* Rebinding with no request must not cancel a retained thermal vote. */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && !info->support_base_flip &&
+	    !have_request && !thermal_level && !READ_ONCE(ctrl->wls_thermal_remove) &&
+	    !current_cap)
+		return 0;
 
 	phone_flag = thermal_level > info->wireless_phone_level ? 1 : 0;
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
@@ -134,29 +159,29 @@ static int mca_wireless_charger_thermal_handle_limit(struct mca_thermal_info *in
 				  MCA_EVENT_WIRELESS_THERMAL_PHONE_FLAG,
 				  phone_flag);
 
-	if (!info->wls_online)
+	if (!READ_ONCE(info->wls_online))
 		return 0;
 
 	if (!thermal_level) {
-		chg_curr[THERMAL_MODE_WIRELESS_XIAOMI_CAR] = ctrl->chg_curr;
-		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_20W] = ctrl->chg_curr;
-		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_30W] = ctrl->chg_curr;
-		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_50W] = ctrl->chg_curr;
-		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_80W] = ctrl->chg_curr;
+		chg_curr[THERMAL_MODE_WIRELESS_XIAOMI_CAR] = current_cap;
+		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_20W] = current_cap;
+		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_30W] = current_cap;
+		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_50W] = current_cap;
+		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_80W] = current_cap;
 		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_VOICE_BOX] =
-			ctrl->chg_curr;
+			current_cap;
 		chg_curr[THERMAL_MODE_WIRELESS_AUTHEN_MAGNET_30W] =
-			ctrl->chg_curr;
+			current_cap;
 	} else {
 		th_data = &data[thermal_level - 1].wireless_bpp_in;
 		for (i = 0; i < columns; i++) {
 			if (!th_data[i]) {
 				if (i > THERMAL_MODE_WIRELESS_INLIMIT)
-					chg_curr[i] = ctrl->chg_curr;
-			} else if (!ctrl->chg_curr) {
+					chg_curr[i] = current_cap;
+			} else if (!current_cap) {
 				chg_curr[i] = th_data[i];
 			} else {
-				chg_curr[i] = min(th_data[i], ctrl->chg_curr);
+				chg_curr[i] = min(th_data[i], current_cap);
 			}
 		}
 	}
@@ -182,6 +207,12 @@ static int mca_wireless_charger_thermal_handle_limit(struct mca_thermal_info *in
 			mca_thermal_record_error(&ret, mca_rerun_election(voter[i]));
 		}
 	}
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	dev_info_ratelimited(info->dev,
+			     "myron_wls vote super=%d level=%d removed=%d rc=%d source_quick=%d\n",
+			     quick, thermal_level, info->wireless_thermal_removed, ret,
+			     use_quick);
+#endif
 	return mca_thermal_retry(info, ret);
 }
 
@@ -230,6 +261,68 @@ int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove)
 }
 EXPORT_SYMBOL(mca_get_wls_charger_thermal_remove);
 
+/* Both thermal ABIs use a table level, with zero selecting no table vote. */
+static int mca_thermal_set_wireless_level(struct mca_thermal_info *info,
+					  int level, bool quick)
+{
+	if (level < 0 || level > info->wireless_ctrl_info.max_level ||
+	    level > MAX_THERMAL_LEVEL ||
+	    (info->support_base_flip && level == MAX_THERMAL_LEVEL))
+		return -EINVAL;
+	if (quick) {
+		WRITE_ONCE(info->wireless_ctrl_info.quickchg_limit_level, level);
+		smp_store_release(&info->wls_quick_level_valid, true);
+	} else {
+		WRITE_ONCE(info->wireless_ctrl_info.limit_level, level);
+		smp_store_release(&info->wls_level_valid, true);
+	}
+	return 0;
+}
+
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+int mca_get_wls_quick_chg_control_limit(void)
+{
+	struct mca_thermal_info *info;
+	int idx = srcu_read_lock(&thermal_info_srcu);
+	int ret = -ENODEV;
+
+	info = srcu_dereference(g_wlscharger_thermal_info, &thermal_info_srcu);
+	if (info && !READ_ONCE(info->stopping)) {
+		if (!info->support_wireless || info->support_base_flip)
+			ret = -EOPNOTSUPP;
+		else
+			ret = READ_ONCE(info->wireless_ctrl_info.quickchg_limit_level);
+	}
+	srcu_read_unlock(&thermal_info_srcu, idx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mca_get_wls_quick_chg_control_limit);
+
+int mca_set_wls_quick_chg_control_limit(int level)
+{
+	struct mca_thermal_info *info;
+	int idx = srcu_read_lock(&thermal_info_srcu);
+	int ret = -ENODEV;
+
+	info = srcu_dereference(g_wlscharger_thermal_info, &thermal_info_srcu);
+	if (!info || READ_ONCE(info->stopping))
+		goto out;
+	if (!info->support_wireless || info->support_base_flip) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	ret = mca_thermal_set_wireless_level(info, level, true);
+	if (!ret)
+		ret = mca_wireless_charger_thermal_handle_limit(info,
+			&info->wireless_ctrl_info, info->wireless_thermal_data,
+			info->wireless_voter);
+out:
+	srcu_read_unlock(&thermal_info_srcu, idx);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mca_set_wls_quick_chg_control_limit);
+#endif
+
 static int mca_charger_thermal_flip_handle_limit(struct mca_thermal_info *info,
 	struct mca_thermal_ctrl_info *ctrl, int *data, struct mca_votable *voter)
 {
@@ -277,7 +370,7 @@ static int mca_wireless_charger_thermal_flip_handle_limit(struct mca_thermal_inf
 	thermal_level = ctrl->limit_level;
 	if (!ctrl->voter_ok) {
 		return mca_thermal_retry(info, -EAGAIN);
-	} else if (!info->wls_online) {
+	} else if (!READ_ONCE(info->wls_online)) {
 		mca_log_err("charger is not online\n");
 	} else if (thermal_level < 0 || thermal_level > ctrl->max_level ||
 		   thermal_level >= MAX_THERMAL_LEVEL) {
@@ -496,6 +589,16 @@ static ssize_t mca_charger_thermal_sysfs_show(struct device *dev,
 		len = snprintf(buf, PAGE_SIZE, "%d\n",
 			       info->wireless_ctrl_info.limit_level);
 		break;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	case MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT:
+		if (READ_ONCE(info->stopping))
+			return -ENODEV;
+		if (!info->support_wireless || info->support_base_flip)
+			return -EOPNOTSUPP;
+		len = sysfs_emit(buf, "%d\n",
+				 READ_ONCE(info->wireless_ctrl_info.quickchg_limit_level));
+		break;
+#endif
 	case MCA_THERMAL_WIRELESS_THERMAL_REMOVE:
 		len = snprintf(buf, PAGE_SIZE, "%d\n",
 			       info->wireless_ctrl_info.wls_thermal_remove);
@@ -523,7 +626,16 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 		mca_charger_thermal_sysfs_field_tbl, MCA_CHARGER_THERMAL_SYSFS_ATTRS_SIZE);
 	if (!attr_info)
 		return -EINVAL;
-	ret = kstrtoint(buf, 0, &val);
+	/* The Myron qcom-battery alias also accepts decimal levels only. */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && !info->support_base_flip &&
+	    (attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_CTRL_LIMIT ||
+	     attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT)) {
+		if (!count || memchr(buf, '\0', count))
+			return -EINVAL;
+		ret = kstrtoint(buf, 10, &val);
+	} else {
+		ret = kstrtoint(buf, 0, &val);
+	}
 	if (ret)
 		return ret;
 	if (val < 0)
@@ -565,21 +677,18 @@ static ssize_t mca_charger_thermal_sysfs_store(struct device *dev,
 		if (!info->support_wireless)
 			return -EOPNOTSUPP;
 		wireless = true;
-		if (attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_CHG_CURR)
-			info->wireless_ctrl_info.chg_curr = val / 1000;
-		else if (attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_THERMAL_REMOVE) {
+		if (attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_CHG_CURR) {
+			WRITE_ONCE(info->wireless_ctrl_info.chg_curr, val / 1000);
+			smp_store_release(&info->wls_current_valid, true);
+		} else if (attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_THERMAL_REMOVE) {
 			if (val > 1)
 				return -EINVAL;
 			info->wireless_ctrl_info.wls_thermal_remove = val;
 		} else {
-			if (val > info->wireless_ctrl_info.max_level ||
-			    val > MAX_THERMAL_LEVEL ||
-			    (info->support_base_flip && val == MAX_THERMAL_LEVEL))
-				return -EINVAL;
-			if (attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_CTRL_LIMIT)
-				info->wireless_ctrl_info.limit_level = val;
-			else
-				info->wireless_ctrl_info.quickchg_limit_level = val;
+			ret = mca_thermal_set_wireless_level(info, val,
+				attr_info->sysfs_attr_name == MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT);
+			if (ret)
+				return ret;
 		}
 		break;
 	default:
@@ -956,6 +1065,75 @@ static int mca_charger_thermal_sic_initial_chg_curr(struct mca_thermal_info *inf
 static int mca_charger_thermal_poweroff_clear_voter(struct mca_thermal_info *info);
 static int mca_wireless_charger_thermal_poweroff_clear_voter(struct mca_thermal_info *info);
 
+#define MCA_WLS_START_CHECKS 3
+
+/* Called with thermal_info_lock held. The voter worker arms us once ready. */
+static bool mca_thermal_wls_start_pending(struct mca_thermal_info *info)
+{
+	return IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && info->support_wireless &&
+	       !info->support_base_flip && READ_ONCE(info->wireless_ctrl_info.voter_ok) &&
+	       rcu_access_pointer(g_wlscharger_thermal_info) == info &&
+	       !READ_ONCE(info->stopping) && !info->wls_event_seen &&
+	       info->wls_start_checks < MCA_WLS_START_CHECKS;
+}
+
+static void mca_thermal_queue_wls_start(struct mca_thermal_info *info)
+{
+	bool pending;
+
+	mutex_lock(&thermal_info_lock);
+	pending = mca_thermal_wls_start_pending(info);
+	mutex_unlock(&thermal_info_lock);
+	if (pending)
+		schedule_delayed_work(&info->wls_start_work, msecs_to_jiffies(1000));
+}
+
+/*
+ * The business charger suppresses duplicate events. If it announced RX
+ * before THERMAL registered, recover that one lost edge from BASIC. Never
+ * infer a disconnect from a failed query or a zero at provider startup.
+ * Keep status retries separate from the wired vote replay worker.
+ */
+static void mca_thermal_wls_start_work(struct work_struct *work)
+{
+	struct mca_thermal_info *info = container_of(
+		work, struct mca_thermal_info, wls_start_work.work);
+	bool restored = false;
+	int rc, present = -1;
+
+	mutex_lock(&thermal_info_lock);
+	if (!mca_thermal_wls_start_pending(info)) {
+		mutex_unlock(&thermal_info_lock);
+		return;
+	}
+	info->wls_start_checks++;
+	mutex_unlock(&thermal_info_lock);
+
+	rc = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					  STRATEGY_STATUS_TYPE_ONLINE, &present);
+	if (rc || (present != 0 && present != 1)) {
+		mca_thermal_queue_wls_start(info);
+		return;
+	}
+
+	/* A real connect or disconnect during the query always wins. */
+	mutex_lock(&thermal_info_lock);
+	info->wls_start_checks = MCA_WLS_START_CHECKS;
+	if (present && !READ_ONCE(info->stopping) && !info->wls_event_seen) {
+		WRITE_ONCE(info->wls_online, true);
+		restored = true;
+	}
+	mutex_unlock(&thermal_info_lock);
+	if (!restored || !READ_ONCE(info->wls_online) || READ_ONCE(info->stopping))
+		return;
+
+	mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
+		info->wireless_thermal_data, info->wireless_voter);
+	/* A disconnect can finish while the initial votes run. */
+	if (!READ_ONCE(info->wls_online) && !READ_ONCE(info->stopping))
+		mca_wireless_charger_thermal_poweroff_clear_voter(info);
+}
+
 static void mca_charger_thermal_init_voter_work(struct work_struct *work)
 {
 	struct mca_thermal_info *info = container_of(
@@ -987,7 +1165,7 @@ static void mca_charger_thermal_init_voter_work(struct work_struct *work)
 		mca_thermal_retry(info, rc);
 		mca_thermal_record_error(&ret, rc);
 		if (!rc) {
-			if (!info->wls_online)
+			if (!READ_ONCE(info->wls_online))
 				rc = info->wireless_clear_pending ?
 					mca_wireless_charger_thermal_poweroff_clear_voter(info) : 0;
 			else if (info->support_base_flip)
@@ -997,6 +1175,7 @@ static void mca_charger_thermal_init_voter_work(struct work_struct *work)
 				rc = mca_wireless_charger_thermal_handle_limit(info, &info->wireless_ctrl_info,
 					info->wireless_thermal_data, info->wireless_voter);
 			mca_thermal_record_error(&ret, rc);
+			mca_thermal_queue_wls_start(info);
 		}
 	}
 	mca_thermal_retry(info, ret);
@@ -1078,7 +1257,7 @@ static int mca_charger_thermal_wls_super_sts_callback(void *data,
 	if (!data || READ_ONCE(info->stopping))
 		return -1;
 
-	info->smartchg_data.wls_super_sts = effective_result;
+	WRITE_ONCE(info->smartchg_data.wls_super_sts, effective_result);
 	if (info->support_base_flip)
 		ret = mca_wireless_charger_thermal_flip_handle_limit(info,
 			&info->wireless_ctrl_info,
@@ -1214,7 +1393,7 @@ mca_wireless_charger_thermal_poweroff_clear_voter(struct mca_thermal_info *info)
 	int i, ret = 0;
 
 	mca_log_info("wireless disconnect, clear voter\n");
-	if (info->wls_online) {
+	if (READ_ONCE(info->wls_online)) {
 		info->wireless_clear_pending = false;
 		return 0;
 	}
@@ -1276,10 +1455,13 @@ static int mca_charger_thermal_process_event(int event, int value, void *data)
 		break;
 	case MCA_EVENT_WIRELESS_CONNECT:
 	case MCA_EVENT_WIRELESS_DISCONNECT:
-		info->wls_online = event == MCA_EVENT_WIRELESS_CONNECT;
-		if (info->wls_online)
+		mutex_lock(&thermal_info_lock);
+		info->wls_event_seen = true;
+		WRITE_ONCE(info->wls_online, event == MCA_EVENT_WIRELESS_CONNECT);
+		if (event == MCA_EVENT_WIRELESS_CONNECT)
 			info->wireless_clear_pending = false;
-		if (!info->wls_online)
+		mutex_unlock(&thermal_info_lock);
+		if (!READ_ONCE(info->wls_online))
 			ret = mca_wireless_charger_thermal_poweroff_clear_voter(info);
 		else
 			ret = mca_wireless_charger_thermal_handle_limit(info,
@@ -1287,7 +1469,7 @@ static int mca_charger_thermal_process_event(int event, int value, void *data)
 				info->wireless_voter);
 		break;
 	case MCA_EVENT_WIRELESS_EPP_MODE:
-		if (info->wls_online)
+		if (READ_ONCE(info->wls_online))
 			ret = mca_wireless_charger_thermal_handle_limit(info,
 				&info->wireless_ctrl_info,
 				info->wireless_thermal_data,
@@ -1331,6 +1513,8 @@ static void mca_charger_thermal_stop(struct mca_thermal_info *info)
 	if (!info || READ_ONCE(info->stopping))
 		return;
 	WRITE_ONCE(info->stopping, true);
+	disable_delayed_work_sync(&info->wls_start_work);
+	disable_delayed_work_sync(&info->init_voter_work);
 	mca_thermal_unpublish(info);
 	if (info->sysfs_created) {
 		mca_charger_thermal_remove_group(info->dev);
@@ -1352,7 +1536,6 @@ static void mca_charger_thermal_stop(struct mca_thermal_info *info)
 		mca_log_charge_log_register(MCA_CHARGE_LOG_ID_THERMAL, NULL, NULL);
 		info->log_registered = false;
 	}
-	disable_delayed_work_sync(&info->init_voter_work);
 	/* Keep existing temperature votes while no thermal provider is active. */
 }
 
@@ -1368,6 +1551,7 @@ static int mca_charger_thermal_probe(struct platform_device *pdev)
 	info->dev = &pdev->dev;
 	platform_set_drvdata(pdev, info);
 	INIT_DELAYED_WORK(&info->init_voter_work, mca_charger_thermal_init_voter_work);
+	INIT_DELAYED_WORK(&info->wls_start_work, mca_thermal_wls_start_work);
 	ret = mca_charger_thermal_parse_dt(info);
 	if (ret)
 		return ret;
@@ -1399,6 +1583,7 @@ static int mca_charger_thermal_probe(struct platform_device *pdev)
 		goto fail;
 	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_THERMAL, &g_mca_thermal_log_ops, info);
 	info->log_registered = true;
+	mca_thermal_queue_wls_start(info);
 	if (waiting)
 		schedule_delayed_work(&info->init_voter_work, msecs_to_jiffies(1000));
 	return 0;

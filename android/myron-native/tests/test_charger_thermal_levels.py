@@ -7,7 +7,7 @@ import re
 import subprocess
 import tempfile
 def function(text, name):
-    match = re.search(r'static\s+(?:void|int|ssize_t)\s+' + name +
+    match = re.search(r'(?m)^(?:static\s+)?(?:void|int|ssize_t)\s+' + name +
                       r'\s*\([^;{}]*\)\s*\{', text)
     if not match:
         raise ValueError('Missing function: ' + name)
@@ -22,11 +22,15 @@ def function(text, name):
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--kernel-root', type=Path, required=True)
 p.add_argument('--source', type=Path)
-p.add_argument('--group', choices=['all', 'sysfs', 'cooling', 'consumer'], default='all')
+p.add_argument('--group', choices=['all', 'sysfs', 'cooling', 'consumer', 'wls'], default='all')
 a = p.parse_args()
 base = a.kernel_root / 'drivers/power/supply/mca/mca_strategy/strategy_charger'
 s = (a.source or base / 'mca_charger_thermal.c').read_text()
 header = (base / 'inc/mca_charger_thermal.h').read_text()
+qcom = (base.parents[1] / 'mca_qcom_sysfs/mca_qcom_sysfs.c').read_text()
+qnames = ['wls_quick_chg_control_limit_show', 'wls_quick_chg_control_limit_store']
+if '&class_attr_wls_quick_chg_control_limit.attr,' not in qcom:
+    raise ValueError('Missing qcom-battery quick charge attribute')
 names = ['mca_thermal_record_error', 'mca_thermal_retry',
          'mca_wireless_charger_thermal_handle_limit',
          'mca_charger_thermal_flip_handle_limit',
@@ -35,6 +39,11 @@ names = ['mca_thermal_record_error', 'mca_thermal_retry',
          'mca_charger_thermal_get_max_level',
          'mca_charger_thermal_get_cur_level',
          'mca_charger_thermal_set_cur_level',
+         'mca_thermal_set_wireless_level',
+         'mca_get_wls_quick_chg_control_limit',
+         'mca_set_wls_quick_chg_control_limit',
+         'mca_charger_thermal_wls_super_sts_callback',
+         'mca_charger_thermal_sysfs_show',
          'mca_charger_thermal_sysfs_store']
 code = r'''
 #include <assert.h>
@@ -47,9 +56,24 @@ code = r'''
 #include <string.h>
 #include <sys/types.h>
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,y) ((x)=(y))
+#define smp_load_acquire(ptr) (*(ptr))
+#define smp_store_release(ptr,val) (*(ptr)=(val))
+#define IS_ENABLED(x) (x)
+#define CONFIG_TARGET_PRODUCT_MYRON 1
+#define PAGE_SIZE 4096
+#define sysfs_emit(buf,...) snprintf(buf,PAGE_SIZE,__VA_ARGS__)
+struct class;
+struct class_attribute;
+static int thermal_info_srcu,locks,retries,allow_retry;
+static int srcu_read_lock(int *p) { assert(!locks++); return 17; }
+static void srcu_read_unlock(int *p,int idx) { assert(idx==17 && locks--==1); }
+#define srcu_dereference(p,d) (assert(locks==1), (p))
 #define msecs_to_jiffies(ms) (ms)
 #define min(a,b) ((a)<(b)?(a):(b))
 #define mca_log_info(...) ((void)0)
+static int logged_quick, logged_level, logged_calls, logged_source;
+#define dev_info_ratelimited(dev,msg,q,l,rm,rc,source) do { logged_source=(source);logged_quick=(q); logged_level=(l); logged_calls++; } while(0)
 #define mca_log_err(...) ((void)0)
 #define STRATEGY_FUNC_TYPE_QUICK_WIRELESS 1
 #define STRATEGY_FUNC_TYPE_BASIC_WIRELESS 2
@@ -72,7 +96,7 @@ static int votes,events;
 static void *dev_get_drvdata(struct device *d) { return d->data; }
 static int schedule_delayed_work(struct delayed_work *w, int ms) {
  /* Valid votes and invalid requests must never schedule a retry. */
- assert(0 && "unexpected retry"); return 0;
+ assert(allow_retry && ms==1000); retries++; return 0;
 }
 static int mca_strategy_func_process(int s,int e,int v) { events++;return 0; }
 static int mca_vote(struct mca_votable *v,const char *name,bool en,int val) {
@@ -93,9 +117,9 @@ static int kstrtoint(const char *s,unsigned base,int *v) {
  *v=n;return 0;
 }
 ''' + header + r'''
-static struct mca_thermal_info info;
+static struct mca_thermal_info info, *g_wlscharger_thermal_info;
 static void mca_charger_thermal_update_chg_curr(struct mca_thermal_info *p) { }
-''' + '\n'.join(function(s, n) for n in names) + r'''
+''' + '\n'.join(function(s, n) for n in names) + '\n' + '\n'.join(function(qcom, n) for n in qnames) + r'''
 static struct mca_votable wired[THERMAL_MODE_MAX],wireless[THERMAL_MODE_WIRELESS_MAX],flip;
 static struct device dev={&info};
 static struct device_attribute attr={{"test"}};
@@ -205,8 +229,113 @@ static void test_consumer_bounds(void) {
  assert(votes==THERMAL_MODE_WIRELESS_LEGACY_MAX && !wireless[THERMAL_MODE_WIRELESS_XIAOMI_CAR].enabled);
  cases++;
 }
+static void test_wls_quick(void) {
+ char buf[PAGE_SIZE],input[32];
+ const char *bad[]={"-1","16","401","1515","2147483648","1x","1\n2",""};
+ reset(15);
+ info.wireless_car_column=false;
+ assert(!mca_thermal_set_wireless_level(&info,3,false));
+ attribute.sysfs_attr_name=MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT;
+ for(int mode=0;mode<4;mode++) {
+  g_wlscharger_thermal_info=mode==0 ? NULL : &info;
+  info.stopping=mode==1;info.support_wireless=mode!=2;info.support_base_flip=mode==3;
+  int err=mode<2 ? -ENODEV : -EOPNOTSUPP;
+  assert(wls_quick_chg_control_limit_show(NULL,NULL,buf)==err);
+  assert(wls_quick_chg_control_limit_store(NULL,NULL,"2",1)==err);
+  assert(!locks && !votes && !events && !info.wireless_ctrl_info.quickchg_limit_level);cases++;
+ }
+ info.support_base_flip=false;
+ for(unsigned i=0;i<sizeof(bad)/sizeof(bad[0]);i++) {
+  assert(wls_quick_chg_control_limit_store(NULL,NULL,bad[i],strlen(bad[i]))<0);
+  assert(!locks && !votes && !events && !info.wireless_ctrl_info.quickchg_limit_level);cases++;
+ }
+ for(int level=0;level<=15;level++) {
+  int len=snprintf(input,sizeof(input),"%d\n",level);
+  assert(wls_quick_chg_control_limit_store(NULL,NULL,input,len)==len);
+  assert(mca_charger_thermal_sysfs_show(&dev,&attr,buf)==len && !strcmp(input,buf));
+  assert(info.wireless_ctrl_info.limit_level==3 && wireless[0].value==2800);
+  assert(!info.wireless_ctrl_info.wls_thermal_remove && !locks);
+  assert(!mca_charger_thermal_wls_super_sts_callback(&info,1));
+  assert(wireless[0].enabled==(level!=0));
+  assert(logged_quick && logged_level==level);
+  if(level)assert(wireless[0].value==3000-(level-1)*100);
+  assert(!wireless[THERMAL_MODE_WIRELESS_XIAOMI_CAR].enabled);
+  assert(mca_charger_thermal_sysfs_store(&dev,&attr,"1",1)==1);
+  assert(wls_quick_chg_control_limit_show(NULL,NULL,buf)==2 && !strcmp(buf,"1\n"));
+  assert(!mca_charger_thermal_wls_super_sts_callback(&info,0));
+  assert(wireless[0].value==2800 && !locks);
+  assert(!logged_quick && logged_level==3);cases++;
+ }
+ int before_logs=logged_calls;
+ info.wls_online=false;votes=0;
+ assert(wls_quick_chg_control_limit_store(NULL,NULL,"15",2)==2 && !votes);
+ assert(!mca_charger_thermal_wls_super_sts_callback(&info,1) && !votes);
+ assert(before_logs==logged_calls);cases++;
+ info.wls_online=true;info.wireless_ctrl_info.chg_curr=700;
+ assert(!mca_charger_thermal_wls_super_sts_callback(&info,1));
+ assert(wireless[0].enabled && wireless[0].value==700 && !locks);cases++;
+ info.wireless_ctrl_info.voter_ok=false;allow_retry=1;votes=0;
+ assert(wls_quick_chg_control_limit_store(NULL,NULL,"8",1)==-EAGAIN);
+ assert(!locks && !votes && retries==1 && info.wireless_ctrl_info.quickchg_limit_level==8);
+ allow_retry=0;cases++;
+}
+static void test_first_level(void) {
+ char buf[20];
+ reset(15);g_wlscharger_thermal_info=&info;
+ wireless[0].enabled=true;wireless[0].value=525;
+ assert(!mca_charger_thermal_wls_super_sts_callback(&info,1));
+ assert(!votes && wireless[0].enabled && wireless[0].value==525);
+ assert(!mca_charger_thermal_wls_super_sts_callback(&info,0));
+ assert(!votes && wireless[0].enabled && wireless[0].value==525);
+ attribute.sysfs_attr_name=MCA_THERMAL_WIRELESS_CHG_CURR;
+ assert(mca_charger_thermal_sysfs_store(&dev,&attr,"800000",6)==6);
+ assert(wireless[THERMAL_MODE_WIRELESS_AUTHEN_20W].enabled);
+ assert(wireless[THERMAL_MODE_WIRELESS_AUTHEN_20W].value==800);
+ assert(mca_charger_thermal_sysfs_store(&dev,&attr,"0",1)==1);
+ assert(!wireless[THERMAL_MODE_WIRELESS_AUTHEN_20W].enabled);cases++;
+ for(int initial=0;initial<2;initial++) for(int level=1;level<=15;level++) {
+  reset(15);g_wlscharger_thermal_info=&info;info.wireless_car_column=false;
+  info.smartchg_data.wls_super_sts=initial;
+  attribute.sysfs_attr_name=initial ? MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT : MCA_THERMAL_WIRELESS_CTRL_LIMIT;
+  int n=snprintf(buf,sizeof(buf),"%02d\n",level);
+  assert(mca_charger_thermal_sysfs_store(&dev,&attr,buf,n)==n);
+  assert(wireless[0].enabled && logged_level==level && logged_source==initial);
+  assert(!mca_charger_thermal_wls_super_sts_callback(&info,!initial));
+  assert(logged_quick==!initial && logged_level==level && logged_source==initial);
+  for(int i=0;i<10;i++)assert(wireless[i].enabled && wireless[i].value==3000-(level-1)*100-i);
+  assert(info.wireless_ctrl_info.limit_level==(initial?0:level));
+  assert(info.wireless_ctrl_info.quickchg_limit_level==(initial?level:0));
+  attribute.sysfs_attr_name=initial ? MCA_THERMAL_WIRELESS_CTRL_LIMIT : MCA_THERMAL_WIRELESS_QUICK_CHG_CTRL_LIMIT;
+  int prior=votes;
+  assert(mca_charger_thermal_sysfs_store(&dev,&attr,"0\0x",3)==-EINVAL);
+  assert(mca_charger_thermal_sysfs_store(&dev,&attr,"16",2)==-EINVAL);
+  assert(mca_charger_thermal_sysfs_store(&dev,&attr,"0x1",3)<0);
+  assert(wls_quick_chg_control_limit_store(NULL,NULL,"0\0x",3)==-EINVAL);
+  assert(votes==prior && wireless[0].enabled);
+  assert(!mca_charger_thermal_wls_super_sts_callback(&info,!initial));
+  assert(logged_level==level && logged_source==initial);
+  if(initial)assert(mca_charger_thermal_sysfs_store(&dev,&attr,"0",1)==1);
+  else assert(wls_quick_chg_control_limit_store(NULL,NULL,"0",1)==1);
+  assert(logged_source==!initial && logged_level==0);
+  for(int i=0;i<10;i++)assert(!wireless[i].enabled);
+  assert(!mca_charger_thermal_wls_super_sts_callback(&info,initial));
+  assert(logged_level==level && logged_source==initial && wireless[0].enabled);
+  assert(!mca_charger_thermal_wls_super_sts_callback(&info,!initial));
+  assert(logged_level==0 && !wireless[0].enabled && !locks);cases++;
+ }
+ reset(15);g_wlscharger_thermal_info=&info;
+ info.wls_online=false;
+ attribute.sysfs_attr_name=MCA_THERMAL_WIRELESS_CTRL_LIMIT;
+ assert(mca_charger_thermal_sysfs_store(&dev,&attr,"010",3)==3);
+ assert(wls_quick_chg_control_limit_store(NULL,NULL,"010",3)==3);
+ assert(info.wireless_ctrl_info.limit_level==10 && info.wireless_ctrl_info.quickchg_limit_level==10);
+ assert(!votes);info.wls_online=true;
+ assert(!mca_charger_thermal_wls_super_sts_callback(&info,1));
+ assert(wireless[0].enabled && wireless[0].value==2100 && logged_level==10);cases++;
+}
 int main(int argc, char **argv) {
  assert(argc==2);
+ if(!strcmp(argv[1],"all") || !strcmp(argv[1],"wls")) { test_wls_quick(); test_first_level(); }
  if(!strcmp(argv[1],"all") || !strcmp(argv[1],"sysfs")) { test_sysfs(); test_absolute_limits(); }
  if(!strcmp(argv[1],"all") || !strcmp(argv[1],"cooling")) test_cooling();
  if(!strcmp(argv[1],"all") || !strcmp(argv[1],"consumer")) test_consumer_bounds();

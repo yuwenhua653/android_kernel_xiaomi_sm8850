@@ -42,6 +42,7 @@ static int qcom_scmi_get_param(const struct scmi_protocol_handle *ph, void *buf,
 	u32 param_id, size_t tx_size, size_t rx_size)
 {
 
+	static const char dyntj_algo[sizeof(algo_str)] = "dyntj";
 	int ret = -EINVAL;
 	struct scmi_xfer *t;
 	uint32_t *msg;
@@ -63,6 +64,16 @@ static int qcom_scmi_get_param(const struct scmi_protocol_handle *ph, void *buf,
 		if (t->rx.len > rx_size) {
 			pr_err("SCMI received buffer size %lu is more than expected size %lu\n",
 				t->rx.len, rx_size);
+			ret = -EMSGSIZE;
+		} else if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+			   param_id == 1 && tx_size == sizeof(u32) &&
+			   rx_size == sizeof(u32) && t->rx.len < rx_size &&
+			   !memcmp(&algo_str, dyntj_algo, sizeof(algo_str))) {
+			/*
+			 * dyntj OL_TJ_THRESHOLD returns one complete word.
+			 * A partial copy over the cluster ID can masquerade
+			 * as the exact threshold requested by the board.
+			 */
 			ret = -EMSGSIZE;
 		} else {
 			memcpy(buf, t->rx.buf, t->rx.len);

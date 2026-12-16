@@ -2,7 +2,7 @@
 /*
  * Publish Myron's calibrated board temperature to MCA and the thermal HAL.
  * The scalar ABI is documented in android/myron-native/thermal-board-bridge.md.
- * This does not implement Xiaomi's other thermal policy controls.
+ * Publish panel transitions and validated Power HAL requests to mi_thermald.
  */
 #include <linux/device.h>
 #include <linux/err.h>
@@ -10,10 +10,16 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/sched.h>
+#include <linux/pid.h>
+#include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
 
 #include <mca/common/mca_event.h>
+#include <mca/smartchg/smart_chg_class.h>
+
+#include "mi_thermal_screen.h"
 
 struct mi_board_thermal {
 	struct mutex lock;
@@ -102,7 +108,64 @@ static ssize_t board_sensor_temp_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(board_sensor_temp);
 
+/* Values shared by the Myron Power HAL and MCA smart_chg_scene_type. */
+static DEFINE_MUTEX(mi_scene_lock);
+static int mi_scene;
+static unsigned int mi_scene_seq;
+static bool mi_scene_read_pending;
+
+static ssize_t sconfig_show(struct device *dev,
+			    struct device_attribute *attr, char *buf)
+{
+	int scene;
+
+	mutex_lock(&mi_scene_lock);
+	scene = mi_scene;
+	if (mi_scene_read_pending) {
+		/* Correlate with pidof mi_thermald. A read is not a policy ACK. */
+		dev_info_ratelimited(dev, "myron_scene read seq=%u value=%d pid=%d\n",
+				     mi_scene_seq, scene, task_tgid_nr(current));
+		mi_scene_read_pending = false;
+	}
+	mutex_unlock(&mi_scene_lock);
+	return sysfs_emit(buf, "%d\n", scene);
+}
+
+static ssize_t sconfig_store(struct device *dev,
+			     struct device_attribute *attr,
+			     const char *buf, size_t count)
+{
+	int scene, mca = -ENODEV;
+
+	/* Never forward arbitrary profile IDs or MCA's test/redirect range. */
+	if (!count || memchr(buf, '\0', count) || kstrtoint(buf, 10, &scene))
+		return -EINVAL;
+	if (scene != 0 && scene != 15 && scene != 19)
+		return -EINVAL;
+
+	mutex_lock(&mi_scene_lock);
+	if (mi_scene != scene) {
+#if IS_REACHABLE(CONFIG_XIAOMI_MCA_WIRED_STRATEGIES)
+		mca_smartchg_set_scene(scene);
+#endif
+		mi_scene = scene;
+	}
+#if IS_REACHABLE(CONFIG_XIAOMI_MCA_WIRED_STRATEGIES)
+	mca = mca_smartchg_get_scene();
+#endif
+	mi_scene_seq++;
+	mi_scene_read_pending = true;
+	dev_info_ratelimited(dev, "myron_scene request seq=%u value=%d mca=%d pid=%d\n",
+			     mi_scene_seq, scene, mca, task_tgid_nr(current));
+	mutex_unlock(&mi_scene_lock);
+	/* The VFS write already delivers IN_MODIFY to mi_thermald. */
+	return count;
+}
+static DEVICE_ATTR(sconfig, 0664, sconfig_show, sconfig_store);
+
 static struct attribute *mi_board_thermal_attrs[] = {
+	&dev_attr_sconfig.attr,
+	&dev_attr_screen_state.attr,
 	&dev_attr_board_sensor.attr,
 	&dev_attr_board_sensor_temp.attr,
 	NULL,
@@ -153,12 +216,14 @@ static int __init mi_board_thermal_init(void)
 		kfree(board_thermal.sensor_name);
 		return ret;
 	}
+	mi_screen_start(thermal_message);
 	return 0;
 }
 
 static void __exit mi_board_thermal_exit(void)
 {
 	/* Removing sysfs drains active show/store calls before freeing their data. */
+	mi_screen_stop();
 	device_unregister(thermal_message);
 	if (board_thermal.zone)
 		thermal_zone_device_unregister(board_thermal.zone);
@@ -167,5 +232,5 @@ static void __exit mi_board_thermal_exit(void)
 module_init(mi_board_thermal_init);
 module_exit(mi_board_thermal_exit);
 
-MODULE_DESCRIPTION("Myron board-temperature notification interface");
+MODULE_DESCRIPTION("Myron board temperature, screen and thermal scene interface");
 MODULE_LICENSE("GPL");

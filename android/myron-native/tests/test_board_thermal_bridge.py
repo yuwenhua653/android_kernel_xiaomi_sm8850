@@ -131,8 +131,29 @@ static struct device *thermal_auxiliary_device_create(const char *n,void *data,c
  assert(!strcmp(n,"thermal_message") && data==&board_thermal);creates++;
  if(create_error)return ERR_PTR(create_error);dev.data=data;return &dev;
 }
-static void device_unregister(struct device *d) { assert(d==&dev && allocs>frees);removes++; }
-''' + '\n'.join(function(s, n) for n in ['board_sensor_show','board_sensor_temp_show',
+static int screen_active;
+static void mi_screen_start(struct device *d) { assert(!screen_active && d==&dev); screen_active=1; }
+static void mi_screen_stop(void) { assert(screen_active && !removes); screen_active=0; }
+static void device_unregister(struct device *d) { assert(d==&dev && allocs>frees && !screen_active);removes++; }
+static struct mutex mi_scene_lock = { PTHREAD_MUTEX_INITIALIZER };
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define IS_REACHABLE(x) 1
+static int mi_scene, scene_log[16], nscene;
+static unsigned int mi_scene_seq, traces, last_seq;
+static bool mi_scene_read_pending;
+#define current NULL
+#define task_tgid_nr(p) 909
+static int mca_smartchg_get_scene(void) { return nscene?scene_log[nscene-1]:0; }
+static void trace_scene(struct device *dev,const char *msg,unsigned int seq,int val,...) {
+ assert(seq>0 && val==mi_scene && dev);
+ if(strstr(msg," request "))assert(seq==++last_seq);
+ else assert(strstr(msg," read ") && seq==last_seq);
+ traces++;
+}
+#define dev_info_ratelimited trace_scene
+static void mca_smartchg_set_scene(int scene) { assert(nscene<16); scene_log[nscene++]=scene; }
+''' + '\n'.join(function(s, n) for n in ['sconfig_show','sconfig_store','board_sensor_show','board_sensor_temp_show',
     'board_sensor_temp_store','mi_board_thermal_init','mi_board_thermal_exit']) + r'''
 static int cases;
 static void reset(void) {
@@ -167,6 +188,24 @@ static void *writer(void *arg) {
 }
 int main(void) {
  init_tests();
+ assert(screen_active);
+ char sc[4096];
+ assert(sconfig_show(&dev,0,sc)==2 && !strcmp(sc,"0\n"));
+ const char *bad_scene[]={"","-1","1","6","18","20","1000","2048","2147483648","15x","19\n\n"};
+ for (unsigned j=0;j<sizeof(bad_scene)/sizeof(*bad_scene);j++) {
+  assert(sconfig_store(&dev,0,bad_scene[j],strlen(bad_scene[j]))<0 && !mi_scene && !nscene); cases++;
+ }
+ assert(sconfig_store(&dev,0,"15\00019",5)<0 && !nscene);cases++;
+ int scenes[]={19,15,19,0,15,0};
+ for(unsigned j=0;j<sizeof(scenes)/sizeof(*scenes);j++){
+  char in[8]; int n=snprintf(in,sizeof(in),"%d\n",scenes[j]);
+  assert(sconfig_store(&dev,0,in,n)==n && sconfig_store(&dev,0,in,n)==n);
+  assert(nscene==(int)j+1 && scene_log[j]==scenes[j]);
+  assert(sconfig_show(&dev,0,sc)==n && !strcmp(sc,in));cases++;
+ }
+ assert(mi_scene_seq==12 && !mi_scene_read_pending && traces==18);
+ assert(sconfig_show(&dev,0,sc)==2 && traces==18);
+ assert(sconfig_store(&dev,0,"-1",2)<0 && !mi_scene_read_pending && traces==18);cases++;
  char empty_read[4096];
  assert(board_sensor_temp_store(&dev,0,"invalid",7)==-EINVAL);
  assert(!board_thermal.valid && !deliveries);
@@ -210,7 +249,7 @@ int main(void) {
  assert(!mi_board_get_temp(&skin,&temp) && temp==25000);
  assert(enables==1 && updates==prior_updates+1);cases++;
  mi_board_thermal_exit();assert(removes==1 && frees==1 && unregisters==1);pthread_mutex_destroy(&board_thermal.lock.p);cases++;
- printf("PASS: %d board-temperature ABI/init/unwind cases and 2000 concurrent writes\n",cases);
+ printf("PASS: %d thermal scene/board ABI/init/unwind cases and 2000 concurrent writes\n",cases);
 }
 '''
 with tempfile.TemporaryDirectory() as t:

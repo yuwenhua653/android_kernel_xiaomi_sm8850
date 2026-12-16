@@ -132,6 +132,7 @@ struct mca_thermal_info {
 	struct device *dev;
 	struct thermal_cooling_device *tcd;
 	struct delayed_work init_voter_work;
+	struct delayed_work wls_start_work;
 	int support_wireless;
 	bool wireless_car_column;
 	int wireless_phone_level;
@@ -157,6 +158,13 @@ struct mca_thermal_info {
 	int online;
 	int wls_online;
 	int real_type;
+
+	/* A zeroed slot has not necessarily received an explicit level 0. */
+	bool wls_level_valid;
+	bool wls_quick_level_valid;
+	bool wls_current_valid;
+	bool wls_event_seen;
+	unsigned int wls_start_checks;
 };
 
 #endif /* __MCA_CHARGER_THERMAL_H__ */

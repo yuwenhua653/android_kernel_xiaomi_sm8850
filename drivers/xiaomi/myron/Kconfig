@@ -61,6 +61,7 @@ config MCA_QCOM_PANEL
 config MI_THERMAL_INTERFACE
 	tristate "Myron board-temperature notification interface"
 	depends on THERMAL && MYRON_MCA_BASE && OF && SYSFS
+	depends on DRM_PANEL && QCOM_PANEL_EVENT_NOTIFIER
 	help
 	  Restore the verified board_sensor and board_sensor_temp sysfs ABI
 	  consumed by Myron's thermal daemon and MCA charging strategies.

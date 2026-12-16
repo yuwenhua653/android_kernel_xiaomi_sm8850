@@ -93,6 +93,10 @@ typedef int (*mca_strategy_set_config)(int config, int value, void *data);
 
 int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove);
 int mca_set_wls_charger_thermal_remove(bool wls_thermal_remove);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+int mca_get_wls_quick_chg_control_limit(void);
+int mca_set_wls_quick_chg_control_limit(int level);
+#endif
 
 int mca_strategy_func_get_status(int type, int status, void *value);
 int mca_strategy_func_process(unsigned int type, int event, int value);

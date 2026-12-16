@@ -1448,14 +1448,20 @@ static u32 calc_zone_counts(struct bw_hwmon *hw)
 
 static u32 mbps_to_count(unsigned long mbps, unsigned int ms, u8 shift)
 {
-	mbps *= ms;
+	u64 count;
 
+	/*
+	 * The longest supported window is 1000 ms. A rate above U32_MAX
+	 * MiB/s exceeds the 32-bit byte counter even at 1 ms. Bound that
+	 * input before scaling, then saturate before narrowing to u32.
+	 */
+	count = (u64)min_t(unsigned long, mbps, U32_MAX) * ms;
 	if (shift > MB_SHIFT)
-		mbps >>= shift - MB_SHIFT;
+		count >>= shift - MB_SHIFT;
 	else
-		mbps <<= MB_SHIFT - shift;
+		count <<= MB_SHIFT - shift;
 
-	return DIV_ROUND_UP(mbps, MSEC_PER_SEC);
+	return min_t(u64, DIV_ROUND_UP_ULL(count, MSEC_PER_SEC), U32_MAX);
 }
 
 /*
@@ -1479,12 +1485,15 @@ void set_zone_thres(struct bwmon *m, unsigned int sample_ms,
 	med = mbps_to_count(hw->down_wake_mbps, sample_ms, m->count_shift);
 	lo = 0;
 
-	if (unlikely((hi > m->thres_lim) || (med > hi) || (lo > med))) {
-		pr_warn("Zone thres larger than hw limit: hi:%u med:%u lo:%u\n",
-				hi, med, lo);
+	/* The up-wake margin may legitimately extend past a full counter. */
+	if (unlikely(med > hi))
+		dev_warn_ratelimited(m->dev, "Inverted zone thresholds: hi:%u med:%u\n",
+				     hi, med);
+	if (unlikely(hi > m->thres_lim || med > hi)) {
+		dev_dbg(m->dev, "Clamping zones: hi:%u med:%u limit:%u\n",
+			hi, med, m->thres_lim);
 		hi = min(hi, m->thres_lim);
-		med = min(med, hi - 1);
-		lo = min(lo, med-1);
+		med = hi ? min(med, hi - 1) : 0;
 	}
 
 	switch (type) {

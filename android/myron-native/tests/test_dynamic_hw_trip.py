@@ -26,7 +26,10 @@ struct device { struct device_node *of_node; };
 #define dev_info(...) ((void)0)
 #define dev_err(...) ((void)0)
 struct thermal_trip { int temperature; unsigned flags; };
-struct dyn_hw_trip { struct device *dev; int last_thresh_req; uint64_t last_req_ts; };
+#define CONFIG_TARGET_PRODUCT_MYRON 1
+#define IS_ENABLED(x) (x)
+struct dyn_hw_trip { struct device *dev; int last_thresh_req; uint64_t last_req_ts;
+                      u32 cluster_id;int readonly_target; };
 static int get_error,set_error,gets,sets,written,readback=87000;
 static void *of_find_property(struct device_node *n,const char *p,void *len) {
  assert(!strcmp(p,"qcom,trip-temperature") && !len);return n->present?n:NULL;
@@ -46,7 +49,7 @@ int main(void) {
  int cases=0;
  for(int present=0;present<2;present++)for(int fail=0;fail<4;fail++){
   struct device_node np={present,fail==1?-EINVAL:0,fail==2?UINT32_MAX:95000};
-  struct device dev={&np};struct dyn_hw_trip d={&dev,123,456};struct thermal_trip t={321,THERMAL_TRIP_FLAG_RW_TEMP};
+  struct device dev={&np};struct dyn_hw_trip d={&dev,123,456,0,0};struct thermal_trip t={321,THERMAL_TRIP_FLAG_RW_TEMP};
   gets=sets=0;get_error=set_error=fail==3?-EIO:0;
   int r=qcom_dynamic_hw_init_trip(&d,&t);
   assert(t.flags==THERMAL_TRIP_FLAG_RW_TEMP);
@@ -77,6 +80,18 @@ int main(void) {
   assert(d.last_thresh_req==123 && d.last_req_ts==456);
   if (i==4) assert(!r && t.temperature==95000 && !t.flags);
   else assert(r==-EACCES && t.temperature==321 && t.flags==THERMAL_TRIP_FLAG_RW_TEMP);
+  cases++;
+ }
+ /* Only the exact field observation enables delayed GET, with no success return. */
+ for (int i=0;i<6;i++){
+  gets=sets=0; d.cluster_id=i==1?0:1; d.readonly_target=0;
+  np.value=i==2?93000:95000; readback=i==3?0:105000;
+  set_error=i==4?-EIO:-EACCES;get_error=i==5?-EIO:0;
+  t.temperature=88888;t.flags=THERMAL_TRIP_FLAG_RW_TEMP;
+  int ret=qcom_dynamic_hw_init_trip(&d,&t);
+  assert(ret==set_error && written==(int)np.value && sets==1 && gets==(i==4?0:1));
+  assert(d.readonly_target==(i==0?95000:0));
+  assert(t.temperature==88888 && t.flags==THERMAL_TRIP_FLAG_RW_TEMP);
   cases++;
  }
  printf("PASS: %d dynamic-trip DT/SCMI initialization cases\n",cases);

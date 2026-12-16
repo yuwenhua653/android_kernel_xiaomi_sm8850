@@ -1,6 +1,7 @@
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/device.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
@@ -540,6 +541,36 @@ static ssize_t wls_thermal_remove_store(const struct class *class,
 }
 static CLASS_ATTR_RW(wls_thermal_remove);
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+/* Stock mi_thermald uses the qcom-battery class for the WLS super profile. */
+static ssize_t wls_quick_chg_control_limit_show(const struct class *class,
+		const struct class_attribute *attr, char *buf)
+{
+	int level = mca_get_wls_quick_chg_control_limit();
+
+	if (level < 0)
+		return level;
+	return sysfs_emit(buf, "%d\n", level);
+}
+
+static ssize_t wls_quick_chg_control_limit_store(const struct class *class,
+		const struct class_attribute *attr, const char *buf, size_t count)
+{
+	int level, ret;
+
+	if (!count || memchr(buf, '\0', count))
+		return -EINVAL;
+	ret = kstrtoint(buf, 10, &level);
+	if (ret)
+		return ret;
+	ret = mca_set_wls_quick_chg_control_limit(level);
+	if (ret)
+		return ret;
+	return count;
+}
+static CLASS_ATTR_RW(wls_quick_chg_control_limit);
+#endif
+
 static ssize_t hall_phone_case_show(const struct class *class,
 				    const struct class_attribute *attr,
 				    char *buf)
@@ -606,6 +637,9 @@ static struct attribute *mca_qcom_sysfs_attrs[] = {
 	&class_attr_rx_ss.attr,
 	&class_attr_shipmode_count_reset.attr,
 	&class_attr_wls_thermal_remove.attr,
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	&class_attr_wls_quick_chg_control_limit.attr,
+#endif
 	&class_attr_hall_phone_case.attr,
 	&class_attr_soh.attr,
 	NULL,
