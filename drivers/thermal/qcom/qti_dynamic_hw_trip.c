@@ -156,6 +156,28 @@ static int qcom_dynamic_hw_init_trip(struct dyn_hw_trip *dyn_th,
 		return -EINVAL;
 
 	ret = qcom_scmi_vp_set_trip_temp(dyn_th, temperature);
+	if (ret == -EACCES) {
+		int current_trip;
+
+		/* CPUCP may own the trip and deny writes.  Register a
+		 * read-only zone only if a separate GET confirms exactly
+		 * the board threshold.  Never claim a successful SET.
+		 */
+		if (qcom_scmi_vp_get_trip_temp(dyn_th, &current_trip))
+			return ret;
+		if (current_trip != (int)temperature) {
+			dev_err(dyn_th->dev,
+				"Firmware trip %d differs from requested %u\n",
+				current_trip, temperature);
+			return ret;
+		}
+
+		trip->temperature = current_trip;
+		trip->flags &= ~THERMAL_TRIP_FLAG_RW_TEMP;
+		dev_info(dyn_th->dev, "Verified read-only firmware trip %d\n",
+			 current_trip);
+		return 0;
+	}
 	if (ret)
 		return ret;
 

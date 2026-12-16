@@ -1014,7 +1014,8 @@ static int start_monitor(struct bw_hwmon *hwmon)
 	mbps = KHZ_TO_MBPS(node->cur_freqs[0].ib, hwmon->dcvs_width) *
 					node->io_percent / 100;
 	hwmon->up_wake_mbps = mbps;
-	hwmon->down_wake_mbps = node->min_mbps;
+	/* Below the low-traffic floor there is no lower zone to wake for. */
+	hwmon->down_wake_mbps = mbps > node->min_mbps ? node->min_mbps : 0;
 	ret = hwmon->start_hwmon(hwmon, mbps);
 	if (ret < 0) {
 		dev_err(hwmon->dev, "Unable to start HW monitor! (%d)\n", ret);

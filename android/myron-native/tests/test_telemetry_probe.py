@@ -42,7 +42,9 @@ struct scmi_protocol_handle { int unused; };
 struct qcom_scmi_vendor_ops {
  int (*get_param)(void *,void *,u64,int,int,size_t);
 };
+struct scmi_revision_info { char sub_vendor_id[16]; };
 struct handle {
+ struct scmi_revision_info *version;
  struct qcom_scmi_vendor_ops *(*devm_protocol_get)(void *,int,void *);
 };
 struct scmi_device { struct device dev; struct handle *handle; int protocol_id; };
@@ -53,7 +55,7 @@ struct cpuss_telemetry { void *header,*names,*values,*ph,*dir; unsigned count;
  struct qcom_scmi_vendor_ops *ops; };
 static struct cpuss_telemetry instance, *active;
 static struct telemetry_global_param_t header;
-static int fail, response, maps, unmapped, requested, files, telemetry_lock;
+static int protocols, fail, response, maps, unmapped, requested, files, telemetry_lock;
 static int counter_info_fops, update_fops;
 static u64 address;
 static void *devm_kzalloc(void *d,size_t n,int f) {
@@ -66,7 +68,7 @@ static int get_param(void *ph,void *buf,u64 algo,int id,int tx,size_t rx) {
 }
 static struct qcom_scmi_vendor_ops ops={get_param};
 static struct qcom_scmi_vendor_ops *get_protocol(void *s,int id,void *ph) {
- (void)s;(void)id;(void)ph;return fail==2?(void *)(intptr_t)-EOPNOTSUPP:&ops;
+ (void)s;(void)id;(void)ph;protocols++;return fail==2?(void *)(intptr_t)-EOPNOTSUPP:&ops;
 }
 static int dev_err_probe(void *d,int ret,const char *s) {(void)d;(void)s;return ret;}
 static void *ioremap_cache(u64 addr,size_t len) {
@@ -92,8 +94,18 @@ static void dev_set_drvdata(struct device *d,void *t){d->data=t;}
 '''
 post = r'''
 int main(void) {
- struct handle h={get_protocol};struct scmi_device s={.handle=&h};
+ struct scmi_revision_info rev={0};
+ struct handle h={.devm_protocol_get=get_protocol};
+ struct scmi_device s={.handle=&h};
  int cases=0;
+ assert(scmi_cpuss_telemetry_probe(&s)==-EPROBE_DEFER);
+ h.version=&rev;
+ for(int i=0;i<3;i++) {
+  snprintf(rev.sub_vendor_id,sizeof(rev.sub_vendor_id),"PDP%d",i);
+  assert(scmi_cpuss_telemetry_probe(&s)==-ENODEV);
+  assert(!protocols && !requested && !maps && !active && !s.dev.data);
+ }
+ strcpy(rev.sub_vendor_id,"CPUCP");
  for(int i=0;i<12;i++) {
   response=0;fail=0;maps=unmapped=requested=files=0;active=NULL;s.dev.data=NULL;
   address=0x1000;header=(struct telemetry_global_param_t){2,0x3000,0x4000};
@@ -109,9 +121,18 @@ int main(void) {
  }
  response=0;fail=0;maps=unmapped=requested=files=0;address=0x1000;
  header=(struct telemetry_global_param_t){2,0x3000,0x4000};
+ /* Canoe CPUCP may also advertise no sub-vendor ID. */
+ rev.sub_vendor_id[0]=0;
  assert(!scmi_cpuss_telemetry_probe(&s));
  assert(active==&instance && s.dev.data==active && maps==3 && files==2);
- printf("PASS: %d probe failures plus successful retry; no premature mappings/publication\n",cases);
+ /* A later PDP probe must leave the active CPUCP client untouched. */
+ struct scmi_revision_info pdp_rev={"PDP0"};
+ struct handle pdp_h={&pdp_rev,get_protocol};
+ struct scmi_device pdp={.handle=&pdp_h};
+ int before=protocols;
+ assert(scmi_cpuss_telemetry_probe(&pdp)==-ENODEV);
+ assert(protocols==before && requested==1 && !pdp.dev.data && active==&instance);
+ printf("PASS: PDP filtering, %d probe failures plus successful retry; no premature mappings/publication\n",cases);
 }
 '''
 with tempfile.TemporaryDirectory() as t:

@@ -11,6 +11,7 @@
 #include <linux/scmi_protocol.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <soc/qcom/cpuss_telemetry.h>
 
 #define SCMI_TELEMETRY_ALGO_STR 0x454c454d45545259ULL
@@ -117,8 +118,17 @@ static int scmi_cpuss_telemetry_probe(struct scmi_device *sdev)
 	u64 address = 0, names, values;
 	int ret;
 
-	if (!sdev->handle)
+	if (!sdev->handle || !sdev->handle->version)
 		return -EPROBE_DEFER;
+
+	/* Both CPUCP and PDP expose the Qualcomm vendor protocol.  Only
+	 * CPUCP owns this counter table.  Canoe reports an empty sub-vendor
+	 * ID on CPUCP and PDP0 on the second transport.  Do not send CPUCP
+	 * requests to a PDP or defer its non-existent telemetry endpoint.
+	 */
+	if (!strncmp(sdev->handle->version->sub_vendor_id, "PDP", 3))
+		return -ENODEV;
+
 	t = devm_kzalloc(&sdev->dev, sizeof(*t), GFP_KERNEL);
 	if (!t)
 		return -ENOMEM;

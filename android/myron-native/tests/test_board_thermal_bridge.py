@@ -83,6 +83,34 @@ static void mca_event_block_notify(unsigned type,unsigned long event,void *data)
  connector_antiburn_thermal_notifier_event(&conn.thermal_board_nb,event,data);
 }
 ''' + re.search(r'struct mi_board_thermal\s*\{.*?\};', s, re.S)[0] + r'''
+#define THERMAL_TEMP_INVALID (-274000)
+#define THERMAL_EVENT_UNSPECIFIED 0
+#define pr_warn(...) ((void)0)
+struct thermal_zone_device { void *data; };
+struct thermal_zone_device_ops { int (*get_temp)(struct thermal_zone_device *, int *); };
+static struct thermal_zone_device skin;
+static int zone_error, registrations, unregisters;
+static _Atomic int enables, updates;
+static void *thermal_zone_device_priv(struct thermal_zone_device *z) {
+ assert(z==&skin); return z->data;
+}
+''' + function(s, 'mi_board_get_temp') + '\n' + re.search(
+    r'static const struct thermal_zone_device_ops mi_board_ops\s*=\s*\{.*?\};', s, re.S)[0] + r'''
+static struct thermal_zone_device *thermal_tripless_zone_device_register(
+ const char *label, void *data, const struct thermal_zone_device_ops *ops, void *params) {
+ assert(!strcmp(label,"mi-board-skin") && ops==&mi_board_ops && !params);
+ if (zone_error) return ERR_PTR(zone_error);
+ skin.data=data; registrations++; return &skin;
+}
+static void thermal_zone_device_unregister(struct thermal_zone_device *z) {
+ assert(z==&skin && registrations>unregisters); unregisters++;
+}
+static void thermal_zone_device_enable(struct thermal_zone_device *z) {
+ int temp; assert(!mi_board_ops.get_temp(z,&temp)); enables++;
+}
+static void thermal_zone_device_update(struct thermal_zone_device *z, int event) {
+ int temp; assert(event==THERMAL_EVENT_UNSPECIFIED && !mi_board_ops.get_temp(z,&temp)); updates++;
+}
 static struct mi_board_thermal board_thermal;
 static struct device *thermal_message;
 static struct device dev;
@@ -109,6 +137,7 @@ static void device_unregister(struct device *d) { assert(d==&dev && allocs>frees
 static int cases;
 static void reset(void) {
  memset(&board_thermal,0,sizeof(board_thermal));missing=disabled=read_error=alloc_fail=create_error=0;
+ zone_error=registrations=unregisters=enables=updates=0;
  node_puts=allocs=frees=creates=removes=deliveries=0;name="VIRTUAL-SENSOR0";
 }
 static void init_tests(void) {
@@ -118,9 +147,16 @@ static void init_tests(void) {
  reset();name="";assert(mi_board_thermal_init()==-EINVAL && node_puts==1 && !allocs && !creates);cases++;
  reset();alloc_fail=1;assert(mi_board_thermal_init()==-ENOMEM && node_puts==1 && !allocs && !creates);cases++;
  reset();create_error=-EEXIST;assert(mi_board_thermal_init()==-EEXIST && node_puts==1 && allocs==1 && frees==1 && !removes);
+ assert(registrations==1 && unregisters==1);
+ pthread_mutex_destroy(&board_thermal.lock.p);cases++;
+ reset();zone_error=-ENOMEM;assert(!mi_board_thermal_init() && !board_thermal.zone);
+ assert(board_sensor_temp_store(&dev,0,"22300",5)==5 && deliveries==1 && delivered[0]==22300);
+ assert(!enables && !updates && !unregisters);
+ mi_board_thermal_exit();assert(removes==1 && frees==1 && !unregisters);
  pthread_mutex_destroy(&board_thermal.lock.p);cases++;
  reset();assert(!mi_board_thermal_init() && node_puts==1 && allocs==1 && !frees && creates==1);
  char b[4096];assert(board_sensor_show(&dev,0,b)>0 && !strcmp(b,"VIRTUAL-SENSOR0\n"));
+ int temp=0;assert(registrations==1 && !mi_board_get_temp(&skin,&temp) && temp==THERMAL_TEMP_INVALID);
  assert(board_sensor_temp_show(&dev,0,b)==-ENODATA && !deliveries);cases++;
 }
 static void *writer(void *arg) {
@@ -140,6 +176,12 @@ int main(void) {
  for(unsigned i=0;i<sizeof(valid)/sizeof(valid[0]);i++) {
   snprintf(b,sizeof(b),"%d\n",valid[i]);int old=deliveries;
   assert(board_sensor_temp_store(&dev,0,b,strlen(b))==(ssize_t)strlen(b));
+  int temp=0;
+  if(valid[i]<=THERMAL_TEMP_INVALID) {
+   assert(!mi_board_get_temp(&skin,&temp) && temp==THERMAL_TEMP_INVALID && !enables && !updates);
+  } else {
+   assert(!mi_board_get_temp(&skin,&temp) && temp==valid[i] && enables==1 && updates==(int)i-1);
+  }
   assert(deliveries==old+1 && delivered[old]==valid[i]);
   assert(conn.thermal_board_temp==valid[i]/1000);
   assert(board_sensor_temp_show(&dev,0,out)==(ssize_t)strlen(b) && !strcmp(b,out));cases++;
@@ -155,11 +197,19 @@ int main(void) {
  for(int i=0;i<4;i++)assert(!pthread_join(t[i],NULL));
  assert(deliveries==2010 && board_thermal.temperature==delivered[deliveries-1]);
  assert(conn.thermal_board_temp==board_thermal.temperature/1000);cases++;
- int before=deliveries;
+ int before=deliveries, prior_updates=updates;
  snprintf(b,sizeof(b),"%d\n",board_thermal.temperature);
  assert(board_sensor_temp_store(&dev,0,b,strlen(b))==(ssize_t)strlen(b));
  assert(deliveries==before+1 && delivered[before]==board_thermal.temperature);cases++;
- mi_board_thermal_exit();assert(removes==1 && frees==1);pthread_mutex_destroy(&board_thermal.lock.p);cases++;
+ assert(updates==prior_updates && enables==1);
+ int temp;assert(!mi_board_get_temp(&skin,&temp) && temp==board_thermal.temperature);
+ assert(board_sensor_temp_store(&dev,0,"-274000",7)==7);
+ assert(!mi_board_get_temp(&skin,&temp) && temp==THERMAL_TEMP_INVALID);
+ assert(enables==1 && updates==prior_updates);cases++;
+ assert(board_sensor_temp_store(&dev,0,"25000",5)==5);
+ assert(!mi_board_get_temp(&skin,&temp) && temp==25000);
+ assert(enables==1 && updates==prior_updates+1);cases++;
+ mi_board_thermal_exit();assert(removes==1 && frees==1 && unregisters==1);pthread_mutex_destroy(&board_thermal.lock.p);cases++;
  printf("PASS: %d board-temperature ABI/init/unwind cases and 2000 concurrent writes\n",cases);
 }
 '''

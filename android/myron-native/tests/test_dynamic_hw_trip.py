@@ -22,9 +22,12 @@ code = r'''
 typedef uint32_t u32;
 struct device_node { int present, error; u32 value; };
 struct device { struct device_node *of_node; };
-struct thermal_trip { int temperature; };
+#define THERMAL_TRIP_FLAG_RW_TEMP 1
+#define dev_info(...) ((void)0)
+#define dev_err(...) ((void)0)
+struct thermal_trip { int temperature; unsigned flags; };
 struct dyn_hw_trip { struct device *dev; int last_thresh_req; uint64_t last_req_ts; };
-static int get_error,set_error,gets,sets,written;
+static int get_error,set_error,gets,sets,written,readback=87000;
 static void *of_find_property(struct device_node *n,const char *p,void *len) {
  assert(!strcmp(p,"qcom,trip-temperature") && !len);return n->present?n:NULL;
 }
@@ -32,7 +35,7 @@ static int of_property_read_u32(struct device_node *n,const char *p,u32 *v) {
  assert(!strcmp(p,"qcom,trip-temperature"));*v=n->value;return n->error;
 }
 static int qcom_scmi_vp_get_trip_temp(struct dyn_hw_trip *d,int *v) {
- (void)d;gets++;if(!get_error)*v=87000;return get_error;
+ (void)d;gets++;if(!get_error)*v=readback;return get_error;
 }
 static int qcom_scmi_vp_set_trip_temp(struct dyn_hw_trip *d,int v) {
  (void)d;sets++;written=v;return set_error;
@@ -43,9 +46,10 @@ int main(void) {
  int cases=0;
  for(int present=0;present<2;present++)for(int fail=0;fail<4;fail++){
   struct device_node np={present,fail==1?-EINVAL:0,fail==2?UINT32_MAX:95000};
-  struct device dev={&np};struct dyn_hw_trip d={&dev,123,456};struct thermal_trip t={321};
+  struct device dev={&np};struct dyn_hw_trip d={&dev,123,456};struct thermal_trip t={321,THERMAL_TRIP_FLAG_RW_TEMP};
   gets=sets=0;get_error=set_error=fail==3?-EIO:0;
   int r=qcom_dynamic_hw_init_trip(&d,&t);
+  assert(t.flags==THERMAL_TRIP_FLAG_RW_TEMP);
   if(present){
    assert(!gets);
    if(fail){assert(r<0 && t.temperature==321 && d.last_thresh_req==123 && d.last_req_ts==456);}
@@ -62,6 +66,19 @@ int main(void) {
  struct dyn_hw_trip d={.dev=&dev};struct thermal_trip t={0};
  get_error=-EOPNOTSUPP;set_error=0;gets=sets=0;
  assert(!qcom_dynamic_hw_init_trip(&d,&t) && !gets && sets==1 && t.temperature==95000);cases++;
+ /* A rejected SET is not proof of the firmware threshold. */
+ for (int i=0;i<5;i++){
+  sets=gets=0;set_error=-EACCES;get_error=i==0?-ETIMEDOUT:0;
+  int readings[]={95000,0,87000,99000,95000};readback=readings[i];
+  t.temperature=321;t.flags=THERMAL_TRIP_FLAG_RW_TEMP;
+  d.last_thresh_req=123;d.last_req_ts=456;
+  int r=qcom_dynamic_hw_init_trip(&d,&t);
+  assert(sets==1 && written==95000 && gets==1);
+  assert(d.last_thresh_req==123 && d.last_req_ts==456);
+  if (i==4) assert(!r && t.temperature==95000 && !t.flags);
+  else assert(r==-EACCES && t.temperature==321 && t.flags==THERMAL_TRIP_FLAG_RW_TEMP);
+  cases++;
+ }
  printf("PASS: %d dynamic-trip DT/SCMI initialization cases\n",cases);
 }
 '''
