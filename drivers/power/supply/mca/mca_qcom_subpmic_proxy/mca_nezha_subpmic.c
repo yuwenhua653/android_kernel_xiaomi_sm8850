@@ -6,6 +6,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/unaligned.h>
 #include <mca/strategy/strategy_class.h>
@@ -13,6 +14,7 @@
 #include <mca/common/mca_event.h>
 #include <mca/platform/platform_bc12_class.h>
 #include <mca/platform/platform_buckchg_class.h>
+#include <mca/protocol/protocol_class.h>
 #include <mca/protocol/protocol_pd_class.h>
 
 /* Verified against OS4.0.7.0.XPACNXM mca_qcom_subpmic_proxy.ko.
@@ -76,6 +78,9 @@ enum nezha_subpmic_property {
 
 struct nezha_subpmic {
 	struct power_supply *usb;
+	struct power_supply_desc usb_desc;
+	spinlock_t report_lock;
+	struct work_struct report_work;
 	struct device *dev;
 	struct workqueue_struct *events;
 	struct mutex eu_lock;
@@ -377,10 +382,73 @@ static const struct power_supply_desc nezha_usb_desc = {
 	.get_property = nezha_usb_get_property,
 };
 
+/* Android reads the supply type. Leave SDP and unclassified ports as USB. */
+static enum power_supply_type nezha_supply_type(int online, int type)
+{
+	if (online != 1)
+		return POWER_SUPPLY_TYPE_USB;
+
+	switch (type) {
+	case XM_CHARGER_TYPE_CDP:
+		return POWER_SUPPLY_TYPE_USB_CDP;
+	case XM_CHARGER_TYPE_DCP:
+	case XM_CHARGER_TYPE_HVDCP2:
+	case XM_CHARGER_TYPE_HVDCP3:
+	case XM_CHARGER_TYPE_HVDCP3_B:
+	case XM_CHARGER_TYPE_HVDCP3P5:
+	case XM_CHARGER_TYPE_OCP:
+		return POWER_SUPPLY_TYPE_USB_DCP;
+	case XM_CHARGER_TYPE_TYPEC:
+		return POWER_SUPPLY_TYPE_USB_TYPE_C;
+	case XM_CHARGER_TYPE_PD:
+	case XM_CHARGER_TYPE_PD_VERIFY:
+	case XM_CHARGER_TYPE_PPS:
+		return POWER_SUPPLY_TYPE_USB_PD;
+	case XM_CHARGER_TYPE_ACA:
+		return POWER_SUPPLY_TYPE_USB_ACA;
+	default:
+		return POWER_SUPPLY_TYPE_USB;
+	}
+}
+
+/* Serialize publication with link loss, never with the GLINK transaction. */
+static bool nezha_publish_type(struct nezha_subpmic *sc, int generation, int epoch,
+			       int online, int type)
+{
+	enum power_supply_type next = nezha_supply_type(online, type);
+
+	guard(spinlock)(&sc->report_lock);
+	if (READ_ONCE(sc->stopping) || epoch != atomic_read(&sc->link_epoch) ||
+	    generation != atomic_read(&sc->generation) || sc->usb_desc.type == next)
+		return false;
+	WRITE_ONCE(sc->usb_desc.type, next);
+	return true;
+}
+
+/* A capability change can arrive after the initial USB notification.
+ * Coalesce refreshes on the ordered queue, outside the GLINK receive path.
+ * Keep the policy's real_type cache and MCA event stream untouched.
+ */
+static void nezha_report_work(struct work_struct *work)
+{
+	struct nezha_subpmic *sc = container_of(work, struct nezha_subpmic, report_work);
+	int generation = READ_ONCE(sc->seen_generation);
+	int epoch = atomic_read(&sc->link_epoch);
+	int type;
+
+	if (READ_ONCE(sc->stopping) || sc->online != 1 || !nezha_is_ready(sc))
+		return;
+	if (nezha_get_real_type(&type, sc))
+		return;
+	if (nezha_publish_type(sc, generation, epoch, sc->online, type))
+		power_supply_changed(sc->usb);
+}
+
 static void nezha_update_work(struct work_struct *work)
 {
 	struct nezha_subpmic *sc = container_of(to_delayed_work(work),
 					      struct nezha_subpmic, update_work);
+	int epoch = atomic_read(&sc->link_epoch);
 	int online, type, ret, generation;
 	bool changed, recovered;
 
@@ -399,7 +467,8 @@ static void nezha_update_work(struct work_struct *work)
 	if (!ret)
 		ret = nezha_get_real_type(&type, sc);
 	if (ret) {
-		if (READ_ONCE(sc->ready)) {
+		changed = nezha_publish_type(sc, generation, epoch, 0, 0);
+		if (READ_ONCE(sc->ready) || changed) {
 			WRITE_ONCE(sc->ready, false);
 			if (sc->usb)
 				power_supply_changed(sc->usb);
@@ -418,6 +487,7 @@ static void nezha_update_work(struct work_struct *work)
 	sc->retries = 0;
 	recovered = !READ_ONCE(sc->ready);
 	changed = recovered || online != sc->online || type != sc->real_type;
+	changed |= nezha_publish_type(sc, generation, epoch, online, type);
 	WRITE_ONCE(sc->ready, true);
 	if (recovered || online != sc->online) {
 		sc->online = online;
@@ -439,7 +509,9 @@ static void nezha_glink_state(void *priv)
 	struct nezha_subpmic *sc = priv;
 
 	if (!READ_ONCE(sc->stopping)) {
+		spin_lock(&sc->report_lock);
 		atomic_inc(&sc->generation);
+		spin_unlock(&sc->report_lock);
 		mod_delayed_work(sc->events, &sc->update_work, 0);
 	}
 }
@@ -448,8 +520,11 @@ static void nezha_glink_down(void *priv)
 {
 	struct nezha_subpmic *sc = priv;
 
+	spin_lock(&sc->report_lock);
 	atomic_inc(&sc->link_epoch);
+	WRITE_ONCE(sc->usb_desc.type, POWER_SUPPLY_TYPE_USB);
 	WRITE_ONCE(sc->ready, false);
+	spin_unlock(&sc->report_lock);
 	mutex_lock(&sc->eu_lock);
 	WRITE_ONCE(sc->eu_model, false);
 	mutex_unlock(&sc->eu_lock);
@@ -488,6 +563,8 @@ static void nezha_deliver_notice(struct work_struct *work)
 	switch (notice->id) {
 	case NEZHA_NOTIFY_CHARGE_TYPE:
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE, MCA_EVENT_CHARGE_CAP_CHANGE, NULL);
+		if (!READ_ONCE(sc->stopping))
+			queue_work(sc->events, &sc->report_work);
 		break;
 	case NEZHA_NOTIFY_LPD:
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, MCA_EVENT_LPD_STATUS_CHANGE,
@@ -587,12 +664,15 @@ static int nezha_subpmic_probe(struct platform_device *pdev)
 	sc->real_type = -1;
 	atomic_set(&sc->generation, 0);
 	INIT_DELAYED_WORK(&sc->update_work, nezha_update_work);
+	INIT_WORK(&sc->report_work, nezha_report_work);
+	spin_lock_init(&sc->report_lock);
+	sc->usb_desc = nezha_usb_desc;
 	cfg.drv_data = sc;
 	cfg.supplied_to = supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(supplied_to);
 	sc->dev = &pdev->dev;
 	/* The Nezha business charger takes a reference to this supply. */
-	sc->usb = devm_nezha_register_source(sc->dev, &nezha_usb_desc, &cfg);
+	sc->usb = devm_nezha_register_source(sc->dev, &sc->usb_desc, &cfg);
 	if (IS_ERR(sc->usb))
 		return dev_err_probe(sc->dev, PTR_ERR(sc->usb), "register USB supply\n");
 	mutex_init(&sc->eu_lock);
