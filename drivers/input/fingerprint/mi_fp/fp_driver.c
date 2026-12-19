@@ -139,6 +139,9 @@ static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_t
 				break;
 			case DRM_PANEL_EVENT_BLANK:
 				pr_debug("%s:DRM_PANEL_EVENT_BLANK\n", __func__);
+				if (IS_ENABLED(CONFIG_TARGET_PRODUCT_NEZHA) &&
+				    fp_dev->fb_black)
+					break;
 				if (fp_dev->device_available == 1) {
 					fp_dev->fb_black = 1;
 					fp_dev->wait_finger_down = true;
