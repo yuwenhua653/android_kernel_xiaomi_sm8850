@@ -825,6 +825,17 @@ mca_quick_charge_adjust_adapter_mode(struct mca_quick_charge_info *info)
 	    cap_info.nums > ARRAY_SIZE(info->proc_data.adp_info))
 		return -EINVAL;
 
+	/*
+	 * A source may advertise fewer APDOs after a capability change
+	 * without a detach. The selector scans until a zero-voltage slot.
+	 * Rebuild the per-mode state from this capability list only.
+	 */
+	memset(info->proc_data.adp_info, 0, sizeof(info->proc_data.adp_info));
+	memset(info->proc_data.adp_mode_power, 0,
+	       sizeof(info->proc_data.adp_mode_power));
+	memset(info->proc_data.adp_info_index, 0,
+	       sizeof(info->proc_data.adp_info_index));
+
 	if (info->batt_type == MCA_BATTERY_TYPE_SERIES ||
 	    info->batt_type == MCA_BATTERY_TYPE_SINGLE_SERIES)
 		ratio = 2;
@@ -838,7 +849,6 @@ mca_quick_charge_adjust_adapter_mode(struct mca_quick_charge_info *info)
 		if (cap_info.cap[i].max_voltage == 0)
 			break;
 
-		info->proc_data.adp_info[i].adp_mode = 0;
 		memcpy(&info->proc_data.adp_info[i].cap_info, &cap_info.cap[i],
 		       sizeof(struct adapter_power_cap));
 		if (cap_info.cap[i].max_voltage >=
