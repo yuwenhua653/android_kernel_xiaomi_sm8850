@@ -2571,6 +2571,64 @@ static int mca_quick_charge_select_volt_para(struct mca_quick_charge_info *info)
 	return 0;
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+/* The two P1 tables are ordered by priority, not by loop direction. */
+static int nezha_get_vstep(struct mca_quick_charge_info *info,
+			   s64 gap, int target_mv)
+{
+	const struct nezha_vstep_profile *p = &info->steps;
+	const struct mca_quick_charge_volt_para_info *curve =
+		info->proc_data.cur_volt_para[FG_IC_MASTER];
+	int stage = info->proc_data.cur_stage[FG_IC_MASTER];
+	int vbat = info->proc_data.vbat[FG_IC_MASTER];
+	int ratio = info->proc_data.ratio;
+	int cycles = -1, i;
+	s64 fv;
+
+	/* Decrease rows only compare ratio and absolute current error. */
+	if (gap <= 0) {
+		for (i = 0; i < p->down_count; i++) {
+			const struct nezha_vstep_row *row = &p->down[i];
+
+			if (row->ratio == ratio && gap <= -(s64)row->current_gap)
+				return MCA_QUICK_CHG_DEFAULT_VSTEP * row->multiplier;
+		}
+		return MCA_QUICK_CHG_DEFAULT_VSTEP;
+	}
+
+	if (!curve || !curve->volt_para || curve->volt_para_size <= 0 ||
+	    stage < 0 || stage >= 2LL * curve->volt_para_size - 1 ||
+	    vbat <= 0 || target_mv <= 0 ||
+	    strategy_class_fg_ops_get_cyclecount(&cycles) ||
+	    cycles < 0 || cycles >= 800)
+		return MCA_QUICK_CHG_DEFAULT_VSTEP;
+
+	/*
+	 * Reconstruct the reference FV for the 100 mV guard only. Never
+	 * change the live charging target or the smart charging vote.
+	 */
+	fv = curve->volt_para[curve->volt_para_size - 1].voltage;
+	if (cycles >= p->drop_cycle)
+		fv += p->drop_mv;
+	if (vbat >= fv - 100)
+		return MCA_QUICK_CHG_DEFAULT_VSTEP;
+
+	for (i = 0; i < p->up_count; i++) {
+		const struct nezha_vstep_row *row = &p->up[i];
+		int mult;
+
+		if (ratio != row->ratio || cycles > row->cycles ||
+		    gap < row->current_gap ||
+		    (s64)target_mv - vbat < row->voltage_gap)
+			continue;
+		/* Intermediate CV stages halve the multiplier before scaling. */
+		mult = row->multiplier >> (stage & 1);
+		return MCA_QUICK_CHG_DEFAULT_VSTEP * max(mult, 1);
+	}
+	return MCA_QUICK_CHG_DEFAULT_VSTEP;
+}
+#endif
+
 #define QUICK_CHARGE_TERMATIN_TIMEOUT 5
 #define QUICK_CHARGE_VTERM_HYS 3
 static int
@@ -2641,13 +2699,18 @@ mca_quick_charge_check_charge_done(struct mca_quick_charge_info *info)
 	return 0;
 }
 
-static int mca_quick_charge_get_vstep(int cur_cap,
-				      struct mca_quick_charge_info *info)
+static int mca_quick_charge_get_vstep(s64 cur_cap,
+				      struct mca_quick_charge_info *info,
+				      int target_mv)
 {
 	int i;
 	int vstep = 0;
 	bool decrease = false;
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	if (info->steps.up_count)
+		return nezha_get_vstep(info, cur_cap, target_mv);
+#endif
 	if (cur_cap <= 0) {
 		cur_cap = -cur_cap;
 		decrease = true;
@@ -3377,7 +3440,7 @@ static int mca_quick_charge_regulation(struct mca_quick_charge_info *info)
 	}
 
 	vbat_th = mca_quick_charge_select_min_vbatt_th(info);
-	vstep = mca_quick_charge_get_vstep(cur_max - ibat, info);
+	vstep = mca_quick_charge_get_vstep((s64)cur_max - ibat, info, vbat_th);
 
 	if (info->proc_data.adp_type != XM_CHARGER_TYPE_PPS) {
 		info->proc_data.ibus_compensation = 0;
@@ -4842,6 +4905,82 @@ static void update_batt_para(struct mca_quick_charge_info *info)
 		info->runtime.update_batt_para_curr_batt_index[FG_IC_SLAVE]);
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+#define NEZHA_VSTEP_COLS 5
+
+static int nezha_parse_steps(struct device_node *node, const char *prop,
+			     struct nezha_vstep_row *rows, bool down)
+{
+	int data[VSTEP_PARA_MAX_GROUP * NEZHA_VSTEP_COLS];
+	int len, i;
+
+	len = mca_parse_dts_string_array(node, prop, data, VSTEP_PARA_MAX_GROUP,
+					 NEZHA_VSTEP_COLS);
+	if (len <= 0 || len > VSTEP_PARA_MAX_GROUP * NEZHA_VSTEP_COLS ||
+	    len % NEZHA_VSTEP_COLS)
+		return -EINVAL;
+
+	for (i = 0; i < len; i += NEZHA_VSTEP_COLS) {
+		struct nezha_vstep_row *row = &rows[i / NEZHA_VSTEP_COLS];
+		int limit;
+
+		/* qcom/mca.dtsi, overridden by nezha-charger-common.dtsi. */
+		row->ratio = data[i];
+		row->cycles = data[i + 1];
+		row->current_gap = data[i + 2];
+		row->voltage_gap = data[i + 3];
+		row->multiplier = data[i + 4];
+
+		/* Do not accept larger per-ratio steps than the P1 tables. */
+		switch (row->ratio) {
+		case 1:
+		case 2:
+			limit = 2 * row->ratio;
+			break;
+		case 4:
+			limit = down ? 20 : 30;
+			break;
+		default:
+			return -EINVAL;
+		}
+		if (row->cycles < 0 || row->cycles > 800 ||
+		    row->current_gap < 0 || row->voltage_gap < 0 ||
+		    row->multiplier < 1 || row->multiplier > limit ||
+		    (!down && (!row->cycles || !row->current_gap)))
+			return -EINVAL;
+	}
+	return len / NEZHA_VSTEP_COLS;
+}
+
+static int nezha_parse_vstep_profile(struct mca_quick_charge_info *info)
+{
+	struct device_node *node = info->dev->of_node;
+	struct nezha_vstep_profile *p = &info->steps;
+	u32 cycle, mv;
+	int up, down;
+
+	/* Publish neither direction until both tables have been checked. */
+	p->up_count = 0;
+	p->down_count = 0;
+	if (of_property_count_u32_elems(node, "drop_fv_cycle") != 1 ||
+	    of_property_count_u32_elems(node, "drop_fv_value") != 1 ||
+	    of_property_read_u32(node, "drop_fv_cycle", &cycle) ||
+	    of_property_read_u32(node, "drop_fv_value", &mv) ||
+	    cycle < 300 || cycle > 800 || mv > 20)
+		return -EINVAL;
+	up = nezha_parse_steps(node, "vstep_para", p->up, false);
+	down = nezha_parse_steps(node, "vstep_dec_para", p->down, true);
+	if (up < 0 || down < 0)
+		return -EINVAL;
+	p->drop_cycle = cycle;
+	p->drop_mv = mv;
+	p->down_count = down;
+	p->up_count = up;
+	mca_log_info("Nezha wired vstep: %d up, %d down\n", up, down);
+	return 0;
+}
+#endif
+
 static void
 mca_quick_charge_parse_vstep_para(struct mca_quick_charge_info *info)
 {
@@ -4849,12 +4988,38 @@ mca_quick_charge_parse_vstep_para(struct mca_quick_charge_info *info)
 	int row, col, len;
 	int data[VSTEP_PARA_MAX_GROUP * MCA_QUICK_CHG_VSTEP_PARA_MAX] = { 0 };
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	/*
+	 * A five-column element count can also be divisible by three. Never
+	 * retry an incomplete Nezha pair as a legacy table.
+	 */
+	if (of_find_property(node, "vstep_dec_para", NULL) ||
+	    of_find_property(node, "drop_fv_cycle", NULL) ||
+	    of_find_property(node, "drop_fv_value", NULL)) {
+		if (nezha_parse_vstep_profile(info))
+			mca_log_err("invalid Nezha wired vstep, using default step\n");
+		return;
+	}
+#endif
 	len = mca_parse_dts_string_array(node, "vstep_para", data,
 					 VSTEP_PARA_MAX_GROUP,
 					 MCA_QUICK_CHG_VSTEP_PARA_MAX);
 	if (len < 0)
 		return;
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	/* Only accept unambiguous, bounded legacy rows on older DTs. */
+	if (!(len % NEZHA_VSTEP_COLS))
+		return;
+	for (col = 0; col < len; col += MCA_QUICK_CHG_VSTEP_PARA_MAX) {
+		int ratio = data[col], mult = data[col + 2];
+
+		if ((ratio != 1 && ratio != 2 && ratio != 4) ||
+		    data[col + 1] < 0 || mult <= 0 ||
+		    mult > (ratio == 4 ? 30 : 2 * ratio))
+			return;
+	}
+#endif
 	for (row = 0; row < len / MCA_QUICK_CHG_VSTEP_PARA_MAX; row++) {
 		col = row * MCA_QUICK_CHG_VSTEP_PARA_MAX +
 		      MCA_QUICK_CHG_VOLT_RATIO;

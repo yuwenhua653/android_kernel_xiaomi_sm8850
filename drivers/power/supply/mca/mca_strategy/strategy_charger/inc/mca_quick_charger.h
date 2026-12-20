@@ -226,6 +226,26 @@ struct mca_quick_charge_volt_step_para {
 	int vstep_ratio;
 };
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+/* Nezha wired MCA binding. The legacy and wireless tables have three columns. */
+struct nezha_vstep_row {
+	int ratio;
+	int cycles;
+	int current_gap;
+	int voltage_gap;
+	int multiplier;
+};
+
+struct nezha_vstep_profile {
+	struct nezha_vstep_row up[VSTEP_PARA_MAX_GROUP];
+	struct nezha_vstep_row down[VSTEP_PARA_MAX_GROUP];
+	int up_count;
+	int down_count;
+	int drop_cycle;
+	int drop_mv;
+};
+#endif
+
 /* single cp limit para */
 struct mca_quick_charge_single_cp_limit_para {
 	int div1_limit;
@@ -615,6 +635,9 @@ struct mca_quick_charge_info {
 	bool no_div1_flag;
 	bool last_stage_flag;
 	int cp_mode_switch_threshold[CHG_MODE_MAX][2];
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	struct nezha_vstep_profile steps;
+#endif
 };
 
 #endif /* __MCA_QUICK_CHARGE_H__ */
