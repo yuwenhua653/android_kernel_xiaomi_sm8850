@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Paired native kernel sources. See source-release-6.12.118.md for validation scope. -->
+<!-- Paired native kernel sources. See source-release-6.12.123.md for validation scope. -->
 <manifest>
   <remote name="myron-native" fetch="https://github.com/" />
   <project name="yuwenhua653/android_kernel_xiaomi_sm8850" path="kernel/xiaomi/sm8850"

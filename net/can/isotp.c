@@ -625,6 +625,10 @@ static int isotp_rcv_ff(struct sock *sk, struct canfd_frame *cf, int ae)
 	so->rx.sn = 1;
 	WRITE_ONCE(so->rx.state, ISOTP_WAIT_DATA);
 
+	/* start rx timeout, isotp_send_fc() restarts it */
+	hrtimer_start(&so->rxtimer, ktime_set(ISOTP_FC_TIMEOUT, 0),
+		      HRTIMER_MODE_REL_SOFT);
+
 	/* no creation of flow control frames */
 	if (so->opt.flags & CAN_ISOTP_LISTEN_MODE)
 		return 0;
@@ -641,6 +645,17 @@ static int isotp_rcv_cf(struct sock *sk, struct canfd_frame *cf, int ae,
 	struct sk_buff *nskb;
 	int i;
 
+	/* CFs are never longer than the FF */
+	if (cf->len > so->rx.ll_dl)
+		return 1;
+
+	/* CFs have usually the LL_DL length */
+	if (cf->len < so->rx.ll_dl) {
+		/* this is only allowed for the last CF */
+		if (so->rx.len - so->rx.idx > so->rx.ll_dl - ae - N_PCI_SZ)
+			return 1;
+	}
+
 	if (READ_ONCE(so->rx.state) != ISOTP_WAIT_DATA)
 		return 0;
 
@@ -653,6 +668,7 @@ static int isotp_rcv_cf(struct sock *sk, struct canfd_frame *cf, int ae,
 		so->lastrxcf_tstamp = skb->tstamp;
 	}
 
+	/* stop the rx timeout only for valid CFs (checked above) */
 	hrtimer_cancel(&so->rxtimer);
 
 	/* isotp_rx_timer_handler() may have raced us for so->rx.state
@@ -660,17 +676,6 @@ static int isotp_rcv_cf(struct sock *sk, struct canfd_frame *cf, int ae,
 	 */
 	if (READ_ONCE(so->rx.state) != ISOTP_WAIT_DATA)
 		return 1;
-
-	/* CFs are never longer than the FF */
-	if (cf->len > so->rx.ll_dl)
-		return 1;
-
-	/* CFs have usually the LL_DL length */
-	if (cf->len < so->rx.ll_dl) {
-		/* this is only allowed for the last CF */
-		if (so->rx.len - so->rx.idx > so->rx.ll_dl - ae - N_PCI_SZ)
-			return 1;
-	}
 
 	if ((cf->data[ae] & 0x0F) != so->rx.sn) {
 		/* wrong sn detected - report 'illegal byte sequence' */
@@ -717,13 +722,13 @@ static int isotp_rcv_cf(struct sock *sk, struct canfd_frame *cf, int ae,
 		return 0;
 	}
 
+	/* start rx timeout, isotp_send_fc() restarts it */
+	hrtimer_start(&so->rxtimer, ktime_set(ISOTP_FC_TIMEOUT, 0),
+		      HRTIMER_MODE_REL_SOFT);
+
 	/* perform blocksize handling, if enabled */
-	if (!so->rxfc.bs || ++so->rx.bs < so->rxfc.bs) {
-		/* start rx timeout watchdog */
-		hrtimer_start(&so->rxtimer, ktime_set(ISOTP_FC_TIMEOUT, 0),
-			      HRTIMER_MODE_REL_SOFT);
+	if (!so->rxfc.bs || ++so->rx.bs < so->rxfc.bs)
 		return 0;
-	}
 
 	/* no creation of flow control frames */
 	if (so->opt.flags & CAN_ISOTP_LISTEN_MODE)
@@ -1103,8 +1108,8 @@ static int isotp_sendmsg(struct socket *sock, struct msghdr *msg, size_t size)
 	struct sk_buff *skb;
 	struct net_device *dev;
 	struct canfd_frame *cf;
-	int ae = (so->opt.flags & CAN_ISOTP_EXTEND_ADDR) ? 1 : 0;
-	int wait_tx_done = (so->opt.flags & CAN_ISOTP_WAIT_TX_DONE) ? 1 : 0;
+	int ae;
+	int wait_tx_done;
 	s64 hrtimer_sec = ISOTP_ECHO_TIMEOUT;
 	struct hrtimer *tx_hrt = &so->echotimer;
 	u32 new_state = ISOTP_SENDING;
@@ -1113,7 +1118,7 @@ static int isotp_sendmsg(struct socket *sock, struct msghdr *msg, size_t size)
 	int off;
 	int err;
 
-	if (!READ_ONCE(so->bound) || READ_ONCE(so->tx.state) == ISOTP_SHUTDOWN)
+	if (!so->bound || READ_ONCE(so->tx.state) == ISOTP_SHUTDOWN)
 		return -EADDRNOTAVAIL;
 
 	/* claim the socket under so->rx_lock: this serializes the claim
@@ -1158,10 +1163,14 @@ static int isotp_sendmsg(struct socket *sock, struct msghdr *msg, size_t size)
 	/* so->bound is only checked once above - a wakeup may have
 	 * unbound/rebound the socket meanwhile => recheck
 	 */
-	if (!READ_ONCE(so->bound)) {
+	if (!so->bound) {
 		err = -EADDRNOTAVAIL;
 		goto err_out_drop;
 	}
+
+	/* read the options after the claim of the transfer */
+	ae = (so->opt.flags & CAN_ISOTP_EXTEND_ADDR) ? 1 : 0;
+	wait_tx_done = (so->opt.flags & CAN_ISOTP_WAIT_TX_DONE) ? 1 : 0;
 
 	/* PDU size > default => try max_pdu_size */
 	if (size > so->tx.buflen && so->tx.buflen < max_pdu_size) {
@@ -1398,7 +1407,7 @@ static int isotp_recvmsg(struct socket *sock, struct msghdr *msg, size_t size,
 	if (flags & ~(MSG_DONTWAIT | MSG_TRUNC | MSG_PEEK | MSG_CMSG_COMPAT))
 		return -EINVAL;
 
-	if (!READ_ONCE(so->bound))
+	if (!so->bound)
 		return -EADDRNOTAVAIL;
 
 	skb = skb_recv_datagram(sk, flags, &ret);
@@ -1472,11 +1481,11 @@ static int isotp_release(struct socket *sock)
 	list_del(&so->notifier);
 	spin_unlock(&isotp_notifier_lock);
 
+	rtnl_lock();
 	lock_sock(sk);
 
 	/* remove current filters & unregister
-	 * the tracked reference so->dev keeps the device's receive lists
-	 * accessible, even after a namespace change
+	 * tracked reference so->dev is taken at bind() time with rtnl_lock
 	 */
 	if (so->bound && so->dev) {
 		if (isotp_register_rxid(so))
@@ -1491,8 +1500,10 @@ static int isotp_release(struct socket *sock)
 	}
 
 	so->ifindex = 0;
-	WRITE_ONCE(so->bound, 0);
+	so->bound = 0;
 	so->dev = NULL;
+
+	rtnl_unlock();
 
 	/* Always wait for a grace period before touching the timers below.
 	 * A concurrent NETDEV_UNREGISTER may have already unregistered our
@@ -1559,7 +1570,7 @@ static int isotp_bind(struct socket *sock, struct sockaddr *uaddr, int len)
 	if (!addr->can_ifindex)
 		return -ENODEV;
 
-	/* lock_sock() serializes the binding with isotp_notify() */
+	rtnl_lock();
 	lock_sock(sk);
 
 	if (so->bound) {
@@ -1585,24 +1596,19 @@ static int isotp_bind(struct socket *sock, struct sockaddr *uaddr, int len)
 		goto out;
 	}
 
-	/* Publish the device inside the RCU section of the lookup: When it
-	 * is unlisted concurrently, either isotp_notify() sees so->dev after
-	 * synchronize_net() or the lookup fails. Check the device before
-	 * publishing it.
-	 */
-	rcu_read_lock();
-	dev = dev_get_by_index_rcu(net, addr->can_ifindex);
-	if (!dev || !can_get_ml_priv(dev))
+	dev = dev_get_by_index(net, addr->can_ifindex);
+	if (!dev) {
 		err = -ENODEV;
-	else if (READ_ONCE(dev->mtu) < so->ll.mtu)
-		err = -EINVAL;
-	if (!err) {
-		dev_hold(dev);
-		WRITE_ONCE(so->dev, dev);
-	}
-	rcu_read_unlock();
-	if (err)
 		goto out;
+	}
+	if (!can_get_ml_priv(dev)) {
+		err = -ENODEV;
+		goto out_put_dev;
+	}
+	if (READ_ONCE(dev->mtu) < so->ll.mtu) {
+		err = -EINVAL;
+		goto out_put_dev;
+	}
 
 	/* switch to new settings */
 	so->ifindex = dev->ifindex;
@@ -1629,38 +1635,34 @@ static int isotp_bind(struct socket *sock, struct sockaddr *uaddr, int len)
 		}
 	}
 
-	WRITE_ONCE(so->bound, 1);
+	/* report a down device only for a successful bind() */
+	if (!(dev->flags & IFF_UP))
+		notify_enetdown = 1;
+
+	so->bound = 1;
 
 	/* bind() ok -> hold a reference for so->dev so that isotp_release()
 	 * can safely reach the device later, even if a concurrent
 	 * NETDEV_UNREGISTER has already unlisted it by ifindex.
 	 */
+	so->dev = dev;
 	dev_hold(so->dev);
 
-	/* Either isotp_notify() sees so->dev on NETDEV_DOWN or we see the
-	 * cleared IFF_UP, pairs with isotp_notify()
-	 */
-	smp_mb();
-	if (!(READ_ONCE(dev->flags) & IFF_UP))
-		notify_enetdown = 1;
-
 out_put_dev:
-	/* revert so->ifindex and so->dev on failed bind() */
-	if (err) {
-		so->ifindex = 0;
-		WRITE_ONCE(so->dev, NULL);
-	}
+	if (err)
+		so->ifindex = 0; /* reset on failed bind() */
 
-	/* remove reference from the device lookup */
+	/* remove potential reference from dev_get_by_index() */
 	dev_put(dev);
 out:
+	release_sock(sk);
+	rtnl_unlock();
+
 	if (notify_enetdown) {
 		sk->sk_err = ENETDOWN;
 		if (!sock_flag(sk, SOCK_DEAD))
 			sk_error_report(sk);
 	}
-
-	release_sock(sk);
 
 	return err;
 }
@@ -1692,6 +1694,14 @@ static int isotp_setsockopt_locked(struct socket *sock, int optname,
 
 	if (so->bound)
 		return -EISCONN;
+
+	/* A transmission or reception that outlived a previous binding
+	 * (unbound by NETDEV_UNREGISTER) may still be draining and uses the
+	 * socket options, see isotp_bind().
+	 */
+	if (READ_ONCE(so->tx.state) != ISOTP_IDLE ||
+	    READ_ONCE(so->rx.state) != ISOTP_IDLE)
+		return -EAGAIN;
 
 	switch (optname) {
 	case CAN_ISOTP_OPTS:
@@ -1871,21 +1881,12 @@ static void isotp_notify(struct isotp_sock *so, unsigned long msg,
 	if (!net_eq(dev_net(dev), sock_net(sk)))
 		return;
 
-	if (msg == NETDEV_DOWN)
-		smp_mb(); /* pairs with isotp_bind(), see raw_notify() */
-
-	/* lockless fast path, see raw_notify() */
-	if (READ_ONCE(so->dev) != dev)
+	if (so->dev != dev)
 		return;
 
 	switch (msg) {
 	case NETDEV_UNREGISTER:
 		lock_sock(sk);
-		if (so->dev != dev) {
-			release_sock(sk);
-			break;
-		}
-
 		/* remove current filters & unregister */
 		if (so->bound) {
 			if (isotp_register_rxid(so))
@@ -1900,19 +1901,16 @@ static void isotp_notify(struct isotp_sock *so, unsigned long msg,
 		}
 
 		so->ifindex = 0;
-		WRITE_ONCE(so->bound, 0);
-		WRITE_ONCE(so->dev, NULL);
+		so->bound  = 0;
+		so->dev = NULL;
+		release_sock(sk);
 
 		sk->sk_err = ENODEV;
 		if (!sock_flag(sk, SOCK_DEAD))
 			sk_error_report(sk);
-		release_sock(sk);
 		break;
 
 	case NETDEV_DOWN:
-		if (!READ_ONCE(so->bound))
-			break;
-
 		sk->sk_err = ENETDOWN;
 		if (!sock_flag(sk, SOCK_DEAD))
 			sk_error_report(sk);

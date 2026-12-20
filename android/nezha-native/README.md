@@ -8,7 +8,7 @@ factory SIM routing states independently during probe. Cold boot with
 both SIM slots, terrestrial radio and GNSS still need device validation.
 
 Target: nezha, China OS4.0.7.0.XPACNXM. All three kernel repositories use
-`lineage-24.0`. The source baseline is 6.12.118. The OTA boot kernel is
+`lineage-24.0`. The source baseline is [6.12.123](../myron-native/source-release-6.12.123.md). The OTA boot kernel is
 `6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k` (4 KiB).
 Its module ABI must be checked separately for any retained stock driver.
 

@@ -281,45 +281,6 @@ void pkvm_hyp_vm_table_init(void *tbl)
 	vm_table = tbl;
 }
 
-static struct pkvm_hyp_vm *pkvm_get_loaded_hyp_vm(struct kvm_vcpu *vcpu)
-{
-	struct pkvm_hyp_vcpu *hyp_vcpu = pkvm_get_loaded_hyp_vcpu();
-
-	if (!hyp_vcpu)
-		return NULL;
-
-	if (vcpu == &hyp_vcpu->vcpu || vcpu == hyp_vcpu->host_vcpu)
-		return pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
-
-	return NULL;
-}
-
-/*
- * A loaded vCPU's VM is the hyp VM. An unloaded host vCPU's is mapped at
- * EL2 only while pinned, so it's read once and pinned; the pin fails for
- * memory the host isn't sharing.
- */
-struct kvm *pkvm_vcpu_get_kvm(struct kvm_vcpu *vcpu)
-{
-	struct pkvm_hyp_vm *hyp_vm = pkvm_get_loaded_hyp_vm(vcpu);
-	struct kvm *kvm;
-
-	if (hyp_vm)
-		return &hyp_vm->kvm;
-
-	kvm = kern_hyp_va(READ_ONCE(vcpu->kvm));
-	if (hyp_pin_shared_mem(kvm, kvm + 1))
-		return NULL;
-
-	return kvm;
-}
-
-void pkvm_vcpu_put_kvm(struct kvm_vcpu *vcpu, struct kvm *kvm)
-{
-	if (kvm && !pkvm_get_loaded_hyp_vm(vcpu))
-		hyp_unpin_shared_mem(kvm, kvm + 1);
-}
-
 static void *map_donated_memory_noclear(unsigned long host_va, size_t size)
 {
 	void *va = (void *)kern_hyp_va(host_va);
@@ -529,6 +490,43 @@ void pkvm_put_hyp_vcpu(struct pkvm_hyp_vcpu *hyp_vcpu)
 struct pkvm_hyp_vcpu *pkvm_get_loaded_hyp_vcpu(void)
 {
 	return __this_cpu_read(loaded_hyp_vcpu);
+}
+
+static struct pkvm_hyp_vm *pkvm_get_loaded_hyp_vm(struct kvm_vcpu *vcpu)
+{
+	struct pkvm_hyp_vcpu *hyp_vcpu = pkvm_get_loaded_hyp_vcpu();
+
+	if (hyp_vcpu &&
+	    (vcpu == &hyp_vcpu->vcpu || vcpu == hyp_vcpu->host_vcpu))
+		return pkvm_hyp_vcpu_to_hyp_vm(hyp_vcpu);
+
+	return NULL;
+}
+
+/*
+ * A loaded vCPU's VM is the hyp VM. An unloaded host vCPU's is mapped at
+ * EL2 only while pinned, so it's read once and pinned; the pin fails for
+ * memory the host isn't sharing.
+ */
+struct kvm *pkvm_vcpu_get_kvm(struct kvm_vcpu *vcpu)
+{
+	struct pkvm_hyp_vm *hyp_vm = pkvm_get_loaded_hyp_vm(vcpu);
+	struct kvm *kvm;
+
+	if (hyp_vm)
+		return &hyp_vm->kvm;
+
+	kvm = kern_hyp_va(READ_ONCE(vcpu->kvm));
+	if (hyp_pin_shared_mem(kvm, kvm + 1))
+		return NULL;
+
+	return kvm;
+}
+
+void pkvm_vcpu_put_kvm(struct kvm_vcpu *vcpu, struct kvm *kvm)
+{
+	if (kvm && !pkvm_get_loaded_hyp_vm(vcpu))
+		hyp_unpin_shared_mem(kvm, kvm + 1);
 }
 
 static void pkvm_init_features_from_host(struct pkvm_hyp_vm *hyp_vm, const struct kvm *host_kvm)

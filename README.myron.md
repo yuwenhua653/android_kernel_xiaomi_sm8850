@@ -1,5 +1,8 @@
 # Myron native Kbuild migration
 
+See the [6.12.123 integration notes](android/myron-native/source-release-6.12.123.md)
+for the current baseline. The earlier validation records below are historical.
+
 This native integration uses standard ROM Kbuild rules. The ACK 6.12.97 update
 has passed the host checks listed below. Complete ROM, final image packaging
 and device runtime validation remain necessary for this update.
@@ -8,7 +11,7 @@ and device runtime validation remain necessary for this update.
 
 The three ordinary repo projects in `android/myron-native/manifest.xml` are:
 
-* `kernel/xiaomi/sm8850`: ACK 6.12.97, Qualcomm platform drivers and native DT rules.
+* `kernel/xiaomi/sm8850`: Linux 6.12.123, Qualcomm platform drivers and native DT rules.
 * `kernel/xiaomi/sm8850-modules`: external drivers with native Canoe Kbuild rules.
 * `kernel/xiaomi/sm8850-devicetrees`: the validated device-tree sources.
 

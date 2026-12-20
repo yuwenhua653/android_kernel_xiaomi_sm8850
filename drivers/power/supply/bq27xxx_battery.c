@@ -2362,7 +2362,7 @@ static int bq27z561_report_pack(struct bq27xxx_device_info *di,
 	if (IS_ERR(group))
 		return PTR_ERR(group);
 	if (!group) {
-		di->bat = devm_power_supply_register(di->dev, pack, cfg);
+		di->bat = devm_power_supply_register_no_ws(di->dev, pack, cfg);
 		return PTR_ERR_OR_ZERO(di->bat);
 	}
 	ret = devm_add_action_or_reset(di->dev, bq27z561_remove_pack_group, group);
@@ -2379,7 +2379,7 @@ static int bq27z561_report_pack(struct bq27xxx_device_info *di,
 	di->bat = devm_nezha_report(di->dev, group, pack, &pack_cfg);
 	if (IS_ERR(di->bat))
 		return PTR_ERR(di->bat);
-	gauge = devm_power_supply_register(di->dev, bms, cfg);
+	gauge = devm_power_supply_register_no_ws(di->dev, bms, cfg);
 	return PTR_ERR_OR_ZERO(gauge);
 }
 #endif
@@ -2390,7 +2390,6 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	struct power_supply_config psy_cfg = {
 		.of_node = di->dev->of_node,
 		.drv_data = di,
-		.no_wakeup_source = true,
 	};
 	int ret;
 
@@ -2427,7 +2426,7 @@ int bq27xxx_battery_setup(struct bq27xxx_device_info *di)
 	} else
 #endif
 	{
-		di->bat = devm_power_supply_register(di->dev, psy_desc, &psy_cfg);
+		di->bat = devm_power_supply_register_no_ws(di->dev, psy_desc, &psy_cfg);
 		ret = PTR_ERR_OR_ZERO(di->bat);
 	}
 	if (ret)

@@ -1,7 +1,7 @@
 # Myron release label
 
 The requested format is the real kernel version, the normal SCM version,
-and a final `-yuzuli`, for example `6.12.118-g0123456789ab-yuzuli`.
+and a final `-yuzuli`, for example `6.12.123-g0123456789ab-yuzuli`.
 Annotated version tags can suppress the SCM suffix or add a commit count,
 following the existing `scm_version` implementation.
 

@@ -897,7 +897,13 @@ static enum lru_status inode_lru_isolate(struct list_head *item,
 		return LRU_SKIP;
 
 	trace_android_vh_inode_lru_isolate(inode, &skip);
-	if (skip || (inode->i_state & I_LRU_ISOLATING)) {
+	if (skip) {
+		spin_unlock(&inode->i_lock);
+		return LRU_SKIP;
+	}
+
+	/* Another walker is dropping its page cache, leave it to that one */
+	if (inode->i_state & I_LRU_ISOLATING) {
 		spin_unlock(&inode->i_lock);
 		return LRU_SKIP;
 	}
@@ -2628,9 +2634,10 @@ struct timespec64 timestamp_truncate(struct timespec64 t, struct inode *inode)
 {
 	struct super_block *sb = inode->i_sb;
 	unsigned int gran = sb->s_time_gran;
+	time64_t seconds = t.tv_sec;
 
 	t.tv_sec = clamp(t.tv_sec, sb->s_time_min, sb->s_time_max);
-	if (unlikely(t.tv_sec == sb->s_time_max || t.tv_sec == sb->s_time_min))
+	if (unlikely(t.tv_sec != seconds))
 		t.tv_nsec = 0;
 
 	/* Avoid division in the common cases 1 ns and 1 s. */
