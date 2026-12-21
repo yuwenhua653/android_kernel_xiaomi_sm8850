@@ -33,6 +33,7 @@
 #include <mca/strategy/strategy_fg_class.h>
 #include <mca/platform/platform_wireless_class.h>
 #include <linux/overflow.h>
+#include <linux/thermal.h>
 #include <mca/strategy/strategy_wireless_class.h>
 
 #ifndef MCA_LOG_TAG
@@ -157,10 +158,34 @@ static struct power_supply_desc _wireless_psy_desc = {
 	.property_is_writeable = wireless_psy_prop_is_writeable,
 };
 
+/*
+ * power_supply registers an enabled, tripless zone before the RX is ready.
+ * SC96281 has no die temperature without power good. Park the zone between
+ * sessions so thermal_core does not exhaust its error retries while idle.
+ * Enabling it runs get_temp synchronously: never do this from the getter.
+ * The MCA receiver's own overtemperature protection reads the IC directly.
+ */
+static void wireless_psy_sync_thermal(struct wireless_psy_info *info, bool online)
+{
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && defined(CONFIG_THERMAL)
+	struct thermal_zone_device *tz = info->wireless_psy->tzd;
+	int ret;
+
+	if (IS_ERR_OR_NULL(tz))
+		return;
+	ret = online ? thermal_zone_device_enable(tz) : thermal_zone_device_disable(tz);
+	if (ret)
+		dev_warn_ratelimited(info->dev, "wireless thermal online=%d rc=%d\n",
+				     online, ret);
+#endif
+}
+
 void business_charger_update_wireless_psy(struct wireless_psy_info *info)
 {
 	struct power_supply *battery;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON))
+		wireless_psy_sync_thermal(info, READ_ONCE(info->online));
 	power_supply_changed(info->wireless_psy);
 	battery = power_supply_get_by_name("battery");
 	if (battery) {
@@ -183,6 +208,8 @@ static int charger_wireless_psy_init(struct wireless_psy_info *info)
 		return PTR_ERR(info->wireless_psy);
 	}
 	info->wireless_psy_desc = &_wireless_psy_desc;
+	/* The charger event thread samples actual presence on startup. */
+	wireless_psy_sync_thermal(info, false);
 	mca_log_err("wls psy success\n");
 
 	return rc;

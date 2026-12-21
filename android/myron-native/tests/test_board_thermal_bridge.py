@@ -132,6 +132,16 @@ static struct device *thermal_auxiliary_device_create(const char *n,void *data,c
  if(create_error)return ERR_PTR(create_error);dev.data=data;return &dev;
 }
 static int screen_active;
+static int dev_attr_context_scene, mi_context_work;
+static bool context_drained;
+static void device_remove_file(struct device *d, int *attr) {
+ assert(d==&dev && attr==&dev_attr_context_scene && !removes);
+ context_drained=true;
+}
+static void cancel_delayed_work_sync(int *work) {
+ assert(work==&mi_context_work && context_drained && !removes);
+ context_drained=false;
+}
 static void mi_screen_start(struct device *d) { assert(!screen_active && d==&dev); screen_active=1; }
 static void mi_screen_stop(void) { assert(screen_active && !removes); screen_active=0; }
 static void device_unregister(struct device *d) { assert(d==&dev && allocs>frees && !screen_active);removes++; }
@@ -139,7 +149,7 @@ static struct mutex mi_scene_lock = { PTHREAD_MUTEX_INITIALIZER };
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define IS_REACHABLE(x) 1
-static int mi_scene, scene_log[16], nscene;
+static int mi_scene, mi_power_scene, mi_context_scene, scene_log[16], nscene;
 static unsigned int mi_scene_seq, traces, last_seq;
 static bool mi_scene_read_pending;
 #define current NULL

@@ -165,6 +165,16 @@ struct strategy_fg_smooth {
 	int dischg_smooth_high_temp_unit[VOL_SMOOTH_LEN][CURR_SMOOTH_LEN];
 };
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+/* Only monitor_work writes these diagnostic samples. All charges are in uAh. */
+struct myron_fg_sample {
+	ktime_t timestamp;
+	ktime_t low_report;
+	int ui, rsoc, rm, fcc;
+	bool confirm;
+};
+#endif
+
 struct strategy_fg {
 	struct device *dev;
 
@@ -304,6 +314,13 @@ struct strategy_fg {
 	bool support_battery_date;
 	bool temp_offset_force;
 	int temp_offset_flag_val;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	ktime_t myron_poll_due;
+	struct myron_fg_sample myron_sample;
+	/* Android charge reporting only. Upper 32 bits FCC, lower 32 bits RM, uAh. */
+	u64 myron_charge;
+	u64 myron_pending_charge;
+#endif
 };
 
 enum fg_auth_attr_list {

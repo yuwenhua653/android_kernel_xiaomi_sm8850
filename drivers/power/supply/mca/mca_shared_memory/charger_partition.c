@@ -64,6 +64,22 @@ module_param(verified_header_version, int, 0444);
 static bool allow_verified_writes;
 module_param(allow_verified_writes, bool, 0444);
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+/*
+ * Even a read transaction changes ownership in the on-disk header.
+ * These module parameters cannot change after initialisation. Do not
+ * confuse an intentionally disabled provider with a late UFS probe.
+ */
+static int myron_charger_storage_status(void)
+{
+	if (verified_header_version < 0)
+		return -EOPNOTSUPP;
+	if (!allow_verified_writes)
+		return -EACCES;
+	return 0;
+}
+#endif
+
 #ifndef MCA_LOG_TAG
 #define MCA_LOG_TAG "charger_partition"
 #endif
@@ -259,6 +275,11 @@ int charger_partition_alloc(u8 host, u8 type, uint32_t size)
 		return -EINVAL;
 	if (READ_ONCE(rw_owner) == current)
 		return -EDEADLK;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	ret = myron_charger_storage_status();
+	if (ret)
+		return ret;
+#endif
 	mutex_lock(&partition_lock);
 	if (!charger_partition || !READ_ONCE(charger_partition->is_charger_partition_rdy)) {
 		ret = -EPROBE_DEFER;
@@ -1195,6 +1216,14 @@ static int charger_partition_probe(struct platform_device *pdev)
 		mutex_unlock(&partition_lock);
 		return ret;
 	}
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	ret = myron_charger_storage_status();
+	if (ret) {
+		dev_info(part->dev, "charger persistence disabled by policy (%d)\n",
+			 ret);
+		return 0;
+	}
+#endif
 	schedule_delayed_work(&part->charger_partition_work, 0);
 	mca_log_info("probe ok; storage still requires verification\n");
 	return 0;

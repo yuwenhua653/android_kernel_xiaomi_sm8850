@@ -15,6 +15,8 @@
 #include <linux/ratelimit.h>
 #include <linux/slab.h>
 #include <linux/thermal.h>
+#include <linux/jiffies.h>
+#include <linux/workqueue.h>
 
 #include <mca/common/mca_event.h>
 #include <mca/smartchg/smart_chg_class.h>
@@ -111,8 +113,84 @@ static DEVICE_ATTR_RW(board_sensor_temp);
 /* Values shared by the Myron Power HAL and MCA smart_chg_scene_type. */
 static DEFINE_MUTEX(mi_scene_lock);
 static int mi_scene;
+/*
+ * Power HAL remains the only source of camera and game scenes, and the
+ * only input to MCA. Context can only replace NORMAL for mi_thermald.
+ * An optional system observer refreshes a nonzero context every 40 s.
+ * Never leave a stale override behind if the observer dies or is removed.
+ */
+#define MI_CONTEXT_TTL (90 * HZ)
+static int mi_power_scene;
+static int mi_context_scene;
+static unsigned long mi_context_deadline;
 static unsigned int mi_scene_seq;
 static bool mi_scene_read_pending;
+
+static bool mi_update_context_locked(int context)
+{
+	int next = mi_power_scene ? mi_power_scene : context;
+
+	mi_context_scene = context;
+	if (next == mi_scene)
+		return false;
+	mi_scene = next;
+	mi_scene_seq++;
+	mi_scene_read_pending = true;
+	return true;
+}
+
+static void mi_context_expire(struct work_struct *work)
+{
+	unsigned long now;
+	bool notify = false;
+
+	mutex_lock(&mi_scene_lock);
+	now = jiffies;
+	if (mi_context_scene) {
+		/* A refresh may have arrived while this callback waited. */
+		if (time_before(now, mi_context_deadline))
+			mod_delayed_work(system_wq, to_delayed_work(work),
+					 mi_context_deadline - now);
+		else
+			notify = mi_update_context_locked(0);
+	}
+	mutex_unlock(&mi_scene_lock);
+	if (notify)
+		sysfs_notify(&thermal_message->kobj, NULL, "sconfig");
+}
+static DECLARE_DELAYED_WORK(mi_context_work, mi_context_expire);
+
+static ssize_t context_scene_store(struct device *dev,
+				   struct device_attribute *attr,
+				   const char *buf, size_t count)
+{
+	bool notify;
+	int context;
+
+	if (!count || memchr(buf, '\0', count) || kstrtoint(buf, 10, &context))
+		return -EINVAL;
+	/* Phone, navigation, video and video chat. Never accept test,
+	 * redirect, charging or performance profiles from this observer.
+	 */
+	if (context != 0 && context != 5 && context != 10 &&
+	    context != 11 && context != 14)
+		return -EINVAL;
+
+	mutex_lock(&mi_scene_lock);
+	notify = mi_update_context_locked(context);
+	if (context) {
+		mi_context_deadline = jiffies + MI_CONTEXT_TTL;
+		mod_delayed_work(system_wq, &mi_context_work, MI_CONTEXT_TTL);
+	} else {
+		cancel_delayed_work(&mi_context_work);
+	}
+	mutex_unlock(&mi_scene_lock);
+	/* VFS notifies context_scene; the daemon watches sconfig instead. */
+	if (notify)
+		sysfs_notify(&dev->kobj, NULL, "sconfig");
+	return count;
+}
+static DEVICE_ATTR_WO(context_scene);
 
 static ssize_t sconfig_show(struct device *dev,
 			    struct device_attribute *attr, char *buf)
@@ -144,19 +222,20 @@ static ssize_t sconfig_store(struct device *dev,
 		return -EINVAL;
 
 	mutex_lock(&mi_scene_lock);
-	if (mi_scene != scene) {
+	if (mi_power_scene != scene) {
 #if IS_REACHABLE(CONFIG_XIAOMI_MCA_WIRED_STRATEGIES)
 		mca_smartchg_set_scene(scene);
 #endif
-		mi_scene = scene;
+		mi_power_scene = scene;
 	}
+	mi_scene = mi_power_scene ? mi_power_scene : mi_context_scene;
 #if IS_REACHABLE(CONFIG_XIAOMI_MCA_WIRED_STRATEGIES)
 	mca = mca_smartchg_get_scene();
 #endif
 	mi_scene_seq++;
 	mi_scene_read_pending = true;
 	dev_info_ratelimited(dev, "myron_scene request seq=%u value=%d mca=%d pid=%d\n",
-			     mi_scene_seq, scene, mca, task_tgid_nr(current));
+			     mi_scene_seq, mi_scene, mca, task_tgid_nr(current));
 	mutex_unlock(&mi_scene_lock);
 	/* The VFS write already delivers IN_MODIFY to mi_thermald. */
 	return count;
@@ -165,6 +244,7 @@ static DEVICE_ATTR(sconfig, 0664, sconfig_show, sconfig_store);
 
 static struct attribute *mi_board_thermal_attrs[] = {
 	&dev_attr_sconfig.attr,
+	&dev_attr_context_scene.attr,
 	&dev_attr_screen_state.attr,
 	&dev_attr_board_sensor.attr,
 	&dev_attr_board_sensor_temp.attr,
@@ -223,6 +303,9 @@ static int __init mi_board_thermal_init(void)
 static void __exit mi_board_thermal_exit(void)
 {
 	/* Removing sysfs drains active show/store calls before freeing their data. */
+	/* Drain context writers before cancelling work that can rearm itself. */
+	device_remove_file(thermal_message, &dev_attr_context_scene);
+	cancel_delayed_work_sync(&mi_context_work);
 	mi_screen_stop();
 	device_unregister(thermal_message);
 	if (board_thermal.zone)

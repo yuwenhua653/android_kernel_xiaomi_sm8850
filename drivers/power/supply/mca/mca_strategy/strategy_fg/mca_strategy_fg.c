@@ -16,6 +16,7 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/atomic.h>
 #include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/kernel.h>
@@ -1332,10 +1333,58 @@ static int strategy_fg_set_clear_count_data(struct strategy_fg *fg)
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+/*
+ * The receiver of CHARGE_COUNTER and CHARGE_FULL needs both readings on
+ * the same scale. A gauge relearn can move FCC without changing integer
+ * SOC or temperature. Confirm such a step on the next successful poll
+ * before publishing either half. The control paths keep using batt_*.
+ */
+static bool myron_fg_publish_charge(struct strategy_fg *fg)
+{
+	int rm = fg->batt_rm, fcc = fg->batt_fcc;
+	int old_fcc, next_fcc, next_rm;
+	u64 pair, pending;
+	bool step;
+
+	/* An asynchronous gauge error callback is not another sample. */
+	if (!fg->fg_init_flag || fg->fg_error ||
+	    current_work() != &fg->monitor_work.work)
+		return false;
+	if (rm < 0 || fcc < 1000) {
+		WRITE_ONCE(fg->myron_pending_charge, 0);
+		return false;
+	}
+
+	pair = (u64)fcc << 32 | (u32)rm;
+	old_fcc = upper_32_bits(READ_ONCE(fg->myron_charge));
+	step = old_fcc && (s64)abs(fcc - old_fcc) * 20 >= old_fcc;
+	if (step) {
+		pending = READ_ONCE(fg->myron_pending_charge);
+		next_fcc = upper_32_bits(pending);
+		next_rm = lower_32_bits(pending);
+		/* For a >=5% FCC step require agreement within 1% of FCC. */
+		if (!next_fcc || abs(fcc - next_fcc) > next_fcc / 100 ||
+		    abs(rm - next_rm) > next_fcc / 100) {
+			WRITE_ONCE(fg->myron_pending_charge, pair);
+			return false;
+		}
+	}
+
+	WRITE_ONCE(fg->myron_pending_charge, 0);
+	WRITE_ONCE(fg->myron_charge, pair);
+	/* The first readable pair may arrive at unchanged SOC and temperature. */
+	return !old_fcc || step;
+}
+#endif
+
 static void strategy_fg_report_battery_status_changed(struct strategy_fg *fg)
 {
 	static int last_soc, last_temp;
 	int batt_temp = fg->batt_temperature / 10;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	bool charge_changed = myron_fg_publish_charge(fg);
+#endif
 
 	if (fg->batt_ui_soc != last_soc || batt_temp != last_temp) {
 		mca_log_err("ui_soc: %d => %d, temp: %d => %d\n", last_soc,
@@ -1345,6 +1394,10 @@ static void strategy_fg_report_battery_status_changed(struct strategy_fg *fg)
 		mca_event_block_notify(MCA_EVENT_TYPE_BATTERY_INFO,
 				       MCA_EVENT_BATTERY_STS_CHANGE, NULL);
 	}
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	else if (charge_changed && fg->batt_psy)
+		power_supply_changed(fg->batt_psy);
+#endif
 
 	platform_class_buckchg_ops_get_pack_vbat(MAIN_BUCK_CHARGER,
 						 &fg->pack_vbat);
@@ -2381,6 +2434,14 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 	ret = strategy_fg_get_batt_info(fg);
 	if (ret)
 		return ret;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	/* Do not publish a partial sample or divide by a zero mAh denominator. */
+	if (fg->batt_info.fcc < 1000) {
+		dev_warn_ratelimited(fg->dev, "myron_fg: invalid fcc_uah=%d\n",
+				     fg->batt_info.fcc);
+		return -ERANGE;
+	}
+#endif
 
 	if (fg->cyclecount_hundred != fg->batt_cyclecount / 100 &&
 	    fg->batt_cyclecount % 100 == 0) {
@@ -2531,6 +2592,9 @@ static int fg_update_status(struct strategy_fg *fg, bool prohibit_jump)
 
 	ret = mca_strategy_update_fg_info(fg);
 	if (ret || fg->fg_error) {
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+		WRITE_ONCE(fg->myron_pending_charge, 0);
+#endif
 		mca_log_err("get batt info fail\n");
 		return -1;
 	}
@@ -2648,6 +2712,51 @@ static int strategy_fg_attach_ready_consumer(struct device *dev, void *unused)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+/*
+ * RM/FCC can change scale near full, including while the integer SOC looks
+ * plausible. Preserve the preceding frame and confirm a step on the next
+ * regular poll. Do not adjust the gauge or request any extra I2C reads.
+ */
+static void myron_fg_trace_sample(struct strategy_fg *fg)
+{
+	struct myron_fg_sample *prev = &fg->myron_sample;
+	ktime_t now = ktime_get_boottime();
+	bool valid = prev->fcc > 0;
+	bool powered = READ_ONCE(fg->power_present) ||
+		       fg->chg_status == POWER_SUPPLY_STATUS_CHARGING;
+	bool low = powered && fg->batt_ui_soc <= 1;
+	bool step = valid && ((s64)abs(fg->batt_fcc - prev->fcc) * 20 >= prev->fcc ||
+			      abs(fg->batt_ui_soc - prev->ui) > 1);
+	bool edge = valid && powered && fg->batt_ui_soc != prev->ui &&
+		    (prev->ui <= 1 || fg->batt_ui_soc >= 97);
+	bool report_low = low && (!prev->low_report ||
+			  ktime_ms_delta(now, prev->low_report) >= 60000 ||
+			  (!prev->rm && fg->batt_rm > 0));
+
+	if (step || prev->confirm || edge || report_low)
+		dev_info_ratelimited(fg->dev,
+			"myron_fg: dt_ms=%lld ui=%d->%d rsoc=%d->%d "
+			"rm_uah=%d->%d fcc_uah=%d->%d ibat_ua=%d temp=%d "
+			"policy=%d forced=%d done=%d\n",
+			valid ? ktime_ms_delta(now, prev->timestamp) : -1LL,
+			prev->ui, fg->batt_ui_soc, prev->rsoc, fg->batt_rsoc,
+			prev->rm, fg->batt_rm, prev->fcc, fg->batt_fcc,
+			fg->batt_current, fg->batt_temperature,
+			fg->eu_policy_valid ? fg->is_eu_model : -1,
+			fg->start_force_full, READ_ONCE(fg->charging_done));
+
+	if (report_low || !low)
+		prev->low_report = low ? now : 0;
+	prev->timestamp = now;
+	prev->ui = fg->batt_ui_soc;
+	prev->rsoc = fg->batt_rsoc;
+	prev->rm = fg->batt_rm;
+	prev->fcc = fg->batt_fcc;
+	prev->confirm = step;
+}
+#endif
+
 static void strategy_fg_monitor_workfunc(struct work_struct *work)
 {
 	struct strategy_fg *fg =
@@ -2705,6 +2814,10 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 		strategy_fg_init_voter(fg);
 
 	ret = fg_update_status(fg, prohibit_jump);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	if (!ret)
+		myron_fg_trace_sample(fg);
+#endif
 	strategy_fg_update_qbg_chg_data(fg);
 	mca_strategy_check_termination(fg);
 	if (fg->cfg.base_flip_same) {
@@ -2725,6 +2838,11 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 	fg_check_batt_auth(fg);
 
 	strategy_fg_adjust_interval(fg);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	/* BOOTTIME keeps the original deadline across repeated short sleeps. */
+	WRITE_ONCE(fg->myron_poll_due,
+		   ktime_add_ms(ktime_get_boottime(), fg->update_interval));
+#endif
 	mca_queue_delayed_work(&fg->monitor_work,
 			       msecs_to_jiffies(fg->update_interval));
 }
@@ -3026,6 +3144,10 @@ static int strategy_fg_ops_get_model_name(void *data, const char **model_name)
 	if (!fg || !fg->fg_init_flag)
 		return -1;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+	    (!fg->cfg.model_name || !fg->cfg.model_name_gl))
+		return -ENODATA;
+
 	if (!strcmp(fg->cfg.model_name, fg->cfg.model_name_gl)) {
 		*model_name = fg->cfg.model_name;
 		goto country_select;
@@ -3053,11 +3175,16 @@ country_select:
 	if (!fg->cfg.show_model_by_country)
 		return 0;
 
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && !hwid)
+		return 0;
+
 	switch (hwid->country_version) {
 	case CountryGlobal:
 		*model_name = fg->cfg.model_name_gl;
 		break;
 	case CountryIndia:
+		if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) && !fg->cfg.model_name_in)
+			break;
 		*model_name = fg->cfg.model_name_in;
 		break;
 	case CountryCN:
@@ -3397,18 +3524,26 @@ static int strategy_fg_parse_dt(struct strategy_fg *fg)
 	ret |= mca_parse_dts_u32(node, "fg_hightemp_vterm",
 				 &(fg->cfg.fg_hightemp_vterm),
 				 STRATEGY_FG_DEFAULT_HIGH_TEMP_VTERM);
-	ret |= mca_parse_dts_u32(node, "terminated_by_cp",
-				 &(fg->cfg.terminated_by_cp),
-				 STRATEGY_FG_TERMINATED_BY_CP);
+	/* P11U omits these optional settings. Still diagnose malformed values. */
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+	    !of_find_property(node, "terminated_by_cp", NULL))
+		fg->cfg.terminated_by_cp = STRATEGY_FG_TERMINATED_BY_CP;
+	else
+		ret |= mca_parse_dts_u32(node, "terminated_by_cp",
+					 &fg->cfg.terminated_by_cp, STRATEGY_FG_TERMINATED_BY_CP);
 	ret |= mca_parse_dts_string(node, "model-name", &(fg->cfg.model_name));
 	ret |= mca_parse_dts_string(node, "model-name-global",
 				    &(fg->cfg.model_name_gl));
-	ret |= mca_parse_dts_string(node, "model-name-in",
-				    &(fg->cfg.model_name_in));
 	fg->cfg.show_model_by_country =
 		!!of_find_property(node, "show-model-by-country-version", NULL);
-	mca_parse_dts_u32(node, "support_nvt1000_ota",
-			  &(fg->cfg.support_nvt1000_ota), 0);
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) || fg->cfg.show_model_by_country ||
+	    of_find_property(node, "model-name-in", NULL))
+		ret |= mca_parse_dts_string(node, "model-name-in", &fg->cfg.model_name_in);
+	if (IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+	    !of_find_property(node, "support_nvt1000_ota", NULL))
+		fg->cfg.support_nvt1000_ota = 0;
+	else
+		mca_parse_dts_u32(node, "support_nvt1000_ota", &fg->cfg.support_nvt1000_ota, 0);
 	fg->cfg.support_qbg = !!of_find_property(node, "support-qbg", NULL);
 	if (ret) {
 		mca_log_err("strategy fg parse dt failed, ret=%d\n", ret);
@@ -3532,7 +3667,36 @@ static bool strategy_fg_ops_get_charging_done(void *data)
 	if (!fg || !fg->fg_init_flag)
 		return -1;
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	return READ_ONCE(fg->charging_done);
+#else
 	return fg->charging_done;
+#endif
+}
+
+/*
+ * A termination or recharge edge can follow the last SOC/temperature
+ * notification. Wake the same asynchronous power_supply worker used by
+ * business_battery_event_process(). Cable callbacks can already hold the
+ * MCA blocking-notifier mutex, so never enter the notifier chain here.
+ */
+static void strategy_fg_store_charging_done(struct strategy_fg *fg, bool done)
+{
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	struct power_supply *psy;
+
+	if (xchg(&fg->charging_done, done) == done)
+		return;
+
+	dev_info_ratelimited(fg->dev, "myron_fg: done=%d\n", done);
+	psy = power_supply_get_by_name("battery");
+	if (psy) {
+		power_supply_changed(psy);
+		power_supply_put(psy);
+	}
+#else
+	fg->charging_done = done;
+#endif
 }
 
 static int strategy_fg_ops_set_charging_done(void *data, bool charging_done)
@@ -3546,7 +3710,7 @@ static int strategy_fg_ops_set_charging_done(void *data, bool charging_done)
 	if (charging_done) {
 		mca_vote(fg->en_voter, "term_recharge", true, 0);
 		mca_vote(fg->charge_limit_voter, "qc_done", false, 0);
-		fg->charging_done = true;
+		strategy_fg_store_charging_done(fg, true);
 		fg->recharging = false;
 		fg->lossless_recharge = false;
 		fg->near_vterm = false;
@@ -3571,7 +3735,7 @@ static int strategy_fg_ops_set_charging_done(void *data, bool charging_done)
 		if (fg->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX)
 			strategy_fg_reset_co_to_default(fg);
 	} else {
-		fg->charging_done = false;
+		strategy_fg_store_charging_done(fg, false);
 		fg->en_smooth_full = false;
 	}
 
@@ -3692,11 +3856,21 @@ static int strategy_fg_ops_get_dc(void *data, int *dc)
 static int strategy_fg_ops_get_rm(void *data, int *rm)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	u64 pair;
+#endif
 
 	if (!fg || !fg->fg_init_flag)
 		return -1;
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	pair = READ_ONCE(fg->myron_charge);
+	if (!pair)
+		return -ENODATA;
+	*rm = lower_32_bits(pair);
+#else
 	*rm = fg->batt_rm;
+#endif
 
 	return 0;
 }
@@ -3704,11 +3878,21 @@ static int strategy_fg_ops_get_rm(void *data, int *rm)
 static int strategy_fg_ops_get_fcc(void *data, int *fcc)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	u64 pair;
+#endif
 
 	if (!fg || !fg->fg_init_flag)
 		return -1;
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	pair = READ_ONCE(fg->myron_charge);
+	if (!pair)
+		return -ENODATA;
+	*fcc = upper_32_bits(pair);
+#else
 	*fcc = fg->batt_fcc;
+#endif
 
 	return 0;
 }
@@ -4037,13 +4221,18 @@ static int strategy_fg_process_event(int event, int value, void *data)
 			if (info->batt_ui_soc < EU_MODEL_RECHARGE_SOC) {
 				mca_vote(info->en_voter, "term_recharge", false,
 					 0);
-				info->charging_done = false;
+				strategy_fg_store_charging_done(info, false);
 				mca_log_info(
 					"usb connect clear charging_done\n");
 			}
 		}
 		mca_log_info("plugin keep_full_flag: %d, plugin_time: %lld\n",
 			     info->keep_full_flag, info->plugin_time);
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+		/* Replace the unplugged deadline even if suspend cancels this work. */
+		WRITE_ONCE(info->myron_poll_due, ktime_add_ms(ktime_get_boottime(),
+							  STRATEGY_FG_WORK_INTERVAL_FAST));
+#endif
 		mca_mod_delayed_work(
 			&info->monitor_work,
 			msecs_to_jiffies(STRATEGY_FG_WORK_INTERVAL_FAST));
@@ -4061,16 +4250,16 @@ static int strategy_fg_process_event(int event, int value, void *data)
 		if (!info->eu_policy_valid) {
 			/* Unplug ends this charging session, independent of region. */
 			mca_vote(info->en_voter, "term_recharge", false, 0);
-			info->charging_done = false;
+			strategy_fg_store_charging_done(info, false);
 			info->keep_full_flag = false;
 		} else if (!info->is_eu_model) {
 			mca_vote(info->en_voter, "term_recharge", false, 0);
-			info->charging_done = false;
+			strategy_fg_store_charging_done(info, false);
 		} else {
 			if (info->batt_ui_soc < EU_MODEL_RECHARGE_SOC) {
 				mca_vote(info->en_voter, "term_recharge", false,
 					 0);
-				info->charging_done = false;
+				strategy_fg_store_charging_done(info, false);
 				mca_log_info(
 					"usb disonnect clear charging_done\n");
 			}
@@ -4247,12 +4436,23 @@ static int strategy_fg_check_optional_ops(struct strategy_fg *fg)
 	return 0;
 }
 
+/* All partition transactions, even counter reads, need header ownership.
+ * Only immutable policy failures can rule out the delayed stats job.
+ */
+static bool strategy_fg_storage_disabled(int ret)
+{
+	return IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) &&
+	       (ret == -EOPNOTSUPP || ret == -EACCES);
+}
+
 static int strategy_fg_read_eu_policy(struct strategy_fg *fg)
 {
 	bool is_eu_model;
 	int ret = charger_partition_get_eu_model(&is_eu_model);
 
 	fg->eu_policy_errno = ret;
+	if (strategy_fg_storage_disabled(ret))
+		return ret;
 	if (ret) {
 		dev_warn(fg->dev,
 			 "charger EU policy unavailable (%d); using gauge SOC without regional recharge policy\n",
@@ -4268,6 +4468,7 @@ static int strategy_fg_read_eu_policy(struct strategy_fg *fg)
 static int strategy_fg_probe(struct platform_device *pdev)
 {
 	struct strategy_fg *fg;
+	bool check_counters;
 	int ret = 0;
 	static int probe_cnt;
 
@@ -4288,7 +4489,8 @@ static int strategy_fg_probe(struct platform_device *pdev)
 		return ret;
 
 	/* Persistence is optional for physical gauge telemetry. Never infer a region. */
-	(void)strategy_fg_read_eu_policy(fg);
+	ret = strategy_fg_read_eu_policy(fg);
+	check_counters = !strategy_fg_storage_disabled(ret);
 	fg->batt_psy = power_supply_get_by_name("battery");
 	mca_log_info("probe eu_policy_valid[%d], is_eu_model[%d]\n",
 		     fg->eu_policy_valid, fg->eu_policy_valid ? fg->is_eu_model : -1);
@@ -4333,8 +4535,9 @@ static int strategy_fg_probe(struct platform_device *pdev)
 
 	/* Start polling after callback-visible state and notifiers are initialized. */
 	mca_queue_delayed_work(&fg->monitor_work, 0);
-	queue_delayed_work(system_wq, &fg->batt_abnormal_dfx_work,
-		msecs_to_jiffies(STRATEGY_FG_ABNORMAL_DFX_DELAY));
+	if (check_counters)
+		queue_delayed_work(system_wq, &fg->batt_abnormal_dfx_work,
+				   msecs_to_jiffies(STRATEGY_FG_ABNORMAL_DFX_DELAY));
 	mca_log_info("%s probe end\n", __func__);
 	return ret;
 }
@@ -4362,6 +4565,23 @@ static int strategy_fg_suspend(struct platform_device *pdev, pm_message_t state)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+static int myron_fg_resume_delay(struct strategy_fg *fg)
+{
+	ktime_t due = READ_ONCE(fg->myron_poll_due);
+	s64 left;
+
+	/* Leave unplugged, full and explicitly overridden polling alone. */
+	if (!READ_ONCE(fg->power_present) || READ_ONCE(fg->charging_done) ||
+	    READ_ONCE(fg->update_period) != STRATEGY_FG_UPDATE_PERIOD_NONE)
+		return STRATEGY_FG_WORK_INTERVAL_SCREEN_ON;
+	if (!due)
+		return STRATEGY_FG_WORK_INTERVAL_FAST;
+	left = ktime_ms_delta(due, ktime_get_boottime());
+	return clamp_t(s64, left, 0, STRATEGY_FG_WORK_INTERVAL_NORMAL);
+}
+#endif
+
 static int strategy_fg_resume(struct platform_device *pdev)
 {
 	struct strategy_fg *fg =
@@ -4377,8 +4597,18 @@ static int strategy_fg_resume(struct platform_device *pdev)
 		fg->resume_update_soc = true;
 	} else {
 		fg->resume_update_soc = false;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+		interval = myron_fg_resume_delay(fg);
+#endif
 	}
 
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	/* A cable event may have queued later work during resume. */
+	if (!interval && READ_ONCE(fg->power_present)) {
+		mca_mod_delayed_work(&fg->monitor_work, 0);
+		return 0;
+	}
+#endif
 	mca_queue_delayed_work(&fg->monitor_work, msecs_to_jiffies(interval));
 	return 0;
 }

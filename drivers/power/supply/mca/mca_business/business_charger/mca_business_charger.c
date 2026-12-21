@@ -556,12 +556,39 @@ business_charger_process_type_change(struct business_charger *charger,
 static void business_charger_process_wireless_online_change(
 	struct business_charger *charger, unsigned int event)
 {
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	int wls_active_flag = -1;
+#else
 	static int wls_active_flag;
+#endif
 	int ret = 0;
 	union power_supply_propval prop;
 
 	if (!charger->wls_psy_info)
 		return;
+#if IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
+	/*
+	 * Keep the last confirmed state on this device across provider
+	 * failures. A fresh probe starts with its own offline state.
+	 */
+	ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
+					   STRATEGY_STATUS_TYPE_ONLINE, &wls_active_flag);
+	if (ret || (wls_active_flag != 0 && wls_active_flag != 1) ||
+	    wls_active_flag == READ_ONCE(charger->wls_active))
+		return;
+
+	/*
+	 * The event thread holds neither list_lock nor rx_lock here. Drain
+	 * the 500 ms unplug work before publishing the new state or taking
+	 * the wake lock, otherwise the old work can undo either operation.
+	 */
+	if (wls_active_flag)
+		cancel_delayed_work_sync(&charger->delay_report_status_work);
+	if (READ_ONCE(charger->stopping))
+		return;
+	WRITE_ONCE(charger->wls_active, wls_active_flag);
+	mca_log_info("wireless online %d\n", wls_active_flag);
+#else
 	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BASIC_WIRELESS,
 					   STRATEGY_STATUS_TYPE_ONLINE,
 					   &charger->wls_active);
@@ -570,6 +597,7 @@ static void business_charger_process_wireless_online_change(
 		return;
 
 	wls_active_flag = charger->wls_active;
+#endif
 	if (!wls_active_flag) {
 		charger->wls_adapter_type = 0;
 		event = MCA_EVENT_WIRELESS_DISCONNECT;
@@ -590,7 +618,9 @@ static void business_charger_process_wireless_online_change(
 			POWER_SUPPLY_PROP_ONLINE, &prop);
 		if (ret < 0)
 			mca_log_err("failed to set wls_online");
+#if !IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON)
 		cancel_delayed_work_sync(&charger->delay_report_status_work);
+#endif
 		business_charger_update_wireless_psy(charger->wls_psy_info);
 		mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE, event,
 					  wls_active_flag);
