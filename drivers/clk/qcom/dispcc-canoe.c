@@ -2010,6 +2010,7 @@ static struct canoe_vdd_clock canoe_votes[] = {
 };
 
 static const struct canoe_supplies canoe_supplies = {
+	.sync_gdscs = true,
 	.names = { "vdd_mm", "vdd_mx" },
 	.handoff_level = RPMH_REGULATOR_LEVEL_TURBO,
 	.clks = disp_cc_canoe_clocks,

@@ -2,7 +2,11 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
-struct device { bool sync; };
+struct device { bool sync; void *of_node; };
+static struct { bool sync_gdscs; } canoe_supplies;
+static unsigned int pd_calls;
+static void *provider;
+#define dev_info(...) ((void)0)
 struct clk_core;
 struct hlist_head { struct clk_core *first; };
 struct clk_core {
@@ -31,9 +35,16 @@ static void clk_core_disable_unprepare(struct clk_core *c)
 }
 static void clk_prepare_lock(void) { sync_calls++; }
 static void clk_prepare_unlock(void) {}
+static void of_genpd_sync_state(void *np)
+{
+	assert(np && np == provider && sync_calls == 1 && !pd_calls);
+	assert(!rail_locked && canoe_handoff && !apply_calls);
+	pd_calls++;
+}
 static int canoe_apply_votes(void)
 {
 	assert(rail_locked && !canoe_handoff && sync_calls == 1);
+	assert(pd_calls == canoe_supplies.sync_gdscs);
 	apply_calls++;
 	return 0;
 }
@@ -41,7 +52,7 @@ static int canoe_apply_votes(void)
 /* DRIVER FUNCTIONS */
 static void exercise(void (*callback)(struct device *))
 {
-	struct device target={true}, other={true};
+	struct device target={true, &target}, other={true, &other};
 	struct clk_core other_clock={.dev=&other,.boot_enabled=true,.refs=1};
 	struct clk_core live={.dev=&target,.boot_enabled=true,.refs=2,.next=&other_clock};
 	struct clk_core idle={.dev=&target,.boot_enabled=true,.next=&live};
@@ -56,7 +67,10 @@ static void exercise(void (*callback)(struct device *))
 	assert(idle.refs==1 && live.refs==3 && other_clock.refs==2);
 	assert(!nohold.refs && !off.refs && !orphan.refs);
 	canoe_handoff=true;
-	sync_calls=apply_calls=0;
+	provider = target.of_node;
+	canoe_supplies.sync_gdscs = callback == gcc_canoe_sync_state ||
+				    callback == disp_cc_canoe_sync_state;
+	sync_calls=apply_calls=pd_calls=0;
 	callback(&target);
 	assert(!canoe_handoff && !rail_locked && sync_calls==1 && apply_calls==1);
 	assert(!idle.refs && live.refs==2 && other_clock.refs==2);
@@ -68,5 +82,5 @@ int main(void)
 	exercise(gcc_canoe_sync_state);
 	exercise(disp_cc_canoe_sync_state);
 	exercise(gpu_cc_canoe_sync_state);
-	puts("PASS clock handoff: one CCF release, idle gate off, live/foreign/orphan refs preserved, voltage floor and lock ordering");
+	puts("PASS clock handoff: provider-scoped GDSC sync, one CCF release, idle gate off, live/foreign/orphan refs preserved, voltage floor and lock ordering");
 }

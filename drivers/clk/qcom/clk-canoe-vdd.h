@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/clk-provider.h>
+#include <linux/pm_domain.h>
 #include <linux/regulator/consumer.h>
 #include <linux/units.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
@@ -40,6 +41,7 @@ struct canoe_vdd_clock {
 	{ .hw = &_clk.clkr.hw, .rails = _rails, .limits = _limits, .count = ARRAY_SIZE(_limits) }
 
 struct canoe_supplies {
+	bool sync_gdscs;
 	const char *names[CANOE_NUM_RAILS];
 	unsigned int handoff_level;
 	unsigned int handoff_rail[CANOE_NUM_RAILS];
@@ -262,6 +264,16 @@ static void canoe_release_handoff(struct device *dev)
 	 * Do not hold canoe_vdd_lock: unprepare can update a clock's rail vote.
 	 */
 	clk_sync_state(dev);
+	/*
+	 * Our own sync_state replaces the default genpd callback. Release
+	 * only this provider's boot holds before lowering the rail floor.
+	 * The core still checks consumers and child domains. Only GCC and
+	 * DISPCC opt in here, without resuming a runtime-gated controller.
+	 */
+	if (canoe_supplies.sync_gdscs) {
+		of_genpd_sync_state(dev->of_node);
+		dev_info(dev, "MYRON64 GDSC handoff complete\n");
+	}
 	mutex_lock(&canoe_vdd_lock);
 	canoe_handoff = false;
 	ret = canoe_apply_votes();

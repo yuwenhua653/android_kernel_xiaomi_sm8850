@@ -278,8 +278,9 @@ static void qcom_create_soc_sleep_stat_files(struct dentry *root, void __iomem *
 			type = type >> 8;
 		}
 		strim(stat_type);
-		debugfs_create_file(stat_type, 0400, root, &d[i],
-				    &qcom_soc_sleep_stats_fops);
+		if (stat_type[0])
+			debugfs_create_file(stat_type, 0400, root, &d[i],
+					    &qcom_soc_sleep_stats_fops);
 
 		offset += sizeof(struct sleep_stats);
 		if (d[i].appended_stats_avail)
@@ -302,6 +303,7 @@ static void qcom_create_subsystem_stat_files(struct dentry *root,
 
 static int qcom_stats_probe(struct platform_device *pdev)
 {
+	struct resource *res;
 	void __iomem *reg;
 	struct dentry *root;
 	const struct stats_config *config;
@@ -312,9 +314,14 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	if (!config)
 		return -ENODEV;
 
-	reg = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
+	reg = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(reg))
-		return -ENOMEM;
+		return PTR_ERR(reg);
+	if (!config->dynamic_offset &&
+	    resource_size(res) < config->stats_offset + config->num_records *
+		(sizeof(struct sleep_stats) + (config->appended_stats_avail ?
+		 sizeof(struct appended_stats) : 0)))
+		return -EINVAL;
 
 	d = devm_kcalloc(&pdev->dev, config->num_records,
 			 sizeof(*d), GFP_KERNEL);
@@ -328,7 +335,7 @@ static int qcom_stats_probe(struct platform_device *pdev)
 	 * The prior SoCs do not need QMP handle as the required stats are already present
 	 * in MSG RAM, provided the DDR_STATS_MAGIC_KEY matches.
 	 */
-	qcom_stats_qmp = qmp_get(&pdev->dev);
+	qcom_stats_qmp = config->ddr_stats_offset ? qmp_get(&pdev->dev) : NULL;
 	if (IS_ERR(qcom_stats_qmp)) {
 		/* We ignore error if QMP is not defined/needed */
 		if (!of_property_present(pdev->dev.of_node, "qcom,qmp"))
@@ -393,7 +400,16 @@ static const struct stats_config rpmh_data = {
 	.subsystem_stats_in_smem = true,
 };
 
+/* Canoe v4 exposes three fixed sleep records. Do not request DDR
+ * frequency synchronization or decode the extended vote tables here.
+ */
+static const struct stats_config rpmh_v4_sleep = {
+	.stats_offset = 0x48,
+	.num_records = 3,
+};
+
 static const struct of_device_id qcom_stats_table[] = {
+	{ .compatible = "qcom,rpmh-stats-v4", .data = &rpmh_v4_sleep },
 	{ .compatible = "qcom,apq8084-rpm-stats", .data = &rpm_data_dba0 },
 	{ .compatible = "qcom,msm8226-rpm-stats", .data = &rpm_data_dba0 },
 	{ .compatible = "qcom,msm8916-rpm-stats", .data = &rpm_data_dba0 },

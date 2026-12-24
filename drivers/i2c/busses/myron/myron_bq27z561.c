@@ -24,7 +24,8 @@ struct myron_bq {
 	struct delayed_work poll;
 	struct mutex lock;
 	struct bq_sample sample;
-	u64 refresh_at_ns;
+	u64 refresh_at_ns, last_sample_ns;
+	bool confirm;
 	unsigned int errors;
 	bool valid;
 };
@@ -121,6 +122,22 @@ static void bq_poll(struct work_struct *work)
 
 	mutex_lock(&b->lock);
 	if (!rc) {
+		u64 stamp = ktime_get_boottime_ns();
+		bool step = b->valid &&
+			(abs(s.soc - b->sample.soc) > 1 ||
+			 abs(s.fcc - b->sample.fcc) * 20 >= b->sample.fcc);
+
+		/* Trace the step and the following normal poll, never clamp SOC
+		 * or schedule a wakeup to confirm a change during suspend.
+		 */
+		if (step || b->confirm)
+			dev_info_ratelimited(&b->i2c->dev,
+				"MYRON64 gauge dt_ms=%llu soc=%d->%d rm_uah=%d->%d fcc_uah=%d->%d ua=%d temp=%d step=%d confirm=%d\n",
+				(unsigned long long)((stamp - b->last_sample_ns) / NSEC_PER_MSEC),
+				b->sample.soc, s.soc, b->sample.rm, s.rm,
+				b->sample.fcc, s.fcc, s.ua, s.temp, step, b->confirm);
+		b->last_sample_ns = stamp;
+		b->confirm = step;
 		if (!b->valid)
 			dev_info(&b->i2c->dev, "MYRON29 gauge valid soc=%d mV=%d dC=%d mA=%d\n",
 				 s.soc, s.uv / 1000, s.temp, s.ua / 1000);
@@ -130,6 +147,7 @@ static void bq_poll(struct work_struct *work)
 		b->sample = s;
 	} else {
 		changed = b->valid;
+		b->confirm = false;
 		b->valid = false;
 		if (b->errors < 5) {
 			dev_warn(&b->i2c->dev, "MYRON29 gauge unavailable rc=%d\n", rc);

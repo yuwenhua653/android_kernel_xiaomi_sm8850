@@ -3638,6 +3638,7 @@ static struct canoe_vdd_clock canoe_votes[] = {
 };
 
 static const struct canoe_supplies canoe_supplies = {
+	.sync_gdscs = true,
 	.names = { "vdd_cx", "vdd_mx" },
 	.handoff_level = RPMH_REGULATOR_LEVEL_TURBO,
 	.clks = gcc_canoe_clocks,
@@ -3717,6 +3718,9 @@ static int gcc_canoe_probe(struct platform_device *pdev)
 	regmap_update_bits(regmap, 0x52010, BIT(21), BIT(21));
 	regmap_update_bits(regmap, 0x32004, BIT(0), BIT(0));
 	regmap_update_bits(regmap, 0x32040, BIT(0), BIT(0));
+
+	/* Keep UFS MCQ context across s2idle, including the AXI path. */
+	qcom_branch_set_force_mem_core(regmap, gcc_ufs_phy_axi_clk, true);
 
 	/* FORCE_MEM_CORE_ON for ufs phy ice core clocks */
 	regmap_update_bits(regmap, gcc_ufs_phy_ice_core_clk.halt_reg,
