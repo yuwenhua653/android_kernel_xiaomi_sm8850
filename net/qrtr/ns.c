@@ -77,10 +77,10 @@ struct qrtr_node {
  */
 #define QRTR_NS_MAX_SERVERS 256
 
-/* Max lookup limit is chosen based on the current platform requirements. If the
- * requirement changes in the future, this value can be increased.
+/* Android vendor services can exceed 64 simultaneous local lookups.
+ * Keep a finite bound as in upstream 7fc1c937b6b3 and Myron 6.12.
  */
-#define QRTR_NS_MAX_LOOKUPS 64
+#define QRTR_NS_MAX_LOOKUPS 128U
 
 /* Max nodes limit is chosen based on the current platform requirements.
  * If the requirement changes in the future, this value can be increased.
@@ -584,7 +584,8 @@ static int ctrl_cmd_new_lookup(struct sockaddr_qrtr *from,
 		return -EINVAL;
 
 	if (qrtr_ns.lookup_count >= QRTR_NS_MAX_LOOKUPS) {
-		pr_err_ratelimited("QRTR client node exceeds max lookup limit!\n");
+		pr_err_ratelimited("QRTR client node exceeds max lookup limit (%u/%u), service=%u\n",
+				   qrtr_ns.lookup_count, QRTR_NS_MAX_LOOKUPS, service);
 		return -ENOSPC;
 	}
 
@@ -597,6 +598,9 @@ static int ctrl_cmd_new_lookup(struct sockaddr_qrtr *from,
 	lookup->instance = instance;
 	list_add_tail(&lookup->li, &qrtr_ns.lookups);
 	qrtr_ns.lookup_count++;
+	if (qrtr_ns.lookup_count == 65)
+		pr_info_once("MYRON65 QRTR lookup count reached 65, service=%u\n",
+			     service);
 
 	memset(&filter, 0, sizeof(filter));
 	filter.service = service;
