@@ -5,6 +5,7 @@
 #include <linux/notifier.h>
 #include <linux/string.h>
 #include <linux/swab.h>
+#include <linux/mutex.h>
 #include <linux/spinlock.h>
 #include <linux/moduleparam.h>
 #include <linux/mm.h>
@@ -78,6 +79,7 @@ struct adsp_pd_protocol {
 	struct notifier_block abnormal_nb;
 	int verify_process;
 	int support_keep_pdo;
+	struct mutex verify_lock;
 	spinlock_t state_lock;
 	unsigned int state_epoch;
 };
@@ -195,7 +197,12 @@ static int adsp_pd_protocol_set_fixed_pd_volt(unsigned int volt, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
 	int val = volt;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
 
+	/* Do not race an in-flight verification state transition. */
+	guard(mutex)(&pd->verify_lock);
+	if (epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
 	mca_log_info("vbus_mv: %u\n", volt);
 	if (READ_ONCE(pd->verify_process)) {
 		mca_log_err("pd verify processing, won't set fixed pd volt\n");
@@ -310,11 +317,26 @@ static int adsp_pd_protocol_set_verify_process(int verify_process, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
 	int val = verify_process;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
+	unsigned long flags;
+	int ret;
 
-	WRITE_ONCE(pd->verify_process, verify_process);
-	mca_log_err("verify_process: %d\n", verify_process);
-	return adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &val,
-					 sizeof(val));
+	guard(mutex)(&pd->verify_lock);
+	if (epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
+	ret = adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &val, sizeof(val));
+	if (ret)
+		return ret;
+	/* A link or cable loss can invalidate the request while GLINK
+	 * sleeps. Publish only a confirmed reply for the same session.
+	 */
+	spin_lock_irqsave(&pd->state_lock, flags);
+	if (epoch == pd->state_epoch)
+		WRITE_ONCE(pd->verify_process, verify_process);
+	else
+		ret = -ENOTCONN;
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	return ret;
 }
 
 static int adsp_pd_protocol_get_verify_process(int *verify_process, void *data)
@@ -669,39 +691,32 @@ static struct protocol_class_pd_ops g_adsp_pd_ops = {
 	.protocol_pd_get_support_keep_pdo = adsp_pd_protocol_get_support_keep_pdo,
 };
 
-static int adsp_pd_protocol_event_cb(struct notifier_block *nb,
-				     unsigned long action, void *data)
+static void adsp_pd_invalidate_session(struct adsp_pd_protocol *pd)
 {
-	struct adsp_pd_protocol *pd =
-		container_of(nb, struct adsp_pd_protocol, event_nb);
 	unsigned long flags;
 
-	if (action != MCA_EVENT_USB_DISCONNECT)
-		return 0;
-
+	/* Never wait for the sleeping request here. */
 	spin_lock_irqsave(&pd->state_lock, flags);
-	pd->state_epoch++;
+	WRITE_ONCE(pd->state_epoch, pd->state_epoch + 1);
 	WRITE_ONCE(pd->pd_verifed, 0);
 	WRITE_ONCE(pd->verify_process, 0);
 	WRITE_ONCE(pd->support_keep_pdo, 0);
 	spin_unlock_irqrestore(&pd->state_lock, flags);
+}
+
+static int adsp_pd_protocol_event_cb(struct notifier_block *nb,
+				     unsigned long action, void *data)
+{
+	if (action == MCA_EVENT_USB_DISCONNECT)
+		adsp_pd_invalidate_session(container_of(nb, struct adsp_pd_protocol, event_nb));
 	return 0;
 }
 
 static int adsp_pd_protocol_abnormal_cb(struct notifier_block *nb,
 					unsigned long action, void *data)
 {
-	struct adsp_pd_protocol *pd =
-		container_of(nb, struct adsp_pd_protocol, abnormal_nb);
-	unsigned long flags;
-
-	if (action == ADSP_GLINK_DOWN_CODE) {
-		spin_lock_irqsave(&pd->state_lock, flags);
-		pd->state_epoch++;
-		WRITE_ONCE(pd->pd_verifed, 0);
-		WRITE_ONCE(pd->support_keep_pdo, 0);
-		spin_unlock_irqrestore(&pd->state_lock, flags);
-	}
+	if (action == ADSP_GLINK_DOWN_CODE)
+		adsp_pd_invalidate_session(container_of(nb, struct adsp_pd_protocol, abnormal_nb));
 	return 0;
 }
 
@@ -716,6 +731,7 @@ static int adsp_pd_protocol_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	pd->dev = &pdev->dev;
+	mutex_init(&pd->verify_lock);
 	spin_lock_init(&pd->state_lock);
 	platform_set_drvdata(pdev, pd);
 	pd->event_nb.notifier_call = adsp_pd_protocol_event_cb;

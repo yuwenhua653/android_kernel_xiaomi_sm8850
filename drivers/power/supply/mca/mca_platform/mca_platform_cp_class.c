@@ -16,6 +16,8 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/atomic.h>
+#include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/string.h>
 #include <linux/device.h>
@@ -159,15 +161,88 @@ EXPORT_SYMBOL(platform_class_cp_register_ops);
 	 (data)->ops_size < offsetof(struct platform_class_cp_ops, name) + \
 	 sizeof(((struct platform_class_cp_ops *)0)->name) || !(data)->ops->name)
 
+/* Serialize the master charge command and both readbacks for one
+ * provider. Never hold cp_ops_lock while invoking provider callbacks.
+ */
+static DEFINE_MUTEX(master_charge_lock);
+static atomic_t master_stop_state = ATOMIC_INIT(0);
+
+unsigned int platform_class_cp_stop_state(void)
+{
+	return atomic_read(&master_stop_state);
+}
+EXPORT_SYMBOL_GPL(platform_class_cp_stop_state);
+
+void platform_class_cp_hold_for_pmic(bool pending)
+{
+	if (pending)
+		atomic_or(MCA_PMIC_STOP_PENDING, &master_stop_state);
+	else
+		atomic_andnot(MCA_PMIC_STOP_PENDING, &master_stop_state);
+}
+EXPORT_SYMBOL_GPL(platform_class_cp_hold_for_pmic);
+
+/* A successful write is not proof of a stopped converter. A failed
+ * command is retried only as a disable. Poll for settling after an ACK.
+ */
+static int platform_cp_stop_master(struct platform_cp_class_ops_data *cp)
+{
+	bool sent = false;
+	int ret = -EBUSY;
+	int attempt;
+
+	lockdep_assert_held(&master_charge_lock);
+	atomic_or(MCA_CP_STOP_PENDING, &master_stop_state);
+	if (platform_cp_ops_invalid(cp, cp_set_enable))
+		return -ENODEV;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		bool enabled = true, switching = true;
+
+		if (attempt)
+			usleep_range(5000, 7000);
+		if (!sent) {
+			ret = cp->ops->cp_set_enable(false, cp->data);
+			if (ret)
+				continue;
+			sent = true;
+		}
+		if (platform_cp_ext_ops_invalid(cp, cp_get_enabled) ||
+		    platform_cp_ext_ops_invalid(cp, cp_get_int_stat))
+			return -EOPNOTSUPP;
+		ret = cp->ops->cp_get_enabled(&enabled, cp->data);
+		if (ret)
+			continue;
+		ret = cp->ops->cp_get_int_stat(CP_SWITCHING_STAT, &switching, cp->data);
+		if (ret)
+			continue;
+		if (!enabled && !switching) {
+			atomic_andnot(MCA_CP_STOP_PENDING, &master_stop_state);
+			return 0;
+		}
+		ret = -EBUSY;
+	}
+	return ret;
+}
+
 int platform_class_cp_set_charging_enable(unsigned int role, bool en)
 {
 	guard(srcu)(&cp_ops_srcu);
 	struct platform_cp_class_ops_data *temp_data =
 		platform_cp_class_get_ic_ops(role);
 
+	if (role == CP_ROLE_MASTER) {
+		guard(mutex)(&master_charge_lock);
+		if (!en)
+			return platform_cp_stop_master(temp_data);
+		if (platform_class_cp_stop_state())
+			return -EAGAIN;
+		if (platform_cp_ops_invalid(temp_data, cp_set_enable))
+			return -ENODEV;
+		return temp_data->ops->cp_set_enable(true, temp_data->data);
+	}
 	if (platform_cp_ops_invalid(temp_data, cp_set_enable))
 		return -1;
-
 	return temp_data->ops->cp_set_enable(en, temp_data->data);
 }
 EXPORT_SYMBOL(platform_class_cp_set_charging_enable);

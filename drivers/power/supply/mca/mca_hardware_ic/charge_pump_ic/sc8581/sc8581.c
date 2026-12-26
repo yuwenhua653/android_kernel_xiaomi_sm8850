@@ -1928,7 +1928,7 @@ static int sc8581_check_enable(struct sc8581_device *bq, bool charging)
 {
 	if (READ_ONCE(bq->stopping))
 		return -ESHUTDOWN;
-	if (bq->ovp_blockers)
+	if (bq->ovp_blockers || platform_class_cp_stop_state())
 		return -EAGAIN;
 	return charging ? mca_charge_allow_enable() : mca_charge_allow_power_path();
 }

@@ -27,7 +27,7 @@ struct qcom_subpmic {
 	u8 eu_model;
 	struct delayed_work sync_cfg_work;
 	u32 link_epoch;
-	unsigned int cfg_retries;
+	unsigned int cfg_retries, cp_stop_retries;
 	void *workqueue;
 };
 static struct qcom_subpmic sc;
@@ -39,6 +39,16 @@ static u8 cid;
 static int usb_online, read_error, guard_error, enable_error, stop_error;
 static int writes, last_write, retry_work, cfg_writes, ready_events;
 /* DRIVER TYPES */
+#define CP_ROLE_MASTER 0
+#define MCA_CP_STOP_PENDING 1U
+static bool cp_hold;
+static void platform_class_cp_hold_for_pmic(bool hold) { cp_hold = hold; }
+static unsigned int platform_class_cp_stop_state(void) { return cp_hold ? 2U : 0; }
+static int platform_class_cp_set_charging_enable(unsigned int role, bool en)
+{
+	assert(!role && !en);
+	return 0;
+}
 static bool mca_adsp_glink_is_up(void) { return link; }
 static int mca_charge_allow_enable(void) { return guard_error; }
 static void mod_delayed_work(void *queue, struct delayed_work *work, int delay)

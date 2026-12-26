@@ -80,6 +80,8 @@ static int cp_read_byte(void *client, u8 reg, u8 *out)
 	*out = result;
 	return 0;
 }
+static unsigned int pending_stop;
+static unsigned int platform_class_cp_stop_state(void) { return pending_stop; }
 static int mca_charge_allow_enable(void) { return enable_error; }
 static int mca_charge_allow_power_path(void) { return path_error; }
 static int sc8581_enable_charge(struct sc8581_device *cp, bool en)
@@ -168,6 +170,11 @@ int main(void)
 	assert(!sc8581_get_int_stat(&chip, VUSB_PRESENT_STAT, &value));
 	assert(last_reg == 0x10 && !value);
 	assert(!sc8581_check_enable(&chip, true));
+	pending_stop = 1;
+	assert(sc8581_check_enable(&chip, true) == -EAGAIN);
+	pending_stop = 2;
+	assert(sc8581_check_enable(&chip, false) == -EAGAIN);
+	pending_stop = 0;
 	enable_error = -EAGAIN;
 	path_error = -ENOTCONN;
 	assert(sc8581_check_enable(&chip, true) == -EAGAIN);

@@ -32,22 +32,13 @@ enum strategy_fg_type {
 	MCA_FG_TYPE_MAX = MCA_FG_TYPE_SINGLE_SERIES,
 };
 
-enum ibat_ocp_mon_attr_list {
-	FAKE_IBAT_FOR_DEBUG,
-	FAKE_MASTER_IBAT_OVERRIDE,
-	FAKE_SLAVE_IBAT_OVERRIDE,
-	FAKE_IBAT_MON_ATTR_MAX,
-};
-
 struct mca_ibat_ocp_mon_dev {
 	struct device *dev;
 	struct delayed_work monitor_ibat_ocp_work;
-	int fake_ibat_for_debug;
-	int fake_master_ibat_override_ma;
-	int fake_slave_ibat_override_ma;
 	int fg_type;
-	int fake_ibat_ocp_status;
 	int batt_ocp_status;
+	bool resync;
+	bool stopping;
 	int ocp_threshold[2];
 };
 

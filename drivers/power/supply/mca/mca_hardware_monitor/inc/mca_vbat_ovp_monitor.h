@@ -36,12 +36,6 @@ enum strategy_fg_type {
 	MCA_FG_TYPE_MAX = MCA_FG_TYPE_SINGLE_SERIES,
 };
 
-enum vbat_ovp_mon_attr_list {
-	FAKE_VBAT_FOR_DEBUG,
-	FAKE_VBAT_OVERRIDE,
-	FAKE_VBAT_MON_ATTR_MAX,
-};
-
 struct mca_vbat_ovp_mon_dev {
 	struct device *dev;
 	struct delayed_work monitor_vbat_ovp_work;
@@ -53,11 +47,10 @@ struct mca_vbat_ovp_mon_dev {
 	int vbat_ovp_threshold_normal_gl_mv;
 	int vbat_ovp_thr_hys_mv;
 	int vbat_ovp_recharge_delta_mv;
-	int fake_vbat_for_debug;
-	int fake_vbat_override_mv;
 	int fg_type;
-	int fake_vbat_ovp_status;
 	int batt_ovp_status;
+	bool resync;
+	bool stopping;
 	bool support_global_fv;
 };
 

@@ -10,7 +10,8 @@ typedef uint32_t u32;
 #define READ_ONCE(x) (x)
 #define mca_log_info(...) do { } while (0)
 #define mca_log_err(...) do { } while (0)
-struct adsp_pd_protocol { int verify_process; };
+#define guard(type) (void)
+struct adsp_pd_protocol { int verify_process, verify_lock; unsigned state_epoch; };
 /* DRIVER TYPES */
 static u32 response;
 static int read_error, last_read, last_write, writes;
@@ -51,6 +52,9 @@ int main(void)
     assert(voltage == 9000 && current == 2000);
     assert(!adsp_pd_protocol_set_fixed_pd_volt(9000, &pd));
     assert(writes == 1 && last_write == 0x2101b);
+    pd.verify_process = 1;
+    assert(!adsp_pd_protocol_set_fixed_pd_volt(5000, &pd));
+    assert(writes == 1);
     assert(!mr_extra_property_allowed(last_write));
     assert(!mr_extra_property_allowed(PD_PROP_SELECT_PPS_PDO));
     assert(!mr_extra_property_allowed(PD_PROP_VDM_STATE));
