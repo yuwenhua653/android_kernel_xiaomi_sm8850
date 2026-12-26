@@ -1,5 +1,5 @@
-#include <linux/string.h>
 #include "fp_driver.h"
+#include <linux/string.h>
 #define WAKELOCK_HOLD_TIME 2000	/* in ms */
 #define FP_UNLOCK_REJECTION_TIMEOUT (WAKELOCK_HOLD_TIME - 500) /*ms*/
 /*device name after register in charater*/
