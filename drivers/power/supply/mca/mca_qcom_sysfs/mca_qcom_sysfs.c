@@ -157,20 +157,16 @@ static ssize_t quick_charge_type_show(const struct class *class,
 	int qc_type = 0;
 	int wls_online = 0;
 
-	/* wired quick-charge type, falling back to buck; overridden by the
-	 * wireless quick-charge type when wireless is online. */
-	mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
-				     STRATEGY_STATUS_TYPE_QC_TYPE, &qc_type);
-	if (qc_type == 0)
-		mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
-					     STRATEGY_STATUS_TYPE_QC_TYPE,
-					     &qc_type);
+	/* Use the same gated indication as charger_common and its uevent. */
+	mca_strategy_read_wired(&qc_type, NULL);
 	mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
 				     STRATEGY_STATUS_TYPE_ONLINE, &wls_online);
-	if (wls_online != 0)
+	if (wls_online != 0) {
+		qc_type = 0;
 		mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
 					     STRATEGY_STATUS_TYPE_QC_TYPE,
 					     &qc_type);
+	}
 	return snprintf(buf, PAGE_SIZE, "%d\n", qc_type);
 }
 static CLASS_ATTR_RO(quick_charge_type);
@@ -181,12 +177,15 @@ static ssize_t power_max_show(const struct class *class,
 	int wls_online = 0;
 	int power = 0;
 
+	mca_strategy_read_wired(NULL, &power);
 	mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
 				     STRATEGY_STATUS_TYPE_ONLINE, &wls_online);
-	if (wls_online != 0)
+	if (wls_online != 0) {
+		power = 0;
 		mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_WIRELESS,
 					     STRATEGY_STATUS_TYPE_POWER_MAX,
 					     &power);
+	}
 	return snprintf(buf, PAGE_SIZE, "%d\n", power);
 }
 static CLASS_ATTR_RO(power_max);

@@ -3487,12 +3487,11 @@ static void mca_check_cp_work_mode(struct mca_quick_charge_info *info)
 	platform_class_cp_enable_busucp(proc_data->cur_work_cp, true);
 	if (ret) {
 		proc_data->total_err++;
-		mca_vote(info->input_suspend_voter, "wire_qc", false, 0);
-		platform_class_cp_set_charging_enable(proc_data->cur_work_cp,
-						      false);
-		info->pd_switch_to_pmic = true;
-		mca_quick_charge_req_adp_volt_and_cur(info);
-		mca_log_err("mode switch start charging failed\n");
+		/* Hand both wire_qc votes and the pump stop to the monitor's
+		 * common shutdown path before any further regulation.
+		 */
+		proc_data->stop_charging = true;
+		mca_log_err("mode switch start charging failed: %d\n", ret);
 		return;
 	}
 
@@ -3640,7 +3639,11 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 		goto out;
 	}
 	mca_quick_charge_change_path(info);
+	if (info->proc_data.stop_charging)
+		goto out;
 	mca_check_cp_work_mode(info);
+	if (info->proc_data.stop_charging)
+		goto out;
 
 	if (info->is_platform_qc)
 		ret = mca_qc_quick_charge_regulation(info);

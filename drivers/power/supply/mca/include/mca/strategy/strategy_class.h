@@ -95,6 +95,8 @@ int mca_get_wls_charger_thermal_remove(bool *wls_thermal_remove);
 int mca_set_wls_charger_thermal_remove(bool wls_thermal_remove);
 
 int mca_strategy_func_get_status(int type, int status, void *value);
+void mca_strategy_publish_wired(int icon, int watts);
+void mca_strategy_read_wired(int *icon, int *watts);
 void mca_strategy_jeita_publish(bool valid, unsigned long deadline);
 bool mca_strategy_jeita_ready(void);
 int mca_strategy_func_process(unsigned int type, int event, int value);

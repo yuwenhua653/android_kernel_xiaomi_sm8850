@@ -3,6 +3,21 @@
 #include <errno.h>
 #include <limits.h>
 #include <stdbool.h>
+#include <stdint.h>
+typedef uint64_t u64;
+typedef uint32_t u32;
+static u64 wired_display;
+#define atomic64_read(p) (*(p))
+#define atomic64_set(p,v) (*(p)=(v))
+#define STRATEGY_FUNC_TYPE_BUCK_CHARGE 1
+#define STRATEGY_STATUS_TYPE_ONLINE 1
+#define MCA_EVENT_USB_DISCONNECT 2
+#define MCA_EVENT_USB_CONNECT 1
+struct usb_psy_info { int charge_enable; };
+static int blocked, cable, cable_rc, cable_reads;
+static int connector_antiburn_is_triggered(void) { return blocked; }
+static int mca_strategy_func_get_status(int type,int prop,int *data)
+{ cable_reads++; *data=cable; return cable_rc; }
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
@@ -33,6 +48,7 @@ enum { MCA_EVENT_BATT_BTB_CHANGE, MCA_EVENT_LPD_STATUS_CHANGE, MCA_EVENT_CC_SHOR
 struct notifier_block { int dummy; };
 struct mca_event_notify_data { char *event; int event_len; };
 struct business_charger {
+ struct usb_psy_info *usb_psy_info;
  struct notifier_block hw_info_nb, chg_sts_nb;
  int wired_power_max, wired_qucik_charge_type, bc12_active;
  struct { unsigned int asuint32; } abnormal_info;
@@ -64,7 +80,19 @@ static int protocol_class_pd_get_suspend_support_status(int port,bool *dest) { *
 /* DRIVER FUNCTIONS */
 int main(void)
 {
- struct business_charger c={.bc12_active=1};
+ struct usb_psy_info psy={.charge_enable=1};
+ struct business_charger c={.bc12_active=1,.usb_psy_info=&psy};
+ int icon=0,power=0;
+ cable=1;
+ assert(!business_charger_online_sample(MCA_EVENT_USB_DISCONNECT) && !cable_reads);
+ assert(business_charger_online_sample(MCA_EVENT_USB_CONNECT)==1 && cable_reads==1);
+ cable_rc=-EIO;
+ assert(business_charger_online_sample(MCA_EVENT_USB_CONNECT)==-ENODATA);
+ cable_rc=0; cable=2;
+ assert(business_charger_online_sample(MCA_EVENT_USB_CONNECT)==-ENODATA);
+ cable=0;
+ assert(!business_charger_online_sample(MCA_EVENT_USB_CONNECT));
+ assert(usb_psy_limit_ua(65535)==-ENODATA && usb_psy_limit_ua(15000)==15000000);
  int sub=0, mode=1;
  assert(usb_psy_classify(0,&sub)==POWER_SUPPLY_TYPE_USB && sub==POWER_SUPPLY_USB_TYPE_UNKNOWN);
  assert(usb_psy_classify(XM_CHARGER_TYPE_TYPEC,&sub)==POWER_SUPPLY_TYPE_USB_TYPE_C && sub==POWER_SUPPLY_USB_TYPE_C);
@@ -84,6 +112,19 @@ int main(void)
  assert(!business_charger_pps_icon(&c) && !c.wired_power_max);
  business_charger_report_wired_quick_charge_type(&c,ADP_ICON_TYPE_FAST);
  assert(last_icon==ADP_ICON_TYPE_FAST && c.wired_qucik_charge_type==last_icon);
+ c.wired_power_max=50;
+ business_charger_report_wired_quick_charge_type(&c,ADP_ICON_TYPE_SUPER);
+ mca_strategy_read_wired(&icon,&power);
+ assert(icon==ADP_ICON_TYPE_SUPER && power==50 && last_icon==icon);
+ blocked=1;
+ business_charger_report_wired_quick_charge_type(&c,ADP_ICON_TYPE_SUPER);
+ mca_strategy_read_wired(&icon,&power);
+ assert(!icon && !power && !last_icon);
+ blocked=0; psy.charge_enable=0;
+ business_charger_report_wired_quick_charge_type(&c,ADP_ICON_TYPE_SUPER);
+ mca_strategy_read_wired(&icon,&power);
+ assert(!icon && !power && !last_icon);
+ psy.charge_enable=1;
  health_err=-ENODATA;
  business_charger_report_wired_quick_charge_type(&c,ADP_ICON_TYPE_SUPER);
  assert(!last_icon && !c.wired_qucik_charge_type);

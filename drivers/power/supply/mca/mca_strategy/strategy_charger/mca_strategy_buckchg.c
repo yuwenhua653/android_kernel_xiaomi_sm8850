@@ -406,6 +406,8 @@ strategy_buckchg_process_multi_input_limit(struct strategy_buckchg_dev *info,
 	return 0;
 }
 
+static bool buck_pd_type(int type);
+
 static int strategy_buckchg_input_limit(struct mca_votable *votable, void *data,
 					int effective_result,
 					const char *effective_client)
@@ -424,7 +426,8 @@ static int strategy_buckchg_input_limit(struct mca_votable *votable, void *data,
 
 		if (zero_speed >= 0)
 			is_zero_speed = zero_speed;
-		if (is_zero_speed && effective_result) {
+		if (is_zero_speed && effective_result > STATEGY_INPUT_DEFAULT_VALUE &&
+		    (!buck_pd_type(info->proc_data.real_type) || info->pwr_cap.nums)) {
 			result = effective_result < 1500 ? 1500 :
 							   effective_result;
 			mca_log_err(
@@ -2028,8 +2031,8 @@ strategy_buckchg_select_charg_para(struct strategy_buckchg_dev *info)
 	};
 
 	if (info->soc_limit_more_enable)
-		ibus_limit = info->batt_type ? SOC_LIMIT_ICL_BATT_TYPE :
-					       SOC_LIMIT_ICL_DEFAULT;
+		ibus_limit = min_t(int, ibus_limit, info->batt_type ?
+				   SOC_LIMIT_ICL_BATT_TYPE : SOC_LIMIT_ICL_DEFAULT);
 
 	if (ibus_limit != info->proc_data.ibus_limit) {
 		mca_vote(info->buck_5v_in_voter, "wire_chg_type", true,
@@ -2165,7 +2168,9 @@ strategy_buckchg_check_charge_volt(struct strategy_buckchg_dev *info)
 		return;
 	}
 
-	platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus);
+	if (platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus) ||
+	    vbus < 1000000 || vbus > 60000000)
+		return;
 	vbus /= 1000;
 	if ((target_volt == STATEGY_CHARGE_VBUS_9V &&
 	     vbus < CHECK_VBUS_9V_HIGH_TH) ||
@@ -2175,7 +2180,9 @@ strategy_buckchg_check_charge_volt(struct strategy_buckchg_dev *info)
 		strategy_buckchg_set_charge_volt(info, target_volt);
 	}
 
-	platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus);
+	if (platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus) ||
+	    vbus < 1000000 || vbus > 60000000)
+		return;
 	vbus /= 1000;
 	if (target_volt == STATEGY_CHARGE_VBUS_9V &&
 	    vbus >= VBUS_9V_OVP_VOLTAGE) {
@@ -2264,8 +2271,9 @@ strategy_buckchg_update_charge_status(struct strategy_buckchg_dev *info)
 	int charging_done = 0;
 	int adsp_icl = 0;
 
-	(void)platform_class_buckchg_ops_get_chg_status(MAIN_BUCK_CHARGER,
-							&main_chg_status);
+	if (platform_class_buckchg_ops_get_chg_status(MAIN_BUCK_CHARGER,
+						     &main_chg_status))
+		main_chg_status = -1;
 	(void)platform_class_buckchg_ops_get_chg_status(AUX_BUCK_CHARGER,
 							&aux_chg_status);
 	(void)platform_class_buckchg_ops_get_bus_curr(MAIN_BUCK_CHARGER,
@@ -3203,8 +3211,7 @@ static void strategy_buckchg_check_pdsecret_workfunc(struct work_struct *work)
 		work, struct strategy_buckchg_dev, check_pd_secret_work.work);
 
 	if (!info->verify_process_end && !READ_ONCE(info->stopping) &&
-	    info->proc_data.online && info->proc_data.real_type == XM_CHARGER_TYPE_PD &&
-	    info->pwr_cap.nums > 0) {
+	    info->proc_data.online && info->proc_data.real_type == XM_CHARGER_TYPE_PD) {
 		mca_vote(info->input_limit_voter, "icl_limit", false,
 			 STATEGY_INPUT_DEFAULT_VALUE);
 		info->verify_process_end = 1;

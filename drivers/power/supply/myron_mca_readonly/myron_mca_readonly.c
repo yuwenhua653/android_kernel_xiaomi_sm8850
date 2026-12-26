@@ -475,7 +475,7 @@ static void mr_publish(struct mr_device *m, const struct mr_cache *cache,
 	next.status = mr_status(online, status);
 	next.usb_type = mr_usb_type(online, cache->samples[3].raw);
 	next.input_limit_ua = mr_input_limit(online, cache->samples[5].raw);
-	if (!m->supply.valid || next.online != m->supply.online ||
+	if (!mr_supply_fresh(m, now) || next.online != m->supply.online ||
 	    next.voltage_uv != m->supply.voltage_uv ||
 	    next.current_ua != m->supply.current_ua ||
 	    next.usb_type != m->supply.usb_type ||

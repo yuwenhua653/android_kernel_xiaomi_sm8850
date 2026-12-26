@@ -81,16 +81,19 @@ static int bq_read_supplier(struct power_supply *psy, void *data)
 
 	if (strcmp(dev_name(&psy->dev), "usb"))
 		return 0;
+	*state = POWER_SUPPLY_STATUS_UNKNOWN;
 	if (!device_trylock(&psy->dev))
 		return 1;
 	if (READ_ONCE(psy->removing) || !READ_ONCE(psy->initialized) ||
 	    !psy->dev.parent ||
 	    !of_device_is_compatible(psy->dev.parent->of_node, "mca,business_charger") ||
 	    power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_MODEL_NAME, &v) ||
-	    !v.strval || strcmp(v.strval, "myron-mca-readonly"))
+	    !v.strval)
 		goto out;
-
-	*state = POWER_SUPPLY_STATUS_UNKNOWN;
+	if (strcmp(v.strval, "myron-mca-readonly")) {
+		*state = -ENODEV;
+		goto out;
+	}
 	if (power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_STATUS, &v))
 		goto out;
 	if (v.intval != POWER_SUPPLY_STATUS_UNKNOWN)

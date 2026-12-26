@@ -38,6 +38,32 @@ struct mca_strategy_func_data {
 	void *data;
 };
 
+/* Shared by charger_common and qcom-battery. Display-only adapter
+ * capability in W, never a charging setpoint or a measured power.
+ */
+static atomic64_t wired_display = ATOMIC64_INIT(0);
+
+void mca_strategy_publish_wired(int icon, int watts)
+{
+	u64 sample = 0;
+
+	if (icon > 0 && watts >= 0)
+		sample = ((u64)watts << 32) | (u32)icon;
+	atomic64_set(&wired_display, sample);
+}
+EXPORT_SYMBOL_GPL(mca_strategy_publish_wired);
+
+void mca_strategy_read_wired(int *icon, int *watts)
+{
+	u64 sample = atomic64_read(&wired_display);
+
+	if (icon)
+		*icon = (u32)sample;
+	if (watts)
+		*watts = sample >> 32;
+}
+EXPORT_SYMBOL_GPL(mca_strategy_read_wired);
+
 static DEFINE_SPINLOCK(jeita_ready_lock);
 static bool jeita_ready;
 static unsigned long jeita_deadline;

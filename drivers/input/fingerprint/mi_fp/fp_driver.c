@@ -42,6 +42,7 @@ static LIST_HEAD(device_list);
 static DEFINE_MUTEX(device_list_lock);
 static DEFINE_MUTEX(fp_irq_lock);
 static struct file *fp_irq_owner;
+static unsigned int fp_open_count; /* device_list_lock */
 struct work_struct fp_display_work;
 static struct fp_device fp;
 /* A node's add uevent may reach the HAL before the last probe step. */
@@ -140,7 +141,7 @@ static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_t
 				pr_debug("%s:DRM_PANEL_EVENT_UNBLANK\n", __func__);
 				if (READ_ONCE(fp_dev->device_available) == 1) {
 					fp_dev->fb_black = 0;
-					if (fp_dev->fp_netlink_enabled)
+					if (READ_ONCE(fp_dev->fp_netlink_enabled))
 						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_ON);
 				}
 				break;
@@ -149,7 +150,7 @@ static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_t
 				if (READ_ONCE(fp_dev->device_available) == 1) {
 					fp_dev->fb_black = 1;
 					fp_dev->wait_finger_down = true;
-					if (fp_dev->fp_netlink_enabled)
+					if (READ_ONCE(fp_dev->fp_netlink_enabled))
 						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_OFF);
 				}
 				break;
@@ -549,9 +550,11 @@ static int fp_irq_control(struct fp_device *d, unsigned int cmd, struct file *fi
 	}
 	if (!READ_ONCE(d->ready))
 		return -ENODEV;
+	if (d->irq_request && fp_irq_owner != file)
+		return -EBUSY;
 	if (cmd == FP_IOC_REQUEST_RESOURCE) {
 		if (d->irq_request)
-			return fp_irq_owner == file ? 0 : -EBUSY;
+			return 0;
 		ret = gpio_direction_input(d->irq_gpio);
 		if (ret)
 			return ret;
@@ -573,13 +576,53 @@ static int fp_irq_control(struct fp_device *d, unsigned int cmd, struct file *fi
 	return 0;
 }
 
+/* device_list_lock serializes the HAL session with open/close and remove. */
+static void fp_end_session(struct fp_device *d)
+{
+	WRITE_ONCE(d->device_available, 0);
+	WRITE_ONCE(d->fp_netlink_enabled, 0);
+	fp_netlink_destroy(d);
+}
+
+static int fp_session_control(struct fp_device *d, struct file *file,
+			      unsigned int cmd, unsigned long arg)
+{
+	u8 route = d->fp_netlink_num;
+	int ret;
+
+	if (iminor(file_inode(file)) != MINOR_NUM_MIFP)
+		return -ENOTTY;
+	guard(mutex)(&device_list_lock);
+	if (!READ_ONCE(d->ready))
+		return -ENODEV;
+	if (cmd == FP_IOC_EXIT) {
+		ret = fp_irq_control(d, FP_IOC_DISABLE_IRQ, file);
+		if (!ret)
+			fp_end_session(d);
+		return ret;
+	}
+	if (cmd != FP_IOC_INIT)
+		return fp_irq_control(d, cmd, file);
+	if (fp_irq_owner && fp_irq_owner != file)
+		return -EBUSY;
+	if (!route || route != d->fp_netlink_num)
+		return -EINVAL;
+	ret = fp_netlink_init(d);
+	if (ret)
+		return ret;
+	if (copy_to_user((void __user *)arg, &route, sizeof(route)))
+		return -EFAULT;
+	WRITE_ONCE(d->fp_netlink_enabled, 1);
+	WRITE_ONCE(d->device_available, 1);
+	return 0;
+}
+
 static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct fp_device *fp_dev = &fp;
 	struct fp_key fp_key;
 	int retval = 0;
 	u8 buf = 0;
-	u8 netlink_route = fp_dev->fp_netlink_num;
 	struct fp_ioc_chip_info info;
 	char vendor_name[11] = { 0 };
 	u_int32_t rst_time[2];
@@ -599,39 +642,14 @@ static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 	switch (cmd) {
 		case FP_IOC_INIT:
-			pr_debug( "FP_IOC_INIT ======\n" );
-			if(fp_dev->fp_netlink_num <= 0){
-				pr_err("netlink init fail,check dts config.");
-				retval = -EFAULT;
-				break;
-			}
-			retval = fp_netlink_init(fp_dev);
-			if (retval)
-				break;
-			if(copy_to_user((void __user *)arg, (void *)&netlink_route, sizeof(u8))) {
-				retval = -EFAULT;
-				break;
-			}
-			fp_dev->fp_netlink_enabled = 1;
-			if (iminor(file_inode(filp)) == MINOR_NUM_MIFP)
-				WRITE_ONCE(fp_dev->device_available, 1);
-			break;
-
 		case FP_IOC_EXIT:
-			pr_debug( "FP_IOC_EXIT ======\n" );
-			fp_irq_control(fp_dev, FP_IOC_DISABLE_IRQ, filp);
-			WRITE_ONCE(fp_dev->device_available, 0);
-			fp_netlink_destroy(fp_dev);
-			fp_dev->fp_netlink_enabled = 0;
-			break;
-
 		case FP_IOC_ENABLE_IRQ:
 		case FP_IOC_DISABLE_IRQ:
 		case FP_IOC_REQUEST_RESOURCE:
 		case FP_IOC_RELEASE_RESOURCE:
-			retval = fp_irq_control(fp_dev, cmd, filp);
+			retval = fp_session_control(fp_dev, filp, cmd, arg);
 			if (retval)
-				pr_err_ratelimited("myron-fp IRQ command %u failed: %d\n",
+				pr_err_ratelimited("myron-fp session command %u failed: %d\n",
 						   cmd, retval);
 			break;
 
@@ -956,19 +974,19 @@ static int fp_open(struct inode *inode, struct file *filp)
 				break;
 			}
 		}
-		mutex_unlock(&device_list_lock);
-
-		if (status == 0) {
+		if (!status) {
 			filp->private_data = fp_dev;
 			nonseekable_open(inode, filp);
+			if (!fp_open_count++) {
 #ifndef XIAOMI_DRM_INTERFACE_WA
-			if (fp_dev->screen_state_wq) {
-				queue_delayed_work(fp_dev->screen_state_wq, &fp_dev->screen_state_dw, 5 * HZ);
-				pr_info("%s:queue_delayed_work\n", __func__);
-			}
+				if (fp_dev->screen_state_wq)
+					queue_delayed_work(fp_dev->screen_state_wq,
+							   &fp_dev->screen_state_dw, 5 * HZ);
 #endif
-		fp_dev->device_available = 1;
+				WRITE_ONCE(fp_dev->device_available, 1);
+			}
 		}
+		mutex_unlock(&device_list_lock);
 	}
 
 	else if (minor_no == MINOR_NUM_MIFP_ID) {
@@ -1024,14 +1042,16 @@ static int fp_release(struct inode *inode, struct file *filp)
 
 	if (minor_no == MINOR_NUM_MIFP) {
 		pr_debug("Found MIFP\n" );
+		mutex_lock(&device_list_lock);
 		fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, filp);
+		if (fp_open_count && !--fp_open_count) {
 #ifndef XIAOMI_DRM_INTERFACE_WA
-	if (fp_dev->screen_state_wq) {
-		cancel_delayed_work_sync(&fp_dev->screen_state_dw);
-		pr_info("%s:cancel_delayed_work_sync\n", __func__);
-	}
+			if (fp_dev->screen_state_wq)
+				cancel_delayed_work_sync(&fp_dev->screen_state_dw);
 #endif
-	fp_dev->device_available = 0;
+			fp_end_session(fp_dev);
+		}
+		mutex_unlock(&device_list_lock);
 	}
 	else if (minor_no == MINOR_NUM_MIFP_ID) {
 		pr_debug("Found MIFP_ID\n" );
@@ -1501,8 +1521,12 @@ static void fp_remove(struct platform_device *driver_device)
 {
 	struct fp_device *fp_dev = &fp;
 	FUNC_ENTRY();
+	mutex_lock(&device_list_lock);
 	WRITE_ONCE(fp_dev->ready, false);
+	list_del_init(&fp_dev->device_entry);
 	fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, NULL);
+	fp_open_count = 0;
+	mutex_unlock(&device_list_lock);
 #ifdef FP_ULTRA_QCOM
 	xiaomifp_evdev_remove();
 	free_ipc_irq(fp_dev);
@@ -1546,7 +1570,6 @@ static void fp_remove(struct platform_device *driver_device)
 	device_destroy(fp_dev->class, fp_dev->fpid_cdev.dev);
 	cdev_del(&fp_dev->cdev);
 	device_destroy(fp_dev->class, fp_dev->devt);
-	list_del(&fp_dev->device_entry);
 
 	unregister_chrdev_region(fp_dev->devt, 3);
 	class_destroy(fp_dev->class);

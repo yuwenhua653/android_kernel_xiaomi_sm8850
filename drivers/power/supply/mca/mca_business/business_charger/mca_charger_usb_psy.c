@@ -50,7 +50,7 @@ static enum power_supply_property usb_psy_props[] = {
 
 static int usb_psy_limit_ua(int ma)
 {
-	if (ma < 0 || ma > INT_MAX / 1000)
+	if (ma < 0 || ma > 15000)
 		return -ENODATA;
 	return ma * 1000;
 }
@@ -105,6 +105,10 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		val->intval = READ_ONCE(info->usb_type);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+						 STRATEGY_STATUS_TYPE_ONLINE, &sample) ||
+		    sample != 1)
+			return -ENODATA;
 		rc = platform_class_buckchg_ops_get_input_curr_lmt(
 			MAIN_BUCK_CHARGER, &sample);
 		if (rc)
