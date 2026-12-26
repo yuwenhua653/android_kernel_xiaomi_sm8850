@@ -62,13 +62,13 @@ int main(void)
  struct file f={.private_data=&d,.f_path.dentry=&dent,.f_flags=O_NONBLOCK};
  int event=0;loff_t pos=0;
  test_vendor_info();
- assert(fp_read(&f,(void *)&event,4,&pos)==4 && event==3 && !d.ipc_events);
+ assert(fp_read(&f,(void *)&event,4,&pos)==0 && event==3 && !d.ipc_events);
  assert(fp_read(&f,(void *)&event,4,&pos)==-EAGAIN);
  d.ipc_events=1;fault=1;
  assert(fp_read(&f,(void *)&event,4,&pos)==-EFAULT && !d.ipc_events_mutex);
  assert(fp_read(&f,(void *)&event,1,&pos)==-EINVAL);
  fault=0;f.f_flags=0;event=0;
- assert(fp_read(&f,(void *)&event,4,&pos)==4 && event==3 && wakes==2);
+ assert(fp_read(&f,(void *)&event,4,&pos)==0 && event==3 && wakes==2);
  assert(!d.ipc_events && !d.ipc_events_mutex);
  interrupted=1;event=42;
  assert(fp_read(&f,(void *)&event,4,&pos)==-ERESTARTSYS && event==42);

@@ -997,6 +997,50 @@ strategy_buckchg_process_online_change(int value,
 	}
 }
 
+static bool buck_pd_type(int type)
+{
+	return type == XM_CHARGER_TYPE_PD || type == XM_CHARGER_TYPE_PPS ||
+	       type == XM_CHARGER_TYPE_PD_VERIFY;
+}
+
+/* Accept a complete fixed-PDO list only. A transport failure or short
+ * reply must not leave the previous cable's 9 V entry addressable.
+ */
+static bool buck_valid_pdos(const struct adapter_power_cap_info *caps)
+{
+	int i;
+
+	if (caps->nums < 1 || caps->nums > ADAPTER_CAP_MAX_NR)
+		return false;
+	for (i = 0; i < caps->nums; i++) {
+		const struct adapter_power_cap *p = &caps->cap[i];
+
+		if (p->min_voltage <= 0 || p->min_voltage != p->max_voltage ||
+		    p->max_current <= 0 || p->max_power <= 0)
+			return false;
+	}
+	return true;
+}
+
+static void buck_refresh_pdos(struct strategy_buckchg_dev *info)
+{
+	struct adapter_power_cap_info next = { 0 };
+	bool suspend_supported = false;
+
+	info->proc_data.is_pd_9v = false;
+	info->proc_data.curr_pd_pos = 0;
+	info->proc_data.pdsuspendsupported = false;
+	memset(&info->pwr_cap, 0, sizeof(info->pwr_cap));
+	if (!info->proc_data.online || !buck_pd_type(info->proc_data.real_type) ||
+	    protocol_class_get_adapter_power_cap(ADAPTER_PROTOCOL_PD, &next) ||
+	    !buck_valid_pdos(&next))
+		return;
+
+	info->pwr_cap = next;
+	if (!protocol_class_pd_get_suspend_support_status(TYPEC_PORT_0, &suspend_supported))
+		info->proc_data.pdsuspendsupported = suspend_supported;
+}
+
 #define PDO_9V_VOLATGE 9000
 static void stategy_buckchg_is_pdo_9v(struct strategy_buckchg_dev *info)
 {
@@ -1041,23 +1085,22 @@ strategy_buckchg_process_type_change(int value,
 	if (value == info->proc_data.real_type) {
 		if (value == XM_CHARGER_TYPE_UNKNOW)
 			strategy_buckchg_check_charger_change(info);
+		if (info->proc_data.online && buck_pd_type(value) && !info->pwr_cap.nums) {
+			buck_refresh_pdos(info);
+			stategy_buckchg_is_pdo_9v(info);
+			strategy_buck_update_req_volt(info);
+			strategy_buckchg_queue(info, &info->monitor_work, 0, BUCK_WORK_MOD);
+		}
 		return;
 	}
 
+	cancel_delayed_work_sync(&info->check_pd_secret_work);
 	info->proc_data.real_type = value;
 	strategy_buckchg_check_charger_change(info);
 
+	buck_refresh_pdos(info);
 	if (value == XM_CHARGER_TYPE_UNKNOW)
 		return;
-
-	if (info->proc_data.real_type == XM_CHARGER_TYPE_PD ||
-	    info->proc_data.real_type == XM_CHARGER_TYPE_PPS ||
-	    info->proc_data.real_type == XM_CHARGER_TYPE_PD_VERIFY) {
-		protocol_class_get_adapter_power_cap(ADAPTER_PROTOCOL_PD,
-						     &info->pwr_cap);
-		protocol_class_pd_get_suspend_support_status(
-			TYPEC_PORT_0, &info->proc_data.pdsuspendsupported);
-	}
 
 	if (info->is_eu_model &&
 	    info->proc_data.real_type == XM_CHARGER_TYPE_PD_VERIFY) {
@@ -1181,14 +1224,7 @@ strategy_buckchg_process_soc_limit_change(int value,
 static void
 strategy_buckchg_process_cap_change(struct strategy_buckchg_dev *info)
 {
-	if (info->proc_data.real_type == XM_CHARGER_TYPE_PD ||
-	    info->proc_data.real_type == XM_CHARGER_TYPE_PPS ||
-	    info->proc_data.real_type == XM_CHARGER_TYPE_PD_VERIFY) {
-		protocol_class_get_adapter_power_cap(ADAPTER_PROTOCOL_PD,
-						     &info->pwr_cap);
-		protocol_class_pd_get_suspend_support_status(
-			TYPEC_PORT_0, &info->proc_data.pdsuspendsupported);
-	}
+	buck_refresh_pdos(info);
 
 	stategy_buckchg_is_pdo_9v(info);
 	strategy_buck_update_req_volt(info);
@@ -1624,9 +1660,8 @@ static int strategy_buckchg_get_status(int status, void *value, void *data)
 
 	switch (status) {
 	case STRATEGY_STATUS_TYPE_ONLINE:
-		platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER,
-						      cur_val);
-		break;
+		return platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER,
+							    cur_val);
 	case STRATEGY_STATUS_TYPE_CHARGING:
 		*cur_val = info->strategy_init_done;
 		break;
@@ -1931,6 +1966,12 @@ strategy_buckchg_select_charg_para(struct strategy_buckchg_dev *info)
 	case XM_CHARGER_TYPE_PD:
 	case XM_CHARGER_TYPE_PPS:
 	case XM_CHARGER_TYPE_PD_VERIFY:
+		if (!info->pwr_cap.nums || info->proc_data.curr_pd_pos < 0 ||
+		    info->proc_data.curr_pd_pos >= info->pwr_cap.nums) {
+			ibus_limit = STATEGY_INPUT_DEFAULT_VALUE;
+			ibat_limit = STATEGY_INPUT_DEFAULT_VALUE;
+			break;
+		}
 		if (info->pps_ptf == USBPD_BUCK_DPM_PORT_PPS_PTF_NOT_OVERTEMP) {
 			ibus_limit = CHARGE_PPS_PTF_INPUT_DEFAULT;
 			ibat_limit = CHARGE_PPS_PTF_CHARGE_DEFAULT;
@@ -2119,9 +2160,7 @@ strategy_buckchg_check_charge_volt(struct strategy_buckchg_dev *info)
 		return;
 	}
 
-	if ((info->proc_data.real_type >= XM_CHARGER_TYPE_PD &&
-	     info->proc_data.real_type <= XM_CHARGER_TYPE_PD_VERIFY) &&
-	    !info->pwr_cap.nums) {
+	if (buck_pd_type(info->proc_data.real_type) && !info->pwr_cap.nums) {
 		mca_log_info("pd pwr_cap nums is null\n");
 		return;
 	}
@@ -3163,7 +3202,9 @@ static void strategy_buckchg_check_pdsecret_workfunc(struct work_struct *work)
 	struct strategy_buckchg_dev *info = container_of(
 		work, struct strategy_buckchg_dev, check_pd_secret_work.work);
 
-	if (!info->verify_process_end) {
+	if (!info->verify_process_end && !READ_ONCE(info->stopping) &&
+	    info->proc_data.online && info->proc_data.real_type == XM_CHARGER_TYPE_PD &&
+	    info->pwr_cap.nums > 0) {
 		mca_vote(info->input_limit_voter, "icl_limit", false,
 			 STATEGY_INPUT_DEFAULT_VALUE);
 		info->verify_process_end = 1;

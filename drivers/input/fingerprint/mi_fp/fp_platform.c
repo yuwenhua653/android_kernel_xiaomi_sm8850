@@ -110,11 +110,20 @@ int fp_parse_dts(struct fp_device *fp_dev)
 		fp_dev->vreg_1v8.mRegulator = devm_regulator_get_optional(&fp_dev->driver_device->dev, DTS_VOlT_REGULATER_1V8);
 		if (IS_ERR(fp_dev->vreg_1v8.mRegulator)) {
 			ret = PTR_ERR(fp_dev->vreg_1v8.mRegulator);
-			if (ret != -ENODEV)
+			if (ret != -ENODEV ||
+			    of_find_property(node, DTS_VOlT_REGULATER_1V8 "-supply", NULL))
 				return ret;
 			fp_dev->vreg_1v8.mRegulator = NULL;
+			fp_dev->vreg_1v8.optional_absent = true;
 		}
-		fp_dev->vreg_gpio.mPwrGpio = of_get_named_gpio(node, DTS_VOlT_REGULATER_GPIO, 0);
+		if (of_find_property(node, DTS_VOlT_REGULATER_GPIO, NULL)) {
+			ret = of_get_named_gpio(node, DTS_VOlT_REGULATER_GPIO, 0);
+			if (!gpio_is_valid(ret))
+				return ret < 0 ? ret : -EINVAL;
+			fp_dev->vreg_gpio.mPwrGpio = ret;
+		} else {
+			fp_dev->vreg_gpio.optional_absent = true;
+		}
 	} else {
 		pr_debug("device node is null\n");
 			return -EPERM;
@@ -242,6 +251,9 @@ int fp_parse_dts(struct fp_device *fp_dev)
 
 void fp_power_config(struct fp_device *fp_dev)
 {
+	fp_dev->vreg_3v3.optional_absent = false;
+	fp_dev->vreg_1v8.optional_absent = false;
+	fp_dev->vreg_gpio.optional_absent = false;
 	fp_dev->vreg_3v3.enable = false;
 	fp_dev->vreg_1v8.enable = false;
 	fp_dev->vreg_gpio.enable = false;
@@ -262,6 +274,9 @@ int fp_power_on(struct fp_vreg *vreg)
 
 	FUNC_ENTRY();
 
+	/* A known optional rail omitted by DT is a no-op in the vendor ABI. */
+	if (vreg->optional_absent)
+		return 0;
 	if (!vreg->IsGpio) {
 		if (!IS_ERR_OR_NULL(vreg->mRegulator)) {
 			if (!vreg->enable) {
@@ -289,9 +304,13 @@ int fp_power_on(struct fp_vreg *vreg)
 					pr_debug("mPwrGpio is invalid.\n");
 					retval = -EINVAL;
 				} else {
-					gpio_direction_output(vreg->mPwrGpio, 0);
+					status = gpio_direction_output(vreg->mPwrGpio, 0);
+					if (status)
+						return status;
 					mdelay(1);
-					gpio_direction_output(vreg->mPwrGpio, 1);
+					status = gpio_direction_output(vreg->mPwrGpio, 1);
+					if (status)
+						return status;
 					mdelay(1);
 
 					vreg->enable = true;
@@ -316,6 +335,9 @@ int fp_power_off(struct fp_vreg *vreg)
 
 	FUNC_ENTRY();
 
+	/* A known optional rail omitted by DT is a no-op in the vendor ABI. */
+	if (vreg->optional_absent)
+		return 0;
 	if (!vreg->IsGpio) {
 		if (!IS_ERR_OR_NULL(vreg->mRegulator)) {
 			if (vreg->enable) {
@@ -340,7 +362,9 @@ int fp_power_off(struct fp_vreg *vreg)
 					pr_debug("mPwrGpio is invalid.\n");
 					retval = -EINVAL;
 				} else {
-					gpio_direction_output(vreg->mPwrGpio, 0);
+					status = gpio_direction_output(vreg->mPwrGpio, 0);
+					if (status)
+						return status;
 					mdelay(1);
 					vreg->enable = false;
 					pr_debug("mPwrGpio power-off success.\n");

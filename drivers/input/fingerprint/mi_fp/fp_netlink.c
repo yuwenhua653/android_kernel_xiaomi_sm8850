@@ -5,49 +5,38 @@
 
 /* for netlink use */
 #define MAX_NL_MSG_LEN 16
-int pid = -1;
-static struct sock *nl_sk;
+static DEFINE_MUTEX(fp_nl_lock);
+static struct sock __rcu *nl_sk;
+static u32 fp_portid;
+
 void fp_netlink_send(struct fp_device *fp_dev, const int command)
 {
-	struct nlmsghdr *nlh = NULL;
-	struct sk_buff *skb = NULL;
-	int ret;
+	struct nlmsghdr *nlh;
+	struct sk_buff *skb;
+	struct sock *sk;
+	u32 port;
 
-	fp_local_time_printk("enter, send command %d\n", command);
-	if (NULL == nl_sk) {
-		pr_debug( "invalid socket\n");
-		return;
-	}
-
-	if (pid <= 0) {
-		pr_debug( "invalid native process pid\n");
-		return;
-	}
-
-	/*alloc data buffer for sending to native */
-	/*malloc data space at least 1500 bytes, which is ethernet data length */
+	/* IRQ and panel callbacks can overlap EXIT or a HAL restart. */
+	rcu_read_lock();
+	sk = rcu_dereference(nl_sk);
+	port = READ_ONCE(fp_portid);
+	if (!sk || !port)
+		goto out;
 	skb = nlmsg_new(MAX_NL_MSG_LEN, GFP_ATOMIC);
-	if (skb == NULL) {
-		return;
-	}
-
+	if (!skb)
+		goto out;
 	nlh = nlmsg_put(skb, 0, 0, 0, MAX_NL_MSG_LEN, 0);
 	if (!nlh) {
-		pr_debug("nlmsg_put failed\n");
 		kfree_skb(skb);
-		return;
+		goto out;
 	}
-
 	NETLINK_CB(skb).portid = 0;
 	NETLINK_CB(skb).dst_group = 0;
-
 	memset(nlmsg_data(nlh), 0, MAX_NL_MSG_LEN);
 	*(char *)nlmsg_data(nlh) = command;
-	ret = netlink_unicast(nl_sk, skb, pid, MSG_DONTWAIT);
-	if (ret == 0) {
-		pr_debug("send failed\n");
-		return;
-	}
+	netlink_unicast(sk, skb, port, MSG_DONTWAIT);
+out:
+	rcu_read_unlock();
 }
 
 void fp_netlink_recv(struct sk_buff *skb)
@@ -59,33 +48,41 @@ void fp_netlink_recv(struct sk_buff *skb)
 	nlh = nlmsg_hdr(skb);
 	if (!nlmsg_ok(nlh, skb->len))
 		return;
-	/* The sender identity comes from the socket, not its message payload. */
-	WRITE_ONCE(pid, NETLINK_CB(skb).portid);
+	/* Discard callbacks from a previous socket during reinitialization. */
+	rcu_read_lock();
+	if (skb->sk && skb->sk == rcu_dereference(nl_sk))
+		WRITE_ONCE(fp_portid, NETLINK_CB(skb).portid);
+	rcu_read_unlock();
 }
 
 int fp_netlink_init(struct fp_device *fp_dev)
 {
-	struct netlink_kernel_cfg cfg;
-	memset(&cfg, 0, sizeof(struct netlink_kernel_cfg));
-	cfg.input = fp_netlink_recv;
-	pr_debug("netlink num is %d",fp_dev->fp_netlink_num);
-	nl_sk = netlink_kernel_create(
-			&init_net, fp_dev->fp_netlink_num, &cfg);
-	if (nl_sk == NULL) {
-		pr_debug("netlink create failed\n");
-		return -1;
+	struct netlink_kernel_cfg cfg = { .input = fp_netlink_recv };
+	struct sock *sk;
+
+	mutex_lock(&fp_nl_lock);
+	if (rcu_access_pointer(nl_sk)) {
+		mutex_unlock(&fp_nl_lock);
+		return 0;
 	}
-	pr_debug( "netlink create success\n");
-	return 0;
+	WRITE_ONCE(fp_portid, 0);
+	sk = netlink_kernel_create(&init_net, fp_dev->fp_netlink_num, &cfg);
+	rcu_assign_pointer(nl_sk, sk);
+	mutex_unlock(&fp_nl_lock);
+	return sk ? 0 : -ENODEV;
 }
 
 int fp_netlink_destroy(struct fp_device *fp_dev)
 {
-	FUNC_ENTRY();
-	if (nl_sk != NULL) {
-		netlink_kernel_release(nl_sk);
-		nl_sk = NULL;
-		return 0;
+	struct sock *sk;
+
+	mutex_lock(&fp_nl_lock);
+	sk = rcu_replace_pointer(nl_sk, NULL, lockdep_is_held(&fp_nl_lock));
+	if (sk) {
+		synchronize_rcu();
+		WRITE_ONCE(fp_portid, 0);
+		netlink_kernel_release(sk);
 	}
-	return -1;
+	mutex_unlock(&fp_nl_lock);
+	return 0;
 }

@@ -85,6 +85,7 @@ struct business_charger {
 	union charger_abnormal_info abnormal_info;
 	int wired_qucik_charge_type;
 	int wired_power_max;
+	bool recheck_after_fault;
 	int bc12_active;
 	int pd_active;
 	int bc12_type;

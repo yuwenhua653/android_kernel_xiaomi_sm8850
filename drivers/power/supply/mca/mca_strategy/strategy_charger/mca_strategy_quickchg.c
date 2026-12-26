@@ -220,16 +220,15 @@ static void update_batt_para(struct mca_quick_charge_info *info);
 static int mca_quick_charge_msleep(int ms, struct mca_quick_charge_info *info)
 {
 	int i, count;
-	int buck_online = 1;
+	int buck_online = 0;
 
 	count = ms / 10;
 
 	for (i = 0; i < count; i++) {
-		(void)mca_strategy_func_get_status(
-			STRATEGY_FUNC_TYPE_BUCK_CHARGE,
-			STRATEGY_STATUS_TYPE_ONLINE, &buck_online);
-		if (READ_ONCE(info->stopping) || !info->online || info->force_stop ||
-		    info->proc_data.type_chg || !buck_online) {
+		if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+						 STRATEGY_STATUS_TYPE_ONLINE, &buck_online) ||
+		    READ_ONCE(info->stopping) || !info->online || info->force_stop ||
+		    info->proc_data.type_chg || buck_online != 1) {
 			mca_log_err(
 				"sleep fast return, online: %d, force_stop: %d, type_chg: %d, buck_online: %d\n",
 				info->online, info->force_stop,
@@ -510,10 +509,9 @@ static bool stategy_quickchg_is_pdo_9v(struct mca_quick_charge_info *info)
 	return is_support_9v;
 }
 
-static int
-mca_quick_charge_req_adp_volt_and_cur(struct mca_quick_charge_info *info)
+static int mca_quick_charge_req_adp_volt_and_cur(struct mca_quick_charge_info *info)
 {
-	int pd_request_volt;
+	int pd_request_volt, ret;
 
 	mca_log_info("req adp volt=%d, cur=%d\n", info->proc_data.cur_adp_volt,
 		     info->proc_data.cur_adp_cur);
@@ -533,7 +531,7 @@ mca_quick_charge_req_adp_volt_and_cur(struct mca_quick_charge_info *info)
 	case XM_CHARGER_TYPE_PPS:
 	case XM_CHARGER_TYPE_PD_VERIFY:
 		if (!info->pd_switch_to_pmic) {
-			protocol_class_set_adapter_volt_and_curr(
+			ret = protocol_class_set_adapter_volt_and_curr(
 				info->proc_data.cur_protocol,
 				info->proc_data.cur_adp_volt,
 				info->proc_data.cur_adp_cur);
@@ -545,7 +543,7 @@ mca_quick_charge_req_adp_volt_and_cur(struct mca_quick_charge_info *info)
 			else
 				pd_request_volt =
 					MCA_QUICK_CHG_ADP_DEFAULT_VOLT;
-			(void)protocol_class_pd_set_fixed_volt(TYPEC_PORT_0,
+			ret = protocol_class_pd_set_fixed_volt(TYPEC_PORT_0,
 							       pd_request_volt);
 			mca_log_err("PD2.0 REQUEST VOLT = %d\n",
 				    pd_request_volt);
@@ -558,20 +556,20 @@ mca_quick_charge_req_adp_volt_and_cur(struct mca_quick_charge_info *info)
 				MCA_QUICK_PD_FIXED_CHG_ADP_DEFAULT_VOLT;
 		else
 			pd_request_volt = MCA_QUICK_CHG_ADP_DEFAULT_VOLT;
-		(void)protocol_class_pd_set_fixed_volt(TYPEC_PORT_0,
+		ret = protocol_class_pd_set_fixed_volt(TYPEC_PORT_0,
 						       pd_request_volt);
 		mca_log_err("PD2.0 REQUEST VOLT = %d\n", pd_request_volt);
 		break;
 	case XM_CHARGER_TYPE_HVDCP3_B:
 	case XM_CHARGER_TYPE_HVDCP3P5:
-		protocol_class_qc_set_volt(TYPEC_PORT_0,
+		ret = protocol_class_qc_set_volt(TYPEC_PORT_0,
 					   info->proc_data.cur_adp_volt);
 		break;
 	default:
-		break;
+		return -EOPNOTSUPP;
 	}
 
-	return 0;
+	return ret;
 }
 
 static void
@@ -1636,9 +1634,9 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 
 	ret = platform_class_cp_enable_adc(info->proc_data.cur_work_cp, true);
 	if (info->cp_type == MCA_CP_TYPE_PARALLEL) {
-		(void)platform_class_cp_set_mode(CP_ROLE_MASTER,
+		ret |= platform_class_cp_set_mode(CP_ROLE_MASTER,
 						 info->proc_data.cur_cp_mode);
-		(void)platform_class_cp_set_mode(CP_ROLE_SLAVE,
+		ret |= platform_class_cp_set_mode(CP_ROLE_SLAVE,
 						 info->proc_data.cur_cp_mode);
 	} else {
 		ret |= platform_class_cp_set_mode(CP_ROLE_MASTER,
@@ -1664,15 +1662,20 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 	info->proc_data.cur_adp_volt =
 		vbat * info->proc_data.ratio + info->proc_data.delta_volt;
 	info->proc_data.cur_adp_cur = MCA_QUICK_CHG_OPEN_PATH_CURR;
-	protocol_class_set_adapter_volt_and_curr(info->proc_data.cur_protocol,
+	ret = protocol_class_set_adapter_volt_and_curr(info->proc_data.cur_protocol,
 						 info->proc_data.cur_adp_volt,
 						 info->proc_data.cur_adp_cur);
+	if (ret)
+		return ret;
 
 	if (mca_quick_charge_msleep(MCA_QUICK_CHG_TUNE_VBUS_INTERVAL, info))
 		return -1;
 
-	if (!info->is_platform_qc)
-		mca_quick_charge_tune_vbus(info, &vbus_stat);
+	if (!info->is_platform_qc) {
+		ret = mca_quick_charge_tune_vbus(info, &vbus_stat);
+		if (ret)
+			return ret;
+	}
 
 	if (vbus_stat != XM_VBUS_TUNE_OK)
 		return -1;
@@ -1680,6 +1683,8 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 	/*step 2. enable cp*/
 	ret = platform_class_cp_set_charging_enable(info->proc_data.cur_work_cp,
 						    true);
+	if (ret)
+		return ret;
 	if (mca_quick_charge_msleep(300, info))
 		return -1;
 	for (i = 0; i < MCA_QUICK_CHG_OPEN_PATH_COUNT; i++) {
@@ -1709,6 +1714,8 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 					info->proc_data.cur_adp_volt;
 			ret = platform_class_cp_set_charging_enable(
 				info->proc_data.cur_work_cp, true);
+			if (ret)
+				return ret;
 			if (mca_quick_charge_msleep(300, info))
 				return -1;
 		}
@@ -1726,10 +1733,12 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 			info->proc_data.cur_adp_volt +=
 				MCA_QUICK_CHG_DEFAULT_VSTEP * 2;
 
-		(void)protocol_class_set_adapter_volt_and_curr(
+		ret = protocol_class_set_adapter_volt_and_curr(
 			info->proc_data.cur_protocol,
 			info->proc_data.cur_adp_volt,
 			info->proc_data.cur_adp_cur);
+		if (ret)
+			return ret;
 		if (mca_quick_charge_msleep(MCA_QUICK_CHG_OPEN_PATH_INTERVAL,
 					    info))
 			return -1;

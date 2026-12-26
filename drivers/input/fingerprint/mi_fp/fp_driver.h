@@ -193,6 +193,7 @@ struct fp_position {
 };
 
 struct fp_vreg {
+	bool optional_absent;
 	bool enable;
 	bool IsGpio;
 	struct regulator *mRegulator;

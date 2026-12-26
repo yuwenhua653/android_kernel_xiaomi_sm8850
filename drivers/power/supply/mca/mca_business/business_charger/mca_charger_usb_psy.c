@@ -45,7 +45,15 @@ static enum power_supply_property usb_psy_props[] = {
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 	POWER_SUPPLY_PROP_TYPE,
+	POWER_SUPPLY_PROP_USB_TYPE,
 };
+
+static int usb_psy_limit_ua(int ma)
+{
+	if (ma < 0 || ma > INT_MAX / 1000)
+		return -ENODATA;
+	return ma * 1000;
+}
 
 static int usb_psy_get_prop(struct power_supply *psy,
 			    enum power_supply_property psp,
@@ -74,12 +82,6 @@ static int usb_psy_get_prop(struct power_supply *psy,
 			val->intval = sample;
 		}
 		break;
-	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		rc = platform_class_buckchg_ops_get_usb_sns_volt(
-			MAIN_BUCK_CHARGER, &sample);
-		if (rc >= 0)
-			val->intval = sample;
-		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		rc = platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER,
 							      &sample);
@@ -93,14 +95,25 @@ static int usb_psy_get_prop(struct power_supply *psy,
 			val->intval = sample;
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_MAX:
-		/* No qualified provider for this advertised property yet. */
-		rc = -ENODATA;
-		break;
+	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
+		/* Live bus readings and the PMIC ICL are not adapter ratings. */
+		return -ENODATA;
 	case POWER_SUPPLY_PROP_TYPE:
-		val->intval = psy->desc->type;
+		val->intval = READ_ONCE(psy->desc->type);
+		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		val->intval = READ_ONCE(info->usb_type);
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
-		rc = -ENODATA;
+		rc = platform_class_buckchg_ops_get_input_curr_lmt(
+			MAIN_BUCK_CHARGER, &sample);
+		if (rc)
+			return -ENODATA;
+		rc = usb_psy_limit_ua(sample);
+		if (rc < 0)
+			return rc;
+		val->intval = rc;
+		rc = 0;
 		break;
 	default:
 		mca_log_err("Get prop %d is not supported in usb\n", psp);
@@ -157,7 +170,12 @@ static int usb_psy_prop_is_writeable(struct power_supply *psy,
 
 static struct power_supply_desc _usb_psy_desc = {
 	.name = "usb",
-	.type = POWER_SUPPLY_TYPE_UNKNOWN,
+	/* Android discovers chargers at boot, before type negotiation. */
+	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) | BIT(POWER_SUPPLY_USB_TYPE_SDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_DCP) | BIT(POWER_SUPPLY_USB_TYPE_CDP) |
+		     BIT(POWER_SUPPLY_USB_TYPE_ACA) | BIT(POWER_SUPPLY_USB_TYPE_C) |
+		     BIT(POWER_SUPPLY_USB_TYPE_PD) | BIT(POWER_SUPPLY_USB_TYPE_PD_PPS),
 	.properties = usb_psy_props,
 	.num_properties = ARRAY_SIZE(usb_psy_props),
 	.get_property = usb_psy_get_prop,
@@ -165,41 +183,51 @@ static struct power_supply_desc _usb_psy_desc = {
 	.property_is_writeable = usb_psy_prop_is_writeable,
 };
 
-void business_charger_update_usb_psy(int real_type, struct usb_psy_info *info)
+static int usb_psy_classify(int real_type, int *usb_type)
 {
 	switch (real_type) {
 	case XM_CHARGER_TYPE_SDP:
-		info->usb_psy_desc->type = POWER_SUPPLY_TYPE_USB;
-		break;
+		*usb_type = POWER_SUPPLY_USB_TYPE_SDP;
+		return POWER_SUPPLY_TYPE_USB;
 	case XM_CHARGER_TYPE_CDP:
-		info->usb_psy_desc->type = POWER_SUPPLY_TYPE_USB_CDP;
-		break;
-	case XM_CHARGER_TYPE_FLOAT:
+		*usb_type = POWER_SUPPLY_USB_TYPE_CDP;
+		return POWER_SUPPLY_TYPE_USB_CDP;
 	case XM_CHARGER_TYPE_DCP:
 	case XM_CHARGER_TYPE_HVDCP2:
 	case XM_CHARGER_TYPE_HVDCP3:
 	case XM_CHARGER_TYPE_HVDCP3_B:
 	case XM_CHARGER_TYPE_HVDCP3P5:
 	case XM_CHARGER_TYPE_OCP:
-		info->usb_psy_desc->type = POWER_SUPPLY_TYPE_USB_DCP;
-		break;
+		*usb_type = POWER_SUPPLY_USB_TYPE_DCP;
+		return POWER_SUPPLY_TYPE_USB_DCP;
 	case XM_CHARGER_TYPE_TYPEC:
+		*usb_type = POWER_SUPPLY_USB_TYPE_C;
+		return POWER_SUPPLY_TYPE_USB_TYPE_C;
 	case XM_CHARGER_TYPE_PD:
-	case XM_CHARGER_TYPE_PPS:
 	case XM_CHARGER_TYPE_PD_VERIFY:
-		info->usb_psy_desc->type = POWER_SUPPLY_TYPE_USB_PD;
-		break;
+		*usb_type = POWER_SUPPLY_USB_TYPE_PD;
+		return POWER_SUPPLY_TYPE_USB_PD;
+	case XM_CHARGER_TYPE_PPS:
+		*usb_type = POWER_SUPPLY_USB_TYPE_PD_PPS;
+		return POWER_SUPPLY_TYPE_USB_PD;
 	case XM_CHARGER_TYPE_ACA:
-		info->usb_psy_desc->type = POWER_SUPPLY_TYPE_USB_ACA;
-		break;
+		*usb_type = POWER_SUPPLY_USB_TYPE_ACA;
+		return POWER_SUPPLY_TYPE_USB_ACA;
 	default:
-		info->usb_psy_desc->type = POWER_SUPPLY_TYPE_UNKNOWN;
-		break;
+		*usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
+		return POWER_SUPPLY_TYPE_USB;
 	}
+}
 
+void business_charger_update_usb_psy(int real_type, struct usb_psy_info *info)
+{
+	struct power_supply *battery;
+	int usb_type, type = usb_psy_classify(real_type, &usb_type);
+
+	WRITE_ONCE(info->usb_type, usb_type);
+	WRITE_ONCE(info->usb_psy_desc->type, type);
 	power_supply_changed(info->usb_psy);
-	struct power_supply *battery = power_supply_get_by_name("battery");
-
+	battery = power_supply_get_by_name("battery");
 	if (battery) {
 		power_supply_changed(battery);
 		power_supply_put(battery);
@@ -219,6 +247,8 @@ static int charger_usb_psy_init(struct usb_psy_info *info)
 	struct power_supply_config usb_cfg = {};
 	int rc = 0;
 
+	_usb_psy_desc.type = POWER_SUPPLY_TYPE_USB;
+	info->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	usb_cfg.drv_data = info;
 	usb_cfg.fwnode = dev_fwnode(info->dev);
 	info->usb_psy =

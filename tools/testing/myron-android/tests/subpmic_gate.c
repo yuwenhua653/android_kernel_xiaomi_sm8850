@@ -53,7 +53,8 @@ static bool mca_adsp_glink_is_up(void) { return link; }
 static int mca_charge_allow_enable(void) { return guard_error; }
 static void mod_delayed_work(void *queue, struct delayed_work *work, int delay)
 {
-	assert(work == &sc.sync_cfg_work && delay == 250);
+	assert(work == &sc.sync_cfg_work);
+	assert(delay == (sc.cfg_retries > 60 ? 5000 : 250));
 	(void)queue;
 	retry_work++;
 }
@@ -210,6 +211,27 @@ int main(void)
 	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
 	assert(step == 4 && sc.cfg_ready && ready_events == 2);
 	assert(sc.otg_cfg.otg_boost_src == 1 && sc.support_cid);
+	/* Late provider checks expire, issue no commands and stay in epoch. */
+	sc.cfg_ready = false;
+	sc.cfg_retries = 60;
+	step = 0;
+	no_cp = true;
+	int before = retry_work, sent = cfg_writes, stop = writes;
+	for (int i = 0; i < 13; i++)
+		qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(!step && !sc.cfg_ready && sc.cfg_retries == 72);
+	assert(retry_work == before + 12 && cfg_writes == sent && writes == stop);
+	sc.cfg_retries = 61;
+	no_cp = false;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(step == 4 && sc.cfg_ready && !sc.cfg_retries && ready_events == 3);
+	sc.cfg_retries = 61;
+	sc.cfg_ready = false;
+	step = 0;
+	fail_prop = ids[0];
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(!sc.cfg_ready && step == 1 && retry_work == before + 12);
+	puts("PASS bounded late CP availability and exhausted configuration budget");
 	puts("PASS OS4.0.6 CP, OTG, CID and EU wire order, widths, failures, range and restart");
 	puts("PASS sub-PMIC: genuine cable state, stop retry across restart, conditional enable and unconditional stop");
 }

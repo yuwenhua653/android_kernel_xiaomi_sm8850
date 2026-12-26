@@ -1045,17 +1045,31 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 	u32 otg_boost_src;
 	u8 support_cid, eu_model;
 	bool cp_present = false;
-	bool notify_ready = false;
+	bool notify_ready = false, committed = false;
 	int rc;
 
 	if (!qcom_subpmic_session_valid(sc, epoch))
 		return;
+	/* A late CP provider can miss the initial 60 x 250 ms window.
+	 * During the extra wait only ask whether it has bound. Never
+	 * replenish a failed stop/configuration transaction budget.
+	 */
+	if (READ_ONCE(sc->cfg_retries) >= 60 &&
+	    !READ_ONCE(sc->pmic_stop_pending)) {
+		rc = platform_class_cp_get_present(CP_ROLE_MASTER, &cp_present);
+		if (rc || !cp_present)
+			goto wait_for_cp;
+		if (!qcom_subpmic_session_valid(sc, epoch))
+			return;
+	}
 	rc = qcom_subpmic_retry_stop(sc, epoch);
 	if (rc || !qcom_subpmic_session_valid(sc, epoch))
 		goto retry;
-	rc = platform_class_cp_get_present(0, &cp_present);
-	if (rc || !cp_present || !qcom_subpmic_session_valid(sc, epoch))
-		goto retry;
+	rc = platform_class_cp_get_present(CP_ROLE_MASTER, &cp_present);
+	if (rc || !cp_present)
+		goto wait_for_cp;
+	if (!qcom_subpmic_session_valid(sc, epoch))
+		return;
 	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_CP_STATE, &cp_present,
 				       sizeof(cp_present));
 	if (rc || !qcom_subpmic_session_valid(sc, epoch))
@@ -1085,19 +1099,40 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 		notify_ready = !sc->cfg_ready && sc->init_ok;
 		sc->cfg_ready = true;
 		sc->cfg_retries = 0;
+		committed = true;
 	}
 	mutex_unlock(&sc->state_lock);
 	mutex_unlock(&sc->control_lock);
+	if (!committed)
+		goto retry;
 	if (notify_ready && qcom_subpmic_session_valid(sc, epoch))
 		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
 				       MCA_EVENT_PMIC_INIT_DONE, NULL);
 	return;
 
+wait_for_cp:
+	mutex_lock(&sc->state_lock);
+	if (qcom_subpmic_session_valid(sc, epoch) && sc->cfg_retries >= 60) {
+		sc->cfg_ready = false;
+		if (sc->cfg_retries < 72) {
+			sc->cfg_retries++;
+			queue_delayed_work(sc->workqueue, &sc->sync_cfg_work,
+					   msecs_to_jiffies(5000));
+		}
+		mutex_unlock(&sc->state_lock);
+		return;
+	}
+	mutex_unlock(&sc->state_lock);
 retry:
 	mutex_lock(&sc->state_lock);
-	sc->cfg_ready = false;
-	if (qcom_subpmic_session_valid(sc, epoch) && sc->cfg_retries++ < 0x3c)
-		queue_delayed_work(sc->workqueue, &sc->sync_cfg_work, msecs_to_jiffies(250));
+	if (qcom_subpmic_session_valid(sc, epoch)) {
+		sc->cfg_ready = false;
+		if (sc->cfg_retries < 60) {
+			sc->cfg_retries++;
+			queue_delayed_work(sc->workqueue, &sc->sync_cfg_work,
+					   msecs_to_jiffies(250));
+		}
+	}
 	mutex_unlock(&sc->state_lock);
 }
 

@@ -109,6 +109,8 @@ struct mr_supply_cache {
 	int voltage_uv;
 	int current_ua;
 	int status;
+	int usb_type;
+	int input_limit_ua;
 };
 
 enum mr_extra_state {
@@ -217,6 +219,25 @@ static bool mr_supply_fresh(struct mr_device *m, u64 now)
 		now >= m->supply.expires_ms - MR_FRESH_MS;
 }
 
+/* Only 0x0b of USB_REAL_TYPE is confirmed by the OS4.0.6 PD provider.
+ * This observation cannot distinguish fixed PD from a negotiated PPS PDO.
+ */
+static int mr_usb_type(u32 online, u32 raw)
+{
+	return online && raw == 0x0b ? POWER_SUPPLY_USB_TYPE_PD :
+				      POWER_SUPPLY_USB_TYPE_UNKNOWN;
+}
+
+/* The ADSP input limit is in mA. It is neither the measured bus current
+ * nor an adapter capability, and a sentinel must never wrap into a limit.
+ */
+static int mr_input_limit(u32 online, u32 ma)
+{
+	if (!online || ma > MR_MAX_BUS_UA / 1000U)
+		return -ENODATA;
+	return ma * 1000U;
+}
+
 static int mr_supply_get(struct power_supply *psy,
 			enum power_supply_property property,
 			union power_supply_propval *value)
@@ -248,6 +269,15 @@ static int mr_supply_get(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		value->intval = m->supply.current_ua;
 		break;
+	case POWER_SUPPLY_PROP_USB_TYPE:
+		value->intval = m->supply.usb_type;
+		break;
+	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (m->supply.input_limit_ua < 0)
+			ret = -ENODATA;
+		else
+			value->intval = m->supply.input_limit_ua;
+		break;
 	case POWER_SUPPLY_PROP_STATUS:
 		value->intval = m->supply.status;
 		break;
@@ -265,10 +295,13 @@ static const enum power_supply_property mr_supply_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_STATUS,
 	POWER_SUPPLY_PROP_MODEL_NAME,
+	POWER_SUPPLY_PROP_USB_TYPE,
+	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
 static const struct power_supply_desc mr_supply_desc = {
 	.name = "usb",
 	.type = POWER_SUPPLY_TYPE_USB,
+	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN) | BIT(POWER_SUPPLY_USB_TYPE_PD),
 	.properties = mr_supply_properties,
 	.num_properties = ARRAY_SIZE(mr_supply_properties),
 	.get_property = mr_supply_get,
@@ -383,6 +416,8 @@ static bool mr_keep_supply(struct mr_device *m, const struct mr_cache *cache,
 		    (i == 1 && (s->raw > MR_MAX_BUS_UV || s->raw > INT_MAX ||
 				(m->supply.online && s->raw < 1000000U))) ||
 		    (i == 2 && (s->raw > MR_MAX_BUS_UA || s->raw > INT_MAX)) ||
+		    (i == 3 && mr_usb_type(m->supply.online, s->raw) != m->supply.usb_type) ||
+		    (i == 5 && mr_input_limit(m->supply.online, s->raw) != m->supply.input_limit_ua) ||
 		    (i == 4 && (mr_status(m->supply.online, s->raw) ==
 				POWER_SUPPLY_STATUS_UNKNOWN ||
 				mr_status(m->supply.online, s->raw) != m->supply.status)))
@@ -438,9 +473,13 @@ static void mr_publish(struct mr_device *m, const struct mr_cache *cache,
 	next.voltage_uv = voltage;
 	next.current_ua = bus_current_ua;
 	next.status = mr_status(online, status);
+	next.usb_type = mr_usb_type(online, cache->samples[3].raw);
+	next.input_limit_ua = mr_input_limit(online, cache->samples[5].raw);
 	if (!m->supply.valid || next.online != m->supply.online ||
 	    next.voltage_uv != m->supply.voltage_uv ||
 	    next.current_ua != m->supply.current_ua ||
+	    next.usb_type != m->supply.usb_type ||
+	    next.input_limit_ua != m->supply.input_limit_ua ||
 	    next.status != m->supply.status)
 		m->notify_pending = true;
 	m->supply = next;

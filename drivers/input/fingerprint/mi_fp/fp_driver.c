@@ -1,5 +1,6 @@
 #include "fp_driver.h"
 #include <linux/string.h>
+#include <linux/cleanup.h>
 #define WAKELOCK_HOLD_TIME 2000	/* in ms */
 #define FP_UNLOCK_REJECTION_TIMEOUT (WAKELOCK_HOLD_TIME - 500) /*ms*/
 /*device name after register in charater*/
@@ -39,8 +40,13 @@ static void fp_spi_clk_disable(struct spi_device *spi)
 /*************************************************************/
 static LIST_HEAD(device_list);
 static DEFINE_MUTEX(device_list_lock);
+static DEFINE_MUTEX(fp_irq_lock);
+static struct file *fp_irq_owner;
 struct work_struct fp_display_work;
 static struct fp_device fp;
+/* A node's add uevent may reach the HAL before the last probe step. */
+static DECLARE_WAIT_QUEUE_HEAD(fp_probe_wait);
+static bool fp_publishing;
 
 #ifndef XIAOMI_DRM_INTERFACE_WA
 
@@ -132,7 +138,7 @@ static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_t
 		switch (notification->notif_type) {
 			case DRM_PANEL_EVENT_UNBLANK:
 				pr_debug("%s:DRM_PANEL_EVENT_UNBLANK\n", __func__);
-				if (fp_dev->device_available == 1) {
+				if (READ_ONCE(fp_dev->device_available) == 1) {
 					fp_dev->fb_black = 0;
 					if (fp_dev->fp_netlink_enabled)
 						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_ON);
@@ -140,7 +146,7 @@ static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_t
 				break;
 			case DRM_PANEL_EVENT_BLANK:
 				pr_debug("%s:DRM_PANEL_EVENT_BLANK\n", __func__);
-				if (fp_dev->device_available == 1) {
+				if (READ_ONCE(fp_dev->device_available) == 1) {
 					fp_dev->fb_black = 1;
 					fp_dev->wait_finger_down = true;
 					if (fp_dev->fp_netlink_enabled)
@@ -523,6 +529,50 @@ static int fp_copy_vendor_info(char __user *out, const char *vendor)
 	return copy_to_user(out, info, sizeof(info)) ? -EFAULT : 0;
 }
 
+/* Serialize the physical sensor IRQ independently of the optional IPC
+ * channel. request_threaded_irq() starts it enabled on every new open.
+ */
+static int fp_irq_control(struct fp_device *d, unsigned int cmd, struct file *file)
+{
+	int ret;
+
+	guard(mutex)(&fp_irq_lock);
+	if (cmd == FP_IOC_RELEASE_RESOURCE) {
+		if (!d->irq_request || (file && fp_irq_owner != file))
+			return 0;
+		fp_disable_irq(d);
+		free_irq(d->irq_num, d);
+		d->irq_request = false;
+		d->irq_enabled = 0;
+		fp_irq_owner = NULL;
+		return 0;
+	}
+	if (!READ_ONCE(d->ready))
+		return -ENODEV;
+	if (cmd == FP_IOC_REQUEST_RESOURCE) {
+		if (d->irq_request)
+			return fp_irq_owner == file ? 0 : -EBUSY;
+		ret = gpio_direction_input(d->irq_gpio);
+		if (ret)
+			return ret;
+		ret = request_threaded_irq(d->irq_num, NULL, fp_irq,
+				IRQF_TRIGGER_RISING | IRQF_ONESHOT, "xiaomi_fp_irq", d);
+		if (ret)
+			return ret;
+		fp_irq_owner = file;
+		d->irq_request = true;
+		d->irq_enabled = 1;
+		return 0;
+	}
+	if (!d->irq_request)
+		return 0;
+	if (cmd == FP_IOC_ENABLE_IRQ)
+		fp_enable_irq(d);
+	else
+		fp_disable_irq(d);
+	return 0;
+}
+
 static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct fp_device *fp_dev = &fp;
@@ -555,36 +605,34 @@ static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 				retval = -EFAULT;
 				break;
 			}
-			if(fp_dev->fp_netlink_enabled == 0) {
-				retval = fp_netlink_init(fp_dev);
-				if(retval != 0) {
-					break;
-				}
-			}
+			retval = fp_netlink_init(fp_dev);
+			if (retval)
+				break;
 			if(copy_to_user((void __user *)arg, (void *)&netlink_route, sizeof(u8))) {
 				retval = -EFAULT;
 				break;
 			}
 			fp_dev->fp_netlink_enabled = 1;
+			if (iminor(file_inode(filp)) == MINOR_NUM_MIFP)
+				WRITE_ONCE(fp_dev->device_available, 1);
 			break;
 
 		case FP_IOC_EXIT:
 			pr_debug( "FP_IOC_EXIT ======\n" );
-			fp_disable_irq(fp_dev);
-			if(fp_dev->fp_netlink_enabled)
-				fp_netlink_destroy(fp_dev);
+			fp_irq_control(fp_dev, FP_IOC_DISABLE_IRQ, filp);
+			WRITE_ONCE(fp_dev->device_available, 0);
+			fp_netlink_destroy(fp_dev);
 			fp_dev->fp_netlink_enabled = 0;
-			fp_dev->device_available = 0;
 			break;
 
 		case FP_IOC_ENABLE_IRQ:
-			pr_debug( "FP_IOC_ENABLE_IRQ ======\n" );
-			fp_enable_irq(fp_dev);
-			break;
-
 		case FP_IOC_DISABLE_IRQ:
-			pr_debug( "FP_IOC_DISABLE_IRQ ======\n" );
-			fp_disable_irq(fp_dev);
+		case FP_IOC_REQUEST_RESOURCE:
+		case FP_IOC_RELEASE_RESOURCE:
+			retval = fp_irq_control(fp_dev, cmd, filp);
+			if (retval)
+				pr_err_ratelimited("myron-fp IRQ command %u failed: %d\n",
+						   cmd, retval);
 			break;
 
 		case FP_IOC_DEV_INFO:
@@ -751,42 +799,6 @@ static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 			pr_debug( " operation 0x%x\n" , info.operation);
 			break;
 
-		case FP_IOC_REQUEST_RESOURCE:
-			pr_debug( "FP_IOC_REQUEST_RESOURCE ======\n" );
-			if (!fp_dev->irq_request) {
-				gpio_direction_input(fp_dev->irq_gpio);
-
-				int ret = request_threaded_irq(fp_dev->irq_num, NULL, fp_irq,
-							IRQF_TRIGGER_RISING |
-							IRQF_ONESHOT, "xiaomi_fp_irq",
-							fp_dev);
-				pr_err("INTR1 %d trigger is rising\n", fp_dev->irq_num);
-
-				if (!ret) {
-					pr_debug( "irq thread request success!\n");
-					fp_dev->irq_request = true;
-					//fp_disable_irq(fp_dev);
-				} else {
-					retval = -EFAULT;
-					pr_err("irq thread request failed, status = %d\n", ret);
-				}
-			} else {
-				retval = -EFAULT;
-				pr_err("irq thread already request\n");
-			}
-			break;
-
-		case FP_IOC_RELEASE_RESOURCE:
-			pr_debug( "FP_IOC_RELEASE_RESOURCE ======\n" );
-			if (fp_dev->irq_request && fp_dev->irq_num) {
-				fp_disable_irq(fp_dev);
-				free_irq(fp_dev->irq_num, fp_dev);
-				fp_dev->irq_request = false;
-			} else {
-				retval = -EFAULT;
-				pr_err("irq free failed, irq_num = %d\n", fp_dev->irq_num);
-			}
-			break;
 
 #ifdef FP_ULTRA_QCOM
 		case FP_IOC_REQUEST_IPC:
@@ -902,6 +914,19 @@ static long fp_compat_ioctl(struct file *filp, unsigned int cmd,
 /* -------------------------------------------------------------------- */
 /* device function							*/
 /* -------------------------------------------------------------------- */
+static int fp_wait_for_probe(void)
+{
+	long ret;
+
+	if (smp_load_acquire(&fp.ready))
+		return 0;
+	ret = wait_event_interruptible_timeout(fp_probe_wait,
+			!smp_load_acquire(&fp_publishing), msecs_to_jiffies(1000));
+	if (ret < 0)
+		return ret;
+	return smp_load_acquire(&fp.ready) ? 0 : -ENODEV;
+}
+
 static int fp_open(struct inode *inode, struct file *filp)
 {
 	struct fp_device *fp_dev = NULL;
@@ -915,8 +940,12 @@ static int fp_open(struct inode *inode, struct file *filp)
 		return -EINVAL;
 	}
 	minor_no = iminor(inode);
-	if (!READ_ONCE(fp.ready))
-		return -ENODEV;
+	if (!smp_load_acquire(&fp.ready)) {
+		int ret = fp_wait_for_probe();
+
+		if (ret)
+			return ret;
+	}
 
 	if (minor_no == MINOR_NUM_MIFP) {
 		mutex_lock(&device_list_lock);
@@ -995,11 +1024,7 @@ static int fp_release(struct inode *inode, struct file *filp)
 
 	if (minor_no == MINOR_NUM_MIFP) {
 		pr_debug("Found MIFP\n" );
-		if (fp_dev->irq_request && fp_dev->irq_num) {
-			fp_disable_irq(fp_dev);
-			free_irq(fp_dev->irq_num, fp_dev);
-			fp_dev->irq_request = false;
-		}
+		fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, filp);
 #ifndef XIAOMI_DRM_INTERFACE_WA
 	if (fp_dev->screen_state_wq) {
 		cancel_delayed_work_sync(&fp_dev->screen_state_dw);
@@ -1079,7 +1104,10 @@ static ssize_t fp_read(struct file *filp, char __user *ubuf,
 	}
 	if (copy_to_user(ubuf, &fw_event.ev, sizeof(fw_event.ev)))
 		return -EFAULT;
-	return sizeof(fw_event.ev);
+	/* Myron vendor IPC ABI returns the number of uncopied bytes on
+	 * success (zero). Keep real copy failures and short reads as errors.
+	 */
+	return 0;
 }
 
 static __poll_t fp_poll(struct file *filp,
@@ -1230,7 +1258,7 @@ static void fp_free_input_device(void)
 	struct fp_device *fp_dev = &fp;
 
 	if (fp_dev->input != NULL) {
-		input_free_device(fp_dev->input);
+		input_unregister_device(fp_dev->input);
 		fp_dev->input = NULL;
 	}
 }
@@ -1252,7 +1280,7 @@ static int fp_probe(struct platform_device *driver_device)
 
 	/* setup fp configurations. */
 	fp_dev->irq_gpio = -EINVAL;
-	fp_dev->irq_enabled = 1;
+	fp_dev->irq_enabled = 0;
 	fp_dev->device_available = 0;
 	fp_dev->fb_black = 0;
 	fp_dev->wait_finger_down = false;
@@ -1271,11 +1299,17 @@ static int fp_probe(struct platform_device *driver_device)
 	if (status) {
 		goto err_dts;
 	}
-#ifdef CONFIG_FP_MTK_PLATFORM
-	if (!IS_ERR(fp_dev->pins_int_default)) {
-		pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_int_default);
+	/* The Myron DT names this state irq_default, not default. */
+	if (!IS_ERR_OR_NULL(fp_dev->pins_int_default)) {
+		status = pinctrl_select_state(fp_dev->pinctrl, fp_dev->pins_int_default);
+		if (status)
+			goto err_dts;
+	} else if (of_property_match_string(driver_device->dev.of_node,
+					    "pinctrl-names", "irq_default") >= 0) {
+		status = PTR_ERR_OR_ZERO(fp_dev->pins_int_default) ?: -EINVAL;
+		goto err_dts;
 	}
-
+#ifdef CONFIG_FP_MTK_PLATFORM
 	if (IS_ERR(fp_dev->pins_spiio_spi_mode)) {
 		ret = PTR_ERR(fp_dev->pins_spiio_spi_mode);
 		pr_debug("%s fingerprint pinctrl spiio_spi_mode NULL\n",__func__);
@@ -1307,6 +1341,7 @@ static int fp_probe(struct platform_device *driver_device)
 		goto err_cdev;
 	}
 
+	WRITE_ONCE(fp_publishing, true);
 	/* mifp_vendor cdev init and add */
 	cdev_init(&fp_dev->fpid_cdev, &fp_fops);
 	fp_dev->fpid_cdev.owner = THIS_MODULE;
@@ -1395,7 +1430,9 @@ static int fp_probe(struct platform_device *driver_device)
 	if (status)
 		goto err_evdev;
 #endif
-	WRITE_ONCE(fp_dev->ready, true);
+	smp_store_release(&fp_dev->ready, true);
+	smp_store_release(&fp_publishing, false);
+	wake_up_all(&fp_probe_wait);
 	dev_info(&driver_device->dev, "myron-fp ready netlink=%u intr2=%u\n",
 		 fp_dev->fp_netlink_num, fp_dev->intr2_side_config);
 	FUNC_EXIT();
@@ -1448,6 +1485,8 @@ err_class:
 #endif
 
 err_dts:
+	smp_store_release(&fp_publishing, false);
+	wake_up_all(&fp_probe_wait);
 	fp_dev->driver_device = NULL;
 	fp_dev->device_available = 0;
 	FUNC_EXIT();
@@ -1463,6 +1502,7 @@ static void fp_remove(struct platform_device *driver_device)
 	struct fp_device *fp_dev = &fp;
 	FUNC_ENTRY();
 	WRITE_ONCE(fp_dev->ready, false);
+	fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, NULL);
 #ifdef FP_ULTRA_QCOM
 	xiaomifp_evdev_remove();
 	free_ipc_irq(fp_dev);
@@ -1471,13 +1511,7 @@ static void fp_remove(struct platform_device *driver_device)
 	/* unregister fp wakeup source */
 	wakeup_source_unregister(fp_dev->wakesrc);
 	fp_dev->wakesrc = NULL;
-	/* make sure ops on existing fds can abort cleanly */
-	if (fp_dev->irq_request) {
-		free_irq(fp_dev->irq_num, fp_dev);
-		fp_dev->irq_request = false;
-		fp_dev->irq_enabled = 0;
-		fp_dev->irq_num = 0;
-	}
+
 	fp_dev->device_available = 0;
 
 #ifndef XIAOMI_DRM_INTERFACE_WA

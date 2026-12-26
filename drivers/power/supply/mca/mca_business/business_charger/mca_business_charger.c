@@ -73,12 +73,18 @@ static void business_charger_report_wired_quick_charge_type(
 
 static void update_usb_pd_type(struct business_charger *charger)
 {
-	static int last_type;
+	int last_type = charger->real_type;
 	int cur_type;
+	unsigned int bc12 = 0, pd = 0;
 
-	protocol_class_get_adapter_type(ADAPTER_PROTOCOL_BC12,
-					&charger->bc12_type);
-	protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &charger->pd_type);
+	if (charger->bc12_active) {
+		if (protocol_class_get_adapter_type(ADAPTER_PROTOCOL_BC12, &bc12))
+			bc12 = 0;
+		if (protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &pd))
+			pd = 0;
+	}
+	charger->bc12_type = bc12;
+	charger->pd_type = pd;
 	mca_log_info("last_bc12_type = %d, bc12_type = %d, pd_type = %d\n",
 		     last_type, charger->bc12_type, charger->pd_type);
 	if (!charger->bc12_active) {
@@ -93,13 +99,15 @@ static void update_usb_pd_type(struct business_charger *charger)
 	if (last_type != cur_type) {
 		mca_log_err("real_type changed: %d => %d\n", last_type,
 			    cur_type);
+		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
+		WRITE_ONCE(charger->wired_power_max, 0);
+		WRITE_ONCE(charger->wired_qucik_charge_type, ADP_ICON_TYPE_NORMAL);
 		charger->real_type = cur_type;
 		business_charger_update_usb_psy(charger->real_type,
 						charger->usb_psy_info);
 		if (charger->real_type == XM_CHARGER_TYPE_FLOAT)
 			mca_charge_mievent_report(
 				CHARGE_DFX_NOT_STANDARD_ADAPTER, NULL, 0);
-		last_type = cur_type;
 	}
 }
 
@@ -256,6 +264,12 @@ static int business_charger_notifier_chg_sts_cb(struct notifier_block *nb,
 
 	mca_log_info("event %lu\n", event);
 	switch (event) {
+	case MCA_EVENT_CP_REVERT_CHANGE:
+		/* 0x2e on CHARGE_STATUS is GLink down with no payload.
+		 * Only HW_INFO carries a CP mode integer under this ID.
+		 * Keep the remaining GLink subscribers in the chain.
+		 */
+		return NOTIFY_DONE;
 	case MCA_EVENT_SOC_LIMIT:
 	case MCA_EVENT_BATTERY_DTPT:
 	case MCA_EVENT_CSD_SEND_PULSE:
@@ -430,21 +444,43 @@ static void business_charger_report_wired_quick_charge_type(
 {
 	char event[MCA_EVENT_NOTIFY_SIZE] = { 0 };
 	struct mca_event_notify_data event_data;
-	int len;
+	int len, health = POWER_SUPPLY_HEALTH_UNKNOWN;
 
-	charger->wired_qucik_charge_type = icon_type;
-
-	if (charger->abnormal_info.asuint32) {
+	/* Use the native battery driver's provider. There is no persistent
+	 * battery reference in usb_psy_info. Failed reads cannot clear faults.
+	 */
+	if (strategy_class_fg_get_health(&health) || health != POWER_SUPPLY_HEALTH_GOOD ||
+	    charger->abnormal_info.asuint32 || !charger->bc12_active) {
 		icon_type = ADP_ICON_TYPE_NORMAL;
 		mca_log_info("force normal icon 0x%x",
 			     charger->abnormal_info.asuint32);
 	}
 
+	WRITE_ONCE(charger->wired_qucik_charge_type, icon_type);
 	len = snprintf(event, MCA_EVENT_NOTIFY_SIZE,
 		       "POWER_SUPPLY_QUICK_CHARGE_TYPE=%d", icon_type);
 	event_data.event = event;
 	event_data.event_len = len;
 	mca_event_report_uevent(&event_data);
+}
+
+static int business_charger_pps_icon(struct business_charger *charger)
+{
+	unsigned int power = 0;
+
+	if (protocol_class_get_adapter_max_power(ADAPTER_PROTOCOL_PPS, &power) ||
+	    !power || power > INT_MAX) {
+		WRITE_ONCE(charger->wired_power_max, 0);
+		return ADP_ICON_TYPE_NORMAL;
+	}
+	WRITE_ONCE(charger->wired_power_max, power);
+	if (power >= QUICK_CHG_TYPE_SUPER_CHG_POWER)
+		return ADP_ICON_TYPE_SUPER;
+	if (power >= QUICK_CHG_TYPE_TURBO_CHG_POWER)
+		return ADP_ICON_TYPE_TURBO;
+	if (power >= QUICK_CHG_TYPE_FLASH_CHG_POWER)
+		return ADP_ICON_TYPE_FLASH;
+	return ADP_ICON_TYPE_FAST;
 }
 
 static void
@@ -453,51 +489,21 @@ business_charger_report_quick_charge_type_work(struct work_struct *work)
 	struct business_charger *charger =
 		container_of(work, struct business_charger,
 			     report_quick_charge_type_work.work);
-	int power_max;
 	int icon_type;
 
-	if (charger->real_type != XM_CHARGER_TYPE_PPS)
+	if (!charger->bc12_active || charger->real_type != XM_CHARGER_TYPE_PPS)
 		return;
-
-	protocol_class_get_adapter_max_power(ADAPTER_PROTOCOL_PPS,
-					     (unsigned int *)(&power_max));
-	charger->wired_power_max = power_max;
-	if (power_max >= QUICK_CHG_TYPE_SUPER_CHG_POWER)
-		icon_type = ADP_ICON_TYPE_SUPER;
-	else if (power_max >= QUICK_CHG_TYPE_TURBO_CHG_POWER)
-		icon_type = ADP_ICON_TYPE_TURBO;
-	else if (power_max >= QUICK_CHG_TYPE_FLASH_CHG_POWER)
-		icon_type = ADP_ICON_TYPE_FLASH;
-	else
-		icon_type = ADP_ICON_TYPE_FAST;
-
-	mca_log_info("power_max: %d, icon_type: %d\n", power_max, icon_type);
+	icon_type = business_charger_pps_icon(charger);
 	business_charger_report_wired_quick_charge_type(charger, icon_type);
 }
 
 static void business_charger_update_wired_quick_charge_type(
 	struct business_charger *charger)
 {
-	union power_supply_propval pval = {
-		0,
-	};
-	int icon_type = 0;
+	int icon_type = ADP_ICON_TYPE_NORMAL;
 
 	if (!charger->bc12_active)
 		return;
-
-	if (charger->usb_psy_info != NULL &&
-	    charger->usb_psy_info->batt_psy != NULL)
-		power_supply_get_property(charger->usb_psy_info->batt_psy,
-					  POWER_SUPPLY_PROP_HEALTH, &pval);
-	if (pval.intval == POWER_SUPPLY_HEALTH_COLD)
-		charger->abnormal_info.batt_cold = 1;
-	else if (pval.intval == POWER_SUPPLY_HEALTH_OVERHEAT)
-		charger->abnormal_info.batt_overhot = 1;
-	else {
-		charger->abnormal_info.batt_cold = 0;
-		charger->abnormal_info.batt_overhot = 0;
-	}
 
 	switch (charger->real_type) {
 	case XM_CHARGER_TYPE_SDP:
@@ -520,10 +526,7 @@ static void business_charger_update_wired_quick_charge_type(
 		break;
 	case XM_CHARGER_TYPE_PPS:
 	case XM_CHARGER_TYPE_PD_VERIFY:
-		icon_type = ADP_ICON_TYPE_FAST;
-		protocol_class_get_adapter_max_power(
-			ADAPTER_PROTOCOL_PPS,
-			(unsigned int *)&charger->wired_power_max);
+		icon_type = business_charger_pps_icon(charger);
 		break;
 	default:
 		break;
@@ -545,8 +548,7 @@ business_charger_process_type_change(struct business_charger *charger,
 				  charger->real_type);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_THERMAL, event,
 				  charger->real_type);
-	if (charger->real_type != XM_CHARGER_TYPE_PPS)
-		business_charger_update_wired_quick_charge_type(charger);
+	business_charger_update_wired_quick_charge_type(charger);
 }
 
 static void business_charger_process_wireless_online_change(
@@ -654,7 +656,7 @@ static void
 business_charger_process_online_change(struct business_charger *charger,
 				       unsigned int event)
 {
-	static int active_flag;
+	int active_flag = 0, rc;
 	struct mca_event_notify_data n_data = { 0 };
 	union power_supply_propval pval = {
 		0,
@@ -663,18 +665,26 @@ business_charger_process_online_change(struct business_charger *charger,
 	power_supply_get_property(charger->wls_psy_info->wireless_psy,
 				  POWER_SUPPLY_PROP_ONLINE, &pval);
 
-	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
-					   STRATEGY_STATUS_TYPE_ONLINE,
-					   &charger->bc12_active);
-	mca_log_info("online %d\n", charger->bc12_active);
-
-	active_flag = charger->bc12_active;
+	rc = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+					  STRATEGY_STATUS_TYPE_ONLINE, &active_flag);
+	if (rc || (active_flag != 0 && active_flag != 1)) {
+		/* Never reuse a stale positive read to start a strategy.
+		 * A transport fault still has to deliver a pending stop.
+		 */
+		if (event != MCA_EVENT_USB_DISCONNECT && !charger->bc12_active)
+			return;
+		active_flag = 0;
+	}
+	if (!active_flag)
+		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
+	charger->bc12_active = active_flag;
+	mca_log_info("online %d\n", active_flag);
 	if (!active_flag) {
+		charger->recheck_after_fault = false;
 		charger->pd_type = 0;
-		charger->real_type = 0;
 		charger->dam_test_flag = 0;
-		charger->wired_qucik_charge_type = 0;
-		charger->wired_power_max = 0;
+		WRITE_ONCE(charger->wired_qucik_charge_type, ADP_ICON_TYPE_NORMAL);
+		WRITE_ONCE(charger->wired_power_max, 0);
 		event = MCA_EVENT_USB_DISCONNECT;
 		__pm_relax(charger->online_wake_lock);
 		mca_charge_mievent_set_state(MIEVENT_STATE_PLUG, 0);
@@ -685,6 +695,8 @@ business_charger_process_online_change(struct business_charger *charger,
 		__pm_stay_awake(charger->online_wake_lock);
 	}
 	(void)update_usb_pd_type(charger);
+	/* An online transition still matters when the type remains unknown. */
+	business_usb_psy_event_process(charger->usb_psy_info);
 	business_charger_process_usb_sns_func(charger, event, &active_flag);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE, event,
 				  active_flag);
@@ -701,6 +713,7 @@ business_charger_process_online_change(struct business_charger *charger,
 		mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					  MCA_EVENT_CHARGE_TYPE_CHANGE,
 					  charger->real_type);
+		business_charger_update_wired_quick_charge_type(charger);
 	} else if (!pval.intval) {
 		n_data.event = "POWER_SUPPLY_QUICK_CHARGE_TYPE=0";
 		n_data.event_len =
@@ -956,7 +969,11 @@ static void
 business_charger_process_quick_revchg(struct business_charger *charger,
 				      unsigned int event, void *data)
 {
-	int auth_pos = *((int *)data);
+	int auth_pos;
+
+	if (!data)
+		return;
+	auth_pos = *(int *)data;
 
 	mca_log_info("handle quick revchg changed: %#x\n", auth_pos);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE, event,
@@ -1133,6 +1150,7 @@ business_charger_process_antiburn_change(struct business_charger *charger,
 					 unsigned int event)
 {
 	int antiburn = connector_antiburn_is_triggered();
+	int online = 0;
 
 	mca_log_info("antiburn: %d\n", antiburn);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_CHARGE, event,
@@ -1141,6 +1159,23 @@ business_charger_process_antiburn_change(struct business_charger *charger,
 				  antiburn);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_REV_WIRELESS, event,
 				  antiburn);
+	/* Stop clears buck's local cable and PDO state. Re-discover it only
+	 * after a real fault transition, a ready PMIC and a fresh online
+	 * sample. Use the regular connection path and all its protection gates.
+	 */
+	if (antiburn) {
+		charger->recheck_after_fault = charger->bc12_active;
+		return;
+	}
+	if (!charger->recheck_after_fault || !charger->bc12_active)
+		return;
+	if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1 ||
+	    mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+					 STRATEGY_STATUS_TYPE_ONLINE, &online) ||
+	    online != 1 || connector_antiburn_is_triggered())
+		return;
+	charger->recheck_after_fault = false;
+	business_charger_process_online_change(charger, MCA_EVENT_USB_CONNECT);
 }
 
 static void business_charger_mievent_report_cp_vbat_ovp(void)
@@ -1537,8 +1572,11 @@ static int business_charger_get_power_max(struct business_charger *charger,
 		0,
 	};
 
+	if (!charger || !pdata)
+		return -EINVAL;
+	*pdata = 0;
 	if (charger->bc12_active) {
-		*pdata = charger->wired_power_max;
+		*pdata = READ_ONCE(charger->wired_power_max);
 		return 0;
 	}
 
@@ -1557,8 +1595,11 @@ business_charger_get_quick_charge_type(struct business_charger *charger,
 {
 	int online = 0;
 
+	if (!charger || !pdata)
+		return -EINVAL;
+	*pdata = 0;
 	if (charger->bc12_active) {
-		*pdata = charger->wired_qucik_charge_type;
+		*pdata = READ_ONCE(charger->wired_qucik_charge_type);
 		return 0;
 	}
 
@@ -1726,7 +1767,7 @@ static ssize_t bussiness_charger_sysfs_show(struct device *dev,
 	struct business_charger *charger =
 		(struct business_charger *)dev_get_drvdata(dev);
 	ssize_t count = 0;
-	int value;
+	int value = 0;
 
 	attr_info = mca_sysfs_lookup_attr(attr->attr.name,
 					  bussiness_charger_sysfs_field_tbl,

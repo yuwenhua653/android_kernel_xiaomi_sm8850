@@ -68,6 +68,72 @@ static const enum power_supply_property bq_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_COUNTER, POWER_SUPPLY_PROP_CHARGE_FULL,
 };
 
+/*
+ * Read only the cache of our companion MCA driver. Its STATUS already
+ * distinguishes a confirmed unplug from a paused charger. No GLink I/O,
+ * retained PSY reference, or gauge lock across a supplier callback.
+ * mr_remove() drains readers under the same device lock.
+ */
+static int bq_read_supplier(struct power_supply *psy, void *data)
+{
+	union power_supply_propval v;
+	int *state = data;
+
+	if (strcmp(dev_name(&psy->dev), "usb"))
+		return 0;
+	if (!device_trylock(&psy->dev))
+		return 1;
+	if (READ_ONCE(psy->removing) || !READ_ONCE(psy->initialized) ||
+	    !psy->dev.parent ||
+	    !of_device_is_compatible(psy->dev.parent->of_node, "mca,business_charger") ||
+	    power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_MODEL_NAME, &v) ||
+	    !v.strval || strcmp(v.strval, "myron-mca-readonly"))
+		goto out;
+
+	*state = POWER_SUPPLY_STATUS_UNKNOWN;
+	if (power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_STATUS, &v))
+		goto out;
+	if (v.intval != POWER_SUPPLY_STATUS_UNKNOWN)
+		*state = v.intval;
+	else if (!power_supply_get_property_direct(psy, POWER_SUPPLY_PROP_ONLINE, &v) &&
+		 v.intval == 1)
+		*state = -EAGAIN; /* valid input, firmware phase unknown */
+out:
+	device_unlock(&psy->dev);
+	return 1;
+}
+
+static int bq_battery_status(const struct bq_sample *s)
+{
+	int state = -ENODEV;
+
+	power_supply_for_each_psy(&state, bq_read_supplier);
+	switch (state) {
+	case POWER_SUPPLY_STATUS_FULL:
+		if (s->soc == 100)
+			return POWER_SUPPLY_STATUS_FULL;
+		fallthrough;
+	case POWER_SUPPLY_STATUS_NOT_CHARGING:
+		/* A change of phase can precede the next gauge sample. */
+		return s->ua > 0 ? POWER_SUPPLY_STATUS_UNKNOWN :
+				   POWER_SUPPLY_STATUS_NOT_CHARGING;
+	case POWER_SUPPLY_STATUS_CHARGING:
+	case -EAGAIN:
+		return s->ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
+				   POWER_SUPPLY_STATUS_NOT_CHARGING;
+	case POWER_SUPPLY_STATUS_DISCHARGING:
+		return s->ua < 0 ? POWER_SUPPLY_STATUS_DISCHARGING :
+				   POWER_SUPPLY_STATUS_UNKNOWN;
+	case -ENODEV:
+		/* Gauge-only configurations retain the independent estimate. */
+		return s->ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
+		       s->ua < 0 ? POWER_SUPPLY_STATUS_DISCHARGING :
+				   POWER_SUPPLY_STATUS_NOT_CHARGING;
+	default:
+		return POWER_SUPPLY_STATUS_UNKNOWN;
+	}
+}
+
 static int bq_get(struct power_supply *psy, enum power_supply_property prop,
 		  union power_supply_propval *val)
 {
@@ -84,10 +150,7 @@ static int bq_get(struct power_supply *psy, enum power_supply_property prop,
 		return 0;
 	}
 	if (prop == POWER_SUPPLY_PROP_STATUS) {
-		val->intval = !valid ? POWER_SUPPLY_STATUS_UNKNOWN :
-			s.ua > 0 ? POWER_SUPPLY_STATUS_CHARGING :
-			s.ua < 0 ? POWER_SUPPLY_STATUS_DISCHARGING :
-			POWER_SUPPLY_STATUS_NOT_CHARGING;
+		val->intval = valid ? bq_battery_status(&s) : POWER_SUPPLY_STATUS_UNKNOWN;
 		return 0;
 	}
 	if (!valid)

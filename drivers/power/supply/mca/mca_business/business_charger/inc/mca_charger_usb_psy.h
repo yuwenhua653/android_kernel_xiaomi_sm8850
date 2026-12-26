@@ -27,6 +27,7 @@ struct usb_psy_info {
 	struct power_supply_desc *usb_psy_desc;
 	struct power_supply *usb_psy;
 	struct power_supply *batt_psy;
+	int usb_type;
 	int present;
 	int online;
 	int charge_enable;
