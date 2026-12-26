@@ -21,6 +21,7 @@
 #include <mca/common/mca_charge_guard.h>
 #include "inc/sc8581_reg.h"
 #include "inc/sc8581.h"
+#include <linux/bitfield.h>
 #include <linux/mutex.h>
 #include <mca/common/mca_log.h>
 #include <mca/common/mca_event.h>
@@ -984,6 +985,12 @@ static int sc8581_get_int_stat(struct sc8581_device *bq, int channel,
 	int ret = 0;
 	u8 val = 0;
 
+	if (channel == CP_SWITCHING_STAT) {
+		ret = cp_read_byte(bq->client, SC8581_REG_0A, &val);
+		if (!ret)
+			*enable = !!(val & SC8581_CP_SWITCHING_STAT_MASK);
+		return ret;
+	}
 	ret = cp_read_byte(bq->client, SC8581_REG_10, &val);
 	if (ret)
 		return ret;
@@ -1849,7 +1856,7 @@ static int cp_charge_detect_device(struct sc8581_device *bq)
 		bq->chip_vendor = SC8561;
 	else {
 		mca_log_info("%s device_id is invalid\n", bq->log_tag);
-		return -1;
+		return -ENODEV;
 	}
 
 	return ret;
@@ -2510,66 +2517,135 @@ static int sc8581_parse_pmid2out_uvp(struct sc8581_device *bq,
 	return 0;
 }
 
+/* Myron supplies all limits. Reject a missing cell, surplus mode or
+ * unreadable array before requesting GPIOs or accessing the controller.
+ */
+static int sc8581_read_limits(struct device_node *np, const char *key,
+			       u32 *values, int count)
+{
+	int ret = of_property_count_u32_elems(np, key);
+
+	if (ret < 0)
+		return ret;
+	if (ret != count)
+		return -EINVAL;
+	return of_property_read_u32_array(np, key, values, count);
+}
+
 static int sc8581_parse_dt(struct sc8581_device *bq)
 {
+	const u32 ovp_max = SC8581_BAT_OVP_BASE +
+		FIELD_MAX(SC8581_BAT_OVP_MASK) * SC8581_BAT_OVP_LSB;
+	const u32 alarm_max = SC8581_BAT_OVP_ALM_BASE +
+		FIELD_MAX(SC8581_BAT_OVP_ALM_MASK) * SC8581_BAT_OVP_ALM_LSB;
 	struct device_node *np = bq->dev->of_node;
-	int ret = 0;
+	struct sc8581_cfg *cfg = &bq->cfg;
+	u32 role;
+	int ret;
 
-	if (!np) {
-		mca_log_err("device tree info missing\n");
-		return -1;
-	}
-
-	mca_parse_dts_u32(np, "ic_role", &bq->cp_role, 0);
-
-	if (bq->cp_role == SC8581_SLAVE)
-		strscpy(bq->log_tag, "[1]", sizeof("[1]"));
-	else
-		strscpy(bq->log_tag, "[0]", sizeof("[0]"));
+	if (!np)
+		return -EINVAL;
+	ret = sc8581_read_limits(np, "ic_role", &role, 1);
+	if (ret)
+		return ret;
+	if (role != SC8581_MASTER && role != SC8581_SLAVE)
+		return -EINVAL;
+	bq->cp_role = role;
+	strscpy(bq->log_tag, role == SC8581_SLAVE ? "[1]" : "[0]",
+		sizeof(bq->log_tag));
 
 	bq->irq_gpio = of_get_named_gpio(np, "cp-int", 0);
-	if (!gpio_is_valid(bq->irq_gpio)) {
-		mca_log_err("%s failed to parse irq_gpio\n", bq->log_tag);
-		return -1;
-	}
-
+	if (!gpio_is_valid(bq->irq_gpio))
+		return dev_err_probe(bq->dev, bq->irq_gpio < 0 ? bq->irq_gpio : -EINVAL,
+				     "invalid cp-int GPIO\n");
 	bq->nlpm_gpio = of_get_named_gpio(np, "cp-nlpm-gpio", 0);
-	if (!gpio_is_valid(bq->nlpm_gpio)) {
-		mca_log_err("%s failed to parse  sc858_nlpm_gpio\n",
-			    bq->log_tag);
-		return -1;
-	}
+	if (!gpio_is_valid(bq->nlpm_gpio))
+		return dev_err_probe(bq->dev, bq->nlpm_gpio < 0 ? bq->nlpm_gpio : -EINVAL,
+				     "invalid cp-nlpm GPIO\n");
 
-	mca_parse_dts_u32(np, "bat-ovp-threshold", &bq->cfg.bat_ovp_th,
-			  BAT_OVP_TH);
-	mca_parse_dts_u32(np, "bat-ovp-alarm-threshold",
-			  &bq->cfg.bat_ovp_alarm_th, BAT_OVP_ALARM_TH);
-	mca_parse_dts_u32_array(np, "bus-ovp-threshold", bq->cfg.bus_ovp_th,
-				CP_MODE_DIV_MAX);
-	mca_log_info("%s bus_ovp [%d,%d,%d]\n", bq->log_tag,
-		     bq->cfg.bus_ovp_th[0], bq->cfg.bus_ovp_th[1],
-		     bq->cfg.bus_ovp_th[2]);
-	mca_parse_dts_u32_array(np, "usb-ovp-threshold", bq->cfg.usb_ovp_th,
-				CP_MODE_DIV_MAX);
-	mca_log_info("%s usb_ovp [%d,%d,%d]\n", bq->log_tag,
-		     bq->cfg.usb_ovp_th[0], bq->cfg.usb_ovp_th[1],
-		     bq->cfg.usb_ovp_th[2]);
-	mca_parse_dts_u32_array(np, "bus-ocp-threshold", bq->cfg.bus_ocp_th,
-				CP_MODE_DIV_MAX);
-	mca_log_info("%s bus_ocp [%d,%d,%d]\n", bq->log_tag,
-		     bq->cfg.bus_ocp_th[0], bq->cfg.bus_ocp_th[1],
-		     bq->cfg.bus_ocp_th[2]);
-	mca_parse_dts_u32(np, "wpc-ovp-threshold", &bq->cfg.wpc_ovp_th,
-			  WPC_OVP_TH);
-	mca_parse_dts_u32(np, "out-ovp-threshold", &bq->cfg.out_ovp_th,
-			  OUT_OVP_TH);
+	ret = sc8581_read_limits(np, "bat-ovp-threshold", &cfg->bat_ovp_th, 1);
+	if (ret)
+		return ret;
+	ret = sc8581_read_limits(np, "bat-ovp-alarm-threshold", &cfg->bat_ovp_alarm_th, 1);
+	if (ret)
+		return ret;
+	if (cfg->bat_ovp_th < SC8581_BAT_OVP_BASE || cfg->bat_ovp_th > ovp_max ||
+	    cfg->bat_ovp_alarm_th < SC8581_BAT_OVP_ALM_BASE ||
+	    cfg->bat_ovp_alarm_th > alarm_max || cfg->bat_ovp_alarm_th > cfg->bat_ovp_th)
+		return dev_err_probe(bq->dev, -ERANGE, "invalid battery OVP limits\n");
+
+	ret = sc8581_read_limits(np, "bus-ovp-threshold", cfg->bus_ovp_th, CP_MODE_DIV_MAX);
+	if (ret)
+		return ret;
+	ret = sc8581_read_limits(np, "usb-ovp-threshold", cfg->usb_ovp_th, CP_MODE_DIV_MAX);
+	if (ret)
+		return ret;
+	ret = sc8581_read_limits(np, "bus-ocp-threshold", cfg->bus_ocp_th, CP_MODE_DIV_MAX);
+	if (ret)
+		return ret;
+	ret = sc8581_read_limits(np, "wpc-ovp-threshold", &cfg->wpc_ovp_th, 1);
+	if (ret)
+		return ret;
+	ret = sc8581_read_limits(np, "out-ovp-threshold", &cfg->out_ovp_th, 1);
+	if (ret)
+		return ret;
 	ret = sc8581_parse_pmid2out_uvp(bq, np);
 	if (ret)
 		return ret;
-	mca_parse_dts_u32(np, "pmid2-ovp-threshold", &bq->cfg.pmid2out_ovp_th,
-			  PMID2OUT_OVP_TH);
+	return sc8581_read_limits(np, "pmid2-ovp-threshold", &cfg->pmid2out_ovp_th, 1);
+}
 
-	return ret;
+/* 0xf is a special low-voltage code, not a linear step. The two
+ * chip families sharing this driver assign it different voltages.
+ */
+static bool sc8581_input_ovp_valid(u32 mv, u32 special, u32 base, u32 step, u32 code)
+{
+	return mv == special || (mv >= base && mv < base + code * step &&
+				  !((mv - base) % step));
+}
+
+static int sc8581_validate_limits(struct sc8581_device *bq)
+{
+	const struct sc8581_cfg *cfg = &bq->cfg;
+	bool is_8585 = bq->chip_vendor == SC8585;
+	const u32 bus_min[CP_MODE_DIV_MAX] = {
+		is_8585 ? SC8585_BUS_OVP_41MODE_BASE : SC8581_BUS_OVP_41MODE_BASE,
+		is_8585 ? SC8585_BUS_OVP_21MODE_BASE : SC8581_BUS_OVP_21MODE_BASE,
+		is_8585 ? SC8585_BUS_OVP_11MODE_BASE : SC8581_BUS_OVP_11MODE_BASE,
+	};
+	/* Same limits as sc8581_set_busovp_th(). Myron requests 6000
+	 * in bypass. Keep the vendor driver's stricter 5500 clamp.
+	 */
+	const u32 bus_max[CP_MODE_DIV_MAX] = { 22000, 13300, 5500 };
+	u32 special = is_8585 ? 7500 : 6500;
+	u32 ocp_base = is_8585 ? SC8585_BUS_OCP_BASE : SC8581_BUS_OCP_BASE;
+	u32 ocp_step = is_8585 ? SC8585_BUS_OCP_LSB : SC8581_BUS_OCP_LSB;
+	u32 ocp_max = ocp_base + FIELD_MAX(SC8581_BUS_OCP_MASK) * ocp_step;
+	int i;
+
+	if (!is_8585 && bq->chip_vendor != SC8581 && bq->chip_vendor != SC8561)
+		return -ENODEV;
+	for (i = 0; i < CP_MODE_DIV_MAX; i++) {
+		if (cfg->bus_ovp_th[i] < bus_min[i] ||
+		    (cfg->bus_ovp_th[i] > bus_max[i] &&
+		     !(i == CP_MODE_DIV1 && cfg->bus_ovp_th[i] == BUS_OVP_TH_1TO1)) ||
+		    cfg->bus_ocp_th[i] < ocp_base || cfg->bus_ocp_th[i] > ocp_max ||
+		    !sc8581_input_ovp_valid(cfg->usb_ovp_th[i], special,
+					    SC8581_USB_OVP_BASE, SC8581_USB_OVP_LSB,
+					    FIELD_MAX(SC8581_USB_OVP_MASK)))
+			return -ERANGE;
+	}
+	if (!sc8581_input_ovp_valid(cfg->wpc_ovp_th, special,
+				    SC8581_WPC_OVP_BASE, SC8581_WPC_OVP_LSB,
+				    FIELD_MAX(SC8581_WPC_OVP_MASK)) ||
+	    cfg->out_ovp_th < SC8581_OUT_OVP_BASE ||
+	    cfg->out_ovp_th > SC8581_OUT_OVP_BASE +
+				FIELD_MAX(SC8581_OUT_OVP_MASK) * SC8581_OUT_OVP_LSB ||
+	    cfg->pmid2out_ovp_th < SC8581_PMID2OUT_OVP_BASE ||
+	    cfg->pmid2out_ovp_th > SC8581_PMID2OUT_OVP_BASE +
+				FIELD_MAX(SC8581_PMID2OUT_OVP_MASK) * SC8581_PMID2OUT_OVP_LSB)
+		return -ERANGE;
+	return 0;
 }
 
 static void sc8581_disable_irq_wake(void *data)
@@ -2745,7 +2821,13 @@ static int sc8581_probe(struct i2c_client *client,
 		return ret;
 	ret = cp_charge_detect_device(bq);
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "cannot identify charge pump\n");
+	/* No register writes or managed shutdown callbacks until the
+	 * actual chip can interpret the board's protection thresholds.
+	 */
+	ret = sc8581_validate_limits(bq);
+	if (ret)
+		return dev_err_probe(dev, ret, "incompatible charge pump limits\n");
 	INIT_DELAYED_WORK(&bq->irq_handle_work, sc8581_irq_handler);
 	/* Register before the managed IRQ: reverse release frees IRQ first. */
 	ret = devm_add_action_or_reset(dev, sc8581_quiesce_device, bq);
@@ -2827,14 +2909,18 @@ static void sc8581_withdraw(struct sc8581_device *bq)
 	if (READ_ONCE(bq->stopping))
 		return;
 	WRITE_ONCE(bq->stopping, true);
+	disable_irq(bq->irq);
 	platform_class_cp_unregister_ops(bq->cp_role, &sc8581_chg_ops, bq);
 	mca_log_charge_log_unregister(bq->cp_role == SC8581_SLAVE ?
 				     MCA_CHARGE_LOG_ID_CP_SLAVE_IC :
 				     MCA_CHARGE_LOG_ID_CP_MASTER_IC,
 				     &g_sc8581_log_ops, bq);
-	synchronize_irq(bq->irq);
 	cancel_delayed_work_sync(&bq->irq_handle_work);
 	guard(mutex)(&bq->control_lock);
+	/* The devres action covers failed probe. Take sole ownership of
+	 * the shutdown sequence after a successful bind.
+	 */
+	devm_remove_action(bq->dev, sc8581_quiesce_device, bq);
 	sc8581_quiesce_device(bq);
 	if (sc8581_enable_qb(bq, false))
 		mca_log_err("%s failed to stop CP bypass\n", bq->log_tag);
@@ -2851,6 +2937,8 @@ static void sc8581_shutdown(struct i2c_client *client)
 	int ret = 0;
 
 	sc8581_withdraw(bq);
+	if (bq->cp_role != SC8581_MASTER)
+		return;
 	ret = gpio_direction_output(bq->nlpm_gpio, 0);
 	if (ret)
 		mca_log_err("%s unable to reset adc and nlpm fail\n",

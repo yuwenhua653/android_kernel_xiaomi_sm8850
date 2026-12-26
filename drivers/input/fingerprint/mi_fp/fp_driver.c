@@ -1,3 +1,4 @@
+#include <linux/string.h>
 #include "fp_driver.h"
 #define WAKELOCK_HOLD_TIME 2000	/* in ms */
 #define FP_UNLOCK_REJECTION_TIMEOUT (WAKELOCK_HOLD_TIME - 500) /*ms*/
@@ -511,6 +512,17 @@ static irqreturn_t fp_irq(int irq, void *handle)
 /* file operation function                                              */
 /* -------------------------------------------------------------------- */
 
+static int fp_copy_vendor_info(char __user *out, const char *vendor)
+{
+	/* The HAL expects 30 bytes even when the DT string is shorter. */
+	char info[30] = { 0 };
+
+	if (!vendor)
+		return -ENODEV;
+	memcpy(info, vendor, strnlen(vendor, sizeof(info)));
+	return copy_to_user(out, info, sizeof(info)) ? -EFAULT : 0;
+}
+
 static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	struct fp_device *fp_dev = &fp;
@@ -577,11 +589,7 @@ static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 		case FP_IOC_DEV_INFO:
 			pr_debug( "FP_IOC_DEV_INFO ======\n" );
-			if(copy_to_user((char __user *)arg, (char *)fp_dev->vendor_names, 30*sizeof(char))) {
-				pr_debug( "FP_IOC_DEV_INFO failed!\n" );
-				retval = -EFAULT;
-				break;
-			}
+			retval = fp_copy_vendor_info((char __user *)arg, fp_dev->vendor_names);
 			break;
 
 		case FP_IOC_RESET_PULL_FLAG:
@@ -1033,8 +1041,6 @@ static ssize_t fp_read(struct file *filp, char __user *ubuf,
 	struct fp_device *fp_dev;
 	wait_queue_head_t *read_wait_queue = NULL;
 	int minor_no = -1;
-	int fifo_len = 0;
-	ssize_t num_bytes = 0;
 
 	if (!filp || !filp->private_data) {
 		pr_err("NULL pointer passed\n");
@@ -1057,36 +1063,23 @@ static ssize_t fp_read(struct file *filp, char __user *ubuf,
 		return -EINVAL;
 	}
 
-	fifo_len = get_events_fifo_len_locked(fp_dev, minor_no);
-	while (fifo_len == 0) {
-		if (filp->f_flags & O_NONBLOCK) {
-			pr_debug("fw_events fifo: empty, returning\n");
-			return -EAGAIN;
-		}
-		pr_debug("fw_events fifo: empty, waiting\n");
-		if (wait_event_interruptible(*read_wait_queue,
-				(get_events_fifo_len_locked(
-				fp_dev, minor_no) > 0)))
-			return -ERESTARTSYS;
-		fifo_len = get_events_fifo_len_locked(fp_dev, minor_no);
-	}
-
-	if (minor_no == MINOR_NUM_IPC) {
+	/* A second thread can drain the FIFO after this reader wakes up. */
+	for (;;) {
 		mutex_lock(&fp_dev->ipc_events_mutex);
-		if (!kfifo_get(&fp_dev->ipc_events, &fw_event))
-			pr_err("IPC events fifo: error removing item\n");
-		pr_debug("IPC event %d at minor no %d read at time %lu uS\n",
-				(int)fw_event.ev, minor_no,
-				(unsigned long)ktime_to_us(ktime_get()));
-		num_bytes = copy_to_user(ubuf, &fw_event.ev,
-				sizeof(fw_event.ev));
+		if (kfifo_get(&fp_dev->ipc_events, &fw_event)) {
+			mutex_unlock(&fp_dev->ipc_events_mutex);
+			break;
+		}
 		mutex_unlock(&fp_dev->ipc_events_mutex);
-	} else {
-		pr_err("Invalid minor number\n");
+		if (filp->f_flags & O_NONBLOCK)
+			return -EAGAIN;
+		if (wait_event_interruptible(*read_wait_queue,
+				get_events_fifo_len_locked(fp_dev, minor_no) > 0))
+			return -ERESTARTSYS;
 	}
-	if (num_bytes != 0)
-		pr_warn("Could not copy %ld bytes\n", num_bytes);
-	return num_bytes ? -EFAULT : sizeof(fw_event.ev);
+	if (copy_to_user(ubuf, &fw_event.ev, sizeof(fw_event.ev)))
+		return -EFAULT;
+	return sizeof(fw_event.ev);
 }
 
 static __poll_t fp_poll(struct file *filp,
@@ -1403,7 +1396,8 @@ static int fp_probe(struct platform_device *driver_device)
 		goto err_evdev;
 #endif
 	WRITE_ONCE(fp_dev->ready, true);
-	pr_debug( "fp probe success" );
+	dev_info(&driver_device->dev, "myron-fp ready netlink=%u intr2=%u\n",
+		 fp_dev->fp_netlink_num, fp_dev->intr2_side_config);
 	FUNC_EXIT();
 	return 0;
 
@@ -1456,9 +1450,8 @@ err_class:
 err_dts:
 	fp_dev->driver_device = NULL;
 	fp_dev->device_available = 0;
-	pr_debug( "fp probe fail\n" );
 	FUNC_EXIT();
-	return status;
+	return dev_err_probe(&driver_device->dev, status, "myron-fp probe failed\n");
 }
 
 #ifdef CONFIG_FP_MTK_PLATFORM

@@ -56,33 +56,34 @@ enum mca_subpmic_prop {
 	SUBPMIC_PROP_OTG_BOOST_EN_STATUS = 0x200d,
 	SUBPMIC_PROP_OTG_GATE_EN_STATUS = 0x200e,
 	SUBPMIC_PROP_BOOST_ENABLE = 0x200f,
-	SUBPMIC_PROP_BOOST_VOLTAGE = 0x2010,
-	SUBPMIC_PROP_QC_VOLT = 0x2011,
-	SUBPMIC_PROP_AICL_ENABLE = 0x2012,
-	SUBPMIC_PROP_RERUN_AICL = 0x2013,
-	SUBPMIC_PROP_RESTART_AICL = 0x2014,
-	SUBPMIC_PROP_USB_AICL_CONT_THD = 0x2015,
-	SUBPMIC_PROP_OPT_FWS = 0x2016,
-	SUBPMIC_PROP_USB_ADAP_OVERRIDE = 0x2017,
-	SUBPMIC_PROP_QC3_VOLT = 0x2018,
-	SUBPMIC_PROP_INPUT_SUSPEND = 0x2019,
-	SUBPMIC_PROP_OTG_CFG = 0x201a,
-	SUBPMIC_PROP_CID_CFG = 0x201b,
-	SUBPMIC_PROP_CP_STATE = 0x201c,
-	SUBPMIC_PROP_QC_VOLT_CMD = 0x201d,
-	SUBPMIC_PROP_LPD_SBU1 = 0x201e,
-	SUBPMIC_PROP_LPD_SBU2 = 0x201f,
-	SUBPMIC_PROP_LPD_CC1 = 0x2020,
-	SUBPMIC_PROP_LPD_CC2 = 0x2021,
-	SUBPMIC_PROP_LPD_DP = 0x2022,
-	SUBPMIC_PROP_LPD_DM = 0x2023,
-	SUBPMIC_PROP_LPD_CONTROL = 0x2024,
-	SUBPMIC_PROP_LPD_UART_CONTROL = 0x2025,
-	SUBPMIC_PROP_PACK_VBAT = 0x2026,
-	SUBPMIC_PROP_PACK_IBAT = 0x2027,
-	SUBPMIC_PROP_EU_MODEL = 0x2028,
-	SUBPMIC_PROP_AICL_STATUS = 0x2029,
-	SUBPMIC_PROP_PACK_TBAT = 0x202a,
+	/* Myron OS4.0.6. OTG and CID are read from the ADSP. */
+	SUBPMIC_PROP_OTG_CFG = 0x2010,
+	SUBPMIC_PROP_CID_CFG = 0x2011,
+	SUBPMIC_PROP_BOOST_VOLTAGE = 0x2012,
+	SUBPMIC_PROP_QC_VOLT = 0x2013,
+	SUBPMIC_PROP_AICL_ENABLE = 0x2014,
+	SUBPMIC_PROP_RERUN_AICL = 0x2015,
+	SUBPMIC_PROP_RESTART_AICL = 0x2016,
+	SUBPMIC_PROP_USB_AICL_CONT_THD = 0x2017,
+	SUBPMIC_PROP_OPT_FWS = 0x2019,
+	SUBPMIC_PROP_USB_ADAP_OVERRIDE = 0x201a,
+	SUBPMIC_PROP_QC3_VOLT = 0x201b,
+	SUBPMIC_PROP_INPUT_SUSPEND = 0x201c,
+	SUBPMIC_PROP_CP_STATE = 0x201d,
+	SUBPMIC_PROP_QC_VOLT_CMD = 0x201e,
+	SUBPMIC_PROP_LPD_SBU1 = 0x201f,
+	SUBPMIC_PROP_LPD_SBU2 = 0x2020,
+	SUBPMIC_PROP_LPD_CC1 = 0x2021,
+	SUBPMIC_PROP_LPD_CC2 = 0x2022,
+	SUBPMIC_PROP_LPD_DP = 0x2023,
+	SUBPMIC_PROP_LPD_DM = 0x2024,
+	SUBPMIC_PROP_LPD_CONTROL = 0x2025,
+	SUBPMIC_PROP_LPD_UART_CONTROL = 0x2026,
+	SUBPMIC_PROP_PACK_VBAT = 0x2027,
+	SUBPMIC_PROP_PACK_IBAT = 0x2028,
+	SUBPMIC_PROP_EU_MODEL = 0x2029,
+	SUBPMIC_PROP_AICL_STATUS = 0x202a, /* Four-word response */
+	SUBPMIC_PROP_PACK_TBAT = 0x202b,
 	SUBPMIC_PROP_USB_ONLINE = 0x20001,
 	SUBPMIC_PROP_BUS_VOLT = 0x20002,
 	SUBPMIC_PROP_USB_SNS_VOLT = 0x20003,
@@ -508,15 +509,8 @@ static int qcom_subpmic_get_pack_tbat(void *data, int *val)
 
 static int qcom_subpmic_get_aicl_status(void *data, int *val)
 {
-	int value, ret;
-
-	if (!val)
-		return -EINVAL;
-	ret = mca_adsp_glink_read_prop(SUBPMIC_PROP_AICL_STATUS, &value,
-				     sizeof(value));
-	if (!ret)
-		*val = value;
-	return ret;
+	/* OS4.0.6 returns a four-word record, not a scalar ICL status. */
+	return val ? -EOPNOTSUPP : -EINVAL;
 }
 
 static int qcom_subpmic_get_otg_gate_enable_status(void *data, int *val)
@@ -548,9 +542,9 @@ static int qcom_subpmic_get_otg_boost_src(void *data, int *src)
 {
 	struct qcom_subpmic *sc = data;
 
-	*src = sc->otg_cfg.otg_boost_src;
+	*src = READ_ONCE(sc->otg_cfg.otg_boost_src);
 	mca_log_info("get otg_boost_src: %d\n", *src);
-	return sc->otg_cfg.otg_boost_src;
+	return *src;
 }
 
 static int qcom_subpmic_is_charge_done(void *data, bool *done)
@@ -581,7 +575,7 @@ static int qcom_subpmic_is_support_cid(void *data, bool *en)
 {
 	struct qcom_subpmic *sc = data;
 
-	*en = sc->support_cid;
+	*en = READ_ONCE(sc->support_cid);
 	return 0;
 }
 
@@ -857,7 +851,7 @@ static int qcom_subpmic_set_eu_model(void *data, bool en)
 		return rc;
 	}
 
-	sc->eu_model = val;
+	WRITE_ONCE(sc->eu_model, val);
 	mca_log_info("set_eu_model = %d\n", sc->eu_model);
 	return 0;
 }
@@ -1017,6 +1011,8 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 	struct qcom_subpmic *sc = container_of(to_delayed_work(work),
 		struct qcom_subpmic, sync_cfg_work);
 	u32 epoch = READ_ONCE(sc->link_epoch);
+	u32 otg_boost_src;
+	u8 support_cid, eu_model;
 	bool cp_present = false;
 	bool notify_ready = false;
 	int rc;
@@ -1027,29 +1023,33 @@ static void qcom_subpmic_sync_cfg_work(struct work_struct *work)
 	if (rc || !qcom_subpmic_session_valid(sc, epoch))
 		goto retry;
 	rc = platform_class_cp_get_present(0, &cp_present);
-	if (rc)
+	if (rc || !cp_present || !qcom_subpmic_session_valid(sc, epoch))
 		goto retry;
 	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_CP_STATE, &cp_present,
 				       sizeof(cp_present));
 	if (rc || !qcom_subpmic_session_valid(sc, epoch))
 		goto retry;
-	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_OTG_CFG, &sc->otg_cfg,
-				       sizeof(sc->otg_cfg));
+	/* OS4.0.6: OTG and CID belong to the remote PMIC. Stage both
+	 * replies until the whole exchange completes in one link session.
+	 */
+	rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_OTG_CFG, &otg_boost_src,
+				      sizeof(otg_boost_src));
+	if (rc || otg_boost_src > 2 || !qcom_subpmic_session_valid(sc, epoch))
+		goto retry;
+	rc = mca_adsp_glink_read_prop(SUBPMIC_PROP_CID_CFG, &support_cid,
+				      sizeof(support_cid));
+	if (rc || support_cid > 1 || !qcom_subpmic_session_valid(sc, epoch))
+		goto retry;
+	eu_model = READ_ONCE(sc->eu_model);
+	rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_EU_MODEL, &eu_model,
+				       sizeof(eu_model));
 	if (rc || !qcom_subpmic_session_valid(sc, epoch))
 		goto retry;
-	if (sc->support_cid) {
-		rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_CID_CFG, &sc->cid_gpio_int,
-					       sizeof(sc->cid_gpio_int));
-		if (rc || !qcom_subpmic_session_valid(sc, epoch))
-			goto retry;
-		rc = mca_adsp_glink_write_prop(SUBPMIC_PROP_EU_MODEL, &sc->eu_model,
-					       sizeof(sc->eu_model));
-		if (rc)
-			goto retry;
-	}
 	mutex_lock(&sc->control_lock);
 	mutex_lock(&sc->state_lock);
 	if (qcom_subpmic_session_valid(sc, epoch) && !sc->pmic_stop_pending) {
+		WRITE_ONCE(sc->otg_cfg.otg_boost_src, otg_boost_src);
+		WRITE_ONCE(sc->support_cid, !!support_cid);
 		notify_ready = !sc->cfg_ready && sc->init_ok;
 		sc->cfg_ready = true;
 		sc->cfg_retries = 0;
@@ -1089,7 +1089,7 @@ static void qcom_subpmic_notify_change_work(struct work_struct *work)
 					       NULL);
 			break;
 		case SUBPMIC_NOTIFY_ENABLE_BOOST:
-			if (sc->otg_cfg.otg_boost_src == 0) {
+			if (READ_ONCE(sc->otg_cfg.otg_boost_src) == 0) {
 				if (entry->val == 0)
 					sc->cp_vbus_revert = 0;
 				mca_event_block_notify(

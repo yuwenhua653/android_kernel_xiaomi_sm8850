@@ -56,16 +56,16 @@ static const u32 mr_properties[MR_PROPERTIES] = {
 	0x2001,  /* CHG_STATUS */
 	0x2008,  /* INPUT_CURR_LIMIT */
 };
-/* Match the native Myron PD provider's scalar GETs. Its keep-PDO entry at
- * 0x2100b shifts the later properties relative to the older generic map.
- * These raw historical values are never power supply capabilities. In
- * particular, 0x21019 selects fixed voltage; it is not PPS status. */
+/* Myron OS4.0.6 scalar reads only. 0x2029 is EU_MODEL and the 0x202a
+ * AICL response spans four words. 0x2101a/b are PD request selectors.
+ * Never expose these historical values as power supply capabilities.
+ */
 static const u32 mr_extra_properties[MR_EXTRA_PROPERTIES] = {
 	0x2002,  /* CHG_TYPE */
-	0x2029,  /* AICL_STATUS */
-	0x21014, /* PPS_MAX_CUR */
-	0x21015, /* PPS_APDO_MAX */
-	0x2101a, /* PPS_STATUS */
+	0x21018, /* TYPEC_MODE */
+	0x21016, /* PPS_MAX_CUR */
+	0x21017, /* PPS_APDO_MAX */
+	0x2101c, /* PPS_STATUS */
 };
 
 struct mr_request {
@@ -559,11 +559,21 @@ static void mr_state(void *priv, enum pmic_glink_state state)
 {
 	struct mr_device *m = priv;
 	unsigned long flags;
+	bool retry;
 
 	if (!m)
 		return;
 	spin_lock_irqsave(&m->lock, flags);
 	if (!m->stopping) {
+		/* A duplicate UP is not a recovery signal. Never restart the
+		 * bounded diagnostic run, a removed device or an exhausted ID
+		 * space. Only the regular GET worker can send requests.
+		 */
+		retry = !m->link_up && state == PMIC_GLINK_STATE_UP &&
+			m->reporting && m->notify_ready && m->finished &&
+			m->stop_reason == 2 && !m->pending && !m->active &&
+			m->generation < U32_MAX && m->next_seq < U32_MAX &&
+			m->requests_sent < U32_MAX;
 		mr_extra_stop(m, -ESTALE);
 		mr_invalidate(m);
 		if (m->generation == U32_MAX) {
@@ -579,6 +589,16 @@ static void mr_state(void *priv, enum pmic_glink_state state)
 			m->pending = false;
 			m->pending_error = -ENOTCONN;
 			complete(&m->ack);
+		}
+		if (retry) {
+			m->finished = false;
+			m->stop_reason = 0;
+			m->run_end_ms = 0;
+			m->consecutive_timeouts = 0;
+			queue_delayed_work(system_freezable_wq, &m->work,
+					   msecs_to_jiffies(MR_REPORT_INTERVAL_MS));
+			queue_delayed_work(system_freezable_wq, &m->notify_work,
+					   msecs_to_jiffies(MR_NOTIFY_MS));
 		}
 		mr_queue_notify(m);
 	}

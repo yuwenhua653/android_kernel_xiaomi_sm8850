@@ -123,6 +123,7 @@ if __name__ == "__main__":
           ["ocp_decode", "ocp_process_entry", "ocp_read_log"])
     mca = a.kernel / "drivers/power/supply/myron_mca_readonly/myron_mca_readonly.c"
     mca_text = mca.read_text()
+    check("charge_link_recovery", mca, ["mr_invalidate", "mr_state"])
     check("charge_freeze", mca,
           ["mr_queue_notify", "mr_invalidate", "mr_supply_fresh", "mr_notify_work"])
     types = "\n".join(re.search(pattern, mca_text, re.S)[0] for pattern in (
@@ -293,7 +294,7 @@ if __name__ == "__main__":
     check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
     fp = a.kernel / "drivers/input/fingerprint/mi_fp"
     check("fingerprint_power", fp / "fp_platform.c", ["fp_power_on", "fp_power_off"])
-    check("fingerprint_read", fp / "fp_driver.c", ["fp_read"])
+    check("fingerprint_read", fp / "fp_driver.c", ["fp_copy_vendor_info", "fp_read"])
     check("charge_quiesce", native / "mca_strategy/strategy_charger/mca_strategy_quickchg.c",
           ["mca_quick_charge_quiesce"])
     check("crm_active", a.kernel / "drivers/soc/qcom/crm-v2.c",

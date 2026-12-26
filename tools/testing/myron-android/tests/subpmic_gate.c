@@ -8,6 +8,7 @@
 typedef uint8_t u8;
 typedef uint32_t u32;
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
 #define guard(x) (void)
 #define lockdep_assert_held(lock) ((void)(lock))
 #define msecs_to_jiffies(ms) (ms)
@@ -22,7 +23,8 @@ struct delayed_work { struct work_struct work; };
 struct qcom_subpmic {
 	bool stopping, cfg_ready, pmic_stop_pending, support_cid;
 	int init_ok, glink_down, control_lock, state_lock;
-	int otg_cfg, cid_gpio_int, eu_model;
+	struct { u32 otg_boost_src; } otg_cfg;
+	u8 eu_model;
 	struct delayed_work sync_cfg_work;
 	u32 link_epoch;
 	unsigned int cfg_retries;
@@ -30,7 +32,10 @@ struct qcom_subpmic {
 };
 static struct qcom_subpmic sc;
 static bool link=true;
-static bool restart_during_stop;
+static bool restart_during_stop, restart_during_cid, no_cp;
+static int step, fail_prop;
+static u32 otg_src = 2;
+static u8 cid;
 static int usb_online, read_error, guard_error, enable_error, stop_error;
 static int writes, last_write, retry_work, cfg_writes, ready_events;
 /* DRIVER TYPES */
@@ -46,7 +51,7 @@ static void mod_delayed_work(void *queue, struct delayed_work *work, int delay)
 static int platform_class_cp_get_present(int index, bool *present)
 {
 	assert(index == 0 && !sc.pmic_stop_pending);
-	*present = true;
+	*present = !no_cp;
 	return 0;
 }
 static void mca_event_block_notify(int group, int event, void *data)
@@ -57,6 +62,22 @@ static void mca_event_block_notify(int group, int event, void *data)
 }
 static int mca_adsp_glink_read_prop(int prop,void *p,size_t len)
 {
+	if (prop == 0x2010) {
+		assert(step++ == 1 && len == 4);
+		if (fail_prop == prop)
+			return -ETIMEDOUT;
+		*(u32 *)p = otg_src;
+		return 0;
+	}
+	if (prop == 0x2011) {
+		assert(step++ == 2 && len == 1);
+		if (fail_prop == prop)
+			return -ETIMEDOUT;
+		if (restart_during_cid)
+			sc.link_epoch++;
+		*(u8 *)p = cid;
+		return 0;
+	}
 	assert(prop==SUBPMIC_PROP_USB_ONLINE && len==sizeof(int));
 	if(read_error) return read_error;
 	*(int*)p=usb_online;
@@ -64,12 +85,19 @@ static int mca_adsp_glink_read_prop(int prop,void *p,size_t len)
 }
 static int mca_adsp_glink_write_prop(int prop, void *p, size_t len)
 {
-	if (prop == SUBPMIC_PROP_CP_STATE || prop == SUBPMIC_PROP_OTG_CFG) {
+	if (prop == 0x201d || prop == 0x2029) {
+		assert(len == 1);
+		if (prop == 0x201d)
+			assert(step++ == 0 && *(bool *)p);
+		else
+			assert(step++ == 3 && *(u8 *)p == sc.eu_model);
+		if (fail_prop == prop)
+			return -ETIMEDOUT;
 		assert(!sc.pmic_stop_pending);
 		cfg_writes++;
 		return 0;
 	}
-	assert(prop==SUBPMIC_PROP_ENABLE_CHARGING && len==1);
+	assert(prop == 0x2003 && prop == SUBPMIC_PROP_ENABLE_CHARGING && len == 1);
 	last_write=*(u8*)p;
 	writes++;
 	if (last_write)
@@ -133,5 +161,45 @@ int main(void)
 	assert(qcom_subpmic_enable_charging(&sc,false)==-ETIMEDOUT && writes==11 && retry_work==2);
 	stop_error=0;
 	assert(!qcom_subpmic_enable_charging(&sc,false) && writes==12 && !sc.pmic_stop_pending);
+	assert(step == 4 && sc.otg_cfg.otg_boost_src == 2 && !sc.support_cid);
+	sc.stopping = false;
+	sc.cfg_ready = false;
+	sc.eu_model = 1;
+	otg_src = 1;
+	cid = 1;
+	no_cp = true;
+	step = 0;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(!step && !sc.cfg_ready);
+	no_cp = false;
+	const int ids[] = { 0x201d, 0x2010, 0x2011, 0x2029 };
+	for (int i = 0; i < 4; ++i) {
+		step = 0;
+		fail_prop = ids[i];
+		qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+		assert(step == i + 1 && !sc.cfg_ready && ready_events == 1);
+		assert(sc.otg_cfg.otg_boost_src == 2 && !sc.support_cid);
+	}
+	step = fail_prop = 0;
+	otg_src = 3;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(step == 2 && !sc.cfg_ready);
+	step = 0;
+	otg_src = 1;
+	cid = 2;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(step == 3 && !sc.cfg_ready);
+	step = 0;
+	cid = 1;
+	restart_during_cid = true;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(step == 3 && !sc.cfg_ready && ready_events == 1);
+	assert(sc.otg_cfg.otg_boost_src == 2 && !sc.support_cid);
+	step = 0;
+	restart_during_cid = false;
+	qcom_subpmic_sync_cfg_work(&sc.sync_cfg_work.work);
+	assert(step == 4 && sc.cfg_ready && ready_events == 2);
+	assert(sc.otg_cfg.otg_boost_src == 1 && sc.support_cid);
+	puts("PASS OS4.0.6 CP, OTG, CID and EU wire order, widths, failures, range and restart");
 	puts("PASS sub-PMIC: genuine cable state, stop retry across restart, conditional enable and unconditional stop");
 }
