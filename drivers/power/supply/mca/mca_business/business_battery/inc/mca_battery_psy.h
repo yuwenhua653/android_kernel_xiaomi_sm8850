@@ -29,13 +29,10 @@
 struct batt_psy_info {
 	struct device *dev;
 	struct power_supply_desc batt_psy_desc;
-	struct power_supply *usb_psy;
 	struct power_supply *batt_psy;
-	struct power_supply *wls_psy;
 	int present;
 	int chg_status;
 	int fake_power;
-	struct mca_votable *input_suppend_voter;
 	struct thermal_zone_device *tzd;
 };
 

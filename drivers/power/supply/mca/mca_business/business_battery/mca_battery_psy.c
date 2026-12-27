@@ -37,26 +37,33 @@
 #define MCA_LOG_TAG "mca_battery_psy"
 #endif
 
-static bool battery_psy_is_wls_available(struct batt_psy_info *info)
+/* A supplier can register late or rebind independently of battery. */
+static int battery_psy_read_supply(const char *name, enum power_supply_property prop,
+				   union power_supply_propval *val)
 {
-	if (!info->wls_psy)
-		info->wls_psy = power_supply_get_by_name("wireless");
+	struct power_supply *supply = power_supply_get_by_name(name);
+	int ret;
 
-	if (!info->wls_psy)
-		return false;
-
-	return true;
+	if (!supply)
+		return -ENODEV;
+	ret = power_supply_get_property(supply, prop, val);
+	power_supply_put(supply);
+	return ret;
 }
 
-static bool battery_psy_is_usb_available(struct batt_psy_info *info)
+static bool battery_psy_input_suspended(void)
 {
-	if (!info->usb_psy)
-		info->usb_psy = power_supply_get_by_name("usb");
+	struct mca_votable *voter = mca_find_votable("input_suspend");
+	bool suspended;
 
-	if (!info->usb_psy)
+	if (!voter)
 		return false;
-
-	return true;
+	/* OR votes can retain their old value after the client disables them. */
+	mca_lock_votable(voter);
+	suspended = mca_is_client_vote_enabled_locked(voter, "micharge") &&
+		    mca_get_client_vote_locked(voter, "micharge") > 0;
+	mca_unlock_votable(voter);
+	return suspended;
 }
 
 static int get_prop_batt_health(struct batt_psy_info *info,
@@ -139,16 +146,14 @@ static int fake_batt_psy_get_prop(struct batt_psy_info *info,
 		pval->intval = 1;
 		break;
 	case POWER_SUPPLY_PROP_STATUS:
-		if (battery_psy_is_usb_available(info)) {
-			ret = power_supply_get_property(
-				info->usb_psy, POWER_SUPPLY_PROP_ONLINE, pval);
-			if (ret)
-				return ret;
-			pval->intval = pval->intval ?
-					       POWER_SUPPLY_STATUS_CHARGING :
-					       POWER_SUPPLY_STATUS_DISCHARGING;
-		} else
+		ret = battery_psy_read_supply("usb", POWER_SUPPLY_PROP_ONLINE, pval);
+		if (ret == -ENODEV)
 			pval->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+		else if (ret)
+			return ret;
+		else
+			pval->intval = pval->intval ? POWER_SUPPLY_STATUS_CHARGING :
+						      POWER_SUPPLY_STATUS_DISCHARGING;
 		break;
 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
 		ret = platform_class_buckchg_ops_get_chg_type(MAIN_BUCK_CHARGER,
@@ -199,38 +204,26 @@ static int batt_psy_get_prop(struct power_supply *psy,
 	/* The existing explicit factory mode is not an error fallback. */
 	if (info->fake_power) {
 		rc = fake_batt_psy_get_prop(info, psp, pval);
-		if (!rc)
-			*result = value;
-		return rc;
+		goto publish;
 	}
 
 	/* The class returns -1 when no strategy has registered its ops. */
 	if (strategy_class_fg_ops_is_init_ok() <= 0)
 		return -ENODATA;
 
-	if (!battery_psy_is_usb_available(info) ||
-	    !battery_psy_is_wls_available(info))
-		return -ENODEV;
-
 	switch (psp) {
 	case POWER_SUPPLY_PROP_STATUS:
 		/* mishow app needs a discharging status while input is suspended. */
-		if (!info->input_suppend_voter)
-			info->input_suppend_voter =
-				mca_find_votable("input_suspend");
-		if (info->input_suppend_voter &&
-		    mca_get_client_vote(info->input_suppend_voter, "micharge")) {
+		if (battery_psy_input_suspended()) {
 			pval->intval = POWER_SUPPLY_STATUS_DISCHARGING;
 			break;
 		}
 
-		rc = power_supply_get_property(info->usb_psy,
-					       POWER_SUPPLY_PROP_ONLINE, pval);
+		rc = battery_psy_read_supply("usb", POWER_SUPPLY_PROP_ONLINE, pval);
 		if (rc)
 			break;
 		if (!pval->intval) {
-			rc = power_supply_get_property(info->wls_psy,
-						       POWER_SUPPLY_PROP_ONLINE, pval);
+			rc = battery_psy_read_supply("wireless", POWER_SUPPLY_PROP_ONLINE, pval);
 			if (rc)
 				break;
 		}
@@ -285,14 +278,13 @@ static int batt_psy_get_prop(struct power_supply *psy,
 			pval->intval *= 1000;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
-		rc = power_supply_get_property(info->usb_psy, psp, pval);
+		rc = battery_psy_read_supply("usb", psp, pval);
 		break;
 	case POWER_SUPPLY_PROP_CURRENT_NOW:
 		rc = strategy_class_fg_ops_get_current(&pval->intval);
 		break;
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
-		rc = power_supply_get_property(
-			info->usb_psy, POWER_SUPPLY_PROP_CURRENT_MAX, pval);
+		rc = battery_psy_read_supply("usb", POWER_SUPPLY_PROP_CURRENT_MAX, pval);
 		break;
 	case POWER_SUPPLY_PROP_TEMP:
 		rc = strategy_class_fg_ops_get_temperature(&pval->intval);
@@ -329,9 +321,15 @@ static int batt_psy_get_prop(struct power_supply *psy,
 		break;
 	}
 
+publish:
+	/* add_prop_uevent() drops the whole update on e.g. -EIO or -EAGAIN.
+	 * Omit just the unavailable property while publishing valid samples.
+	 */
 	if (rc) {
-		mca_log_err("Couldn't get prop %d rc = %d\n", psp, rc);
-		return rc;
+		if (rc == -ENODEV || rc == -EINVAL || rc == -ENODATA)
+			return rc;
+		dev_dbg(info->dev, "battery property %d unavailable: %d\n", psp, rc);
+		return -ENODATA;
 	}
 
 	/* Publish a value only after every provider needed for it succeeded. */
@@ -343,13 +341,7 @@ static int batt_psy_set_prop(struct power_supply *psy,
 			     enum power_supply_property psp,
 			     const union power_supply_propval *val)
 {
-	struct batt_psy_info *info = power_supply_get_drvdata(psy);
 	int rc = 0;
-
-	if (!battery_psy_is_usb_available(info)) {
-		mca_log_err("get usb psy fail\n");
-		return 0;
-	}
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_LIMIT:
@@ -497,14 +489,6 @@ struct batt_psy_info *business_battery_psy_init(struct device *dev)
 		return NULL;
 	}
 
-	info->usb_psy = power_supply_get_by_name("usb");
-	if (!info->usb_psy)
-		mca_log_err("get usb psy fail\n");
-
-	info->wls_psy = power_supply_get_by_name("wireless");
-	if (!info->wls_psy)
-		mca_log_err("get wls psy fail\n");
-
 	mca_log_charge_log_register(MCA_CHARGE_LOG_ID_BATTERY_INFO,
 				    &g_business_battery_log_ops, info);
 
@@ -519,14 +503,6 @@ void business_battery_psy_deinit(struct batt_psy_info *info)
     if (!IS_ERR_OR_NULL(info->tzd)) {
         thermal_zone_device_unregister(info->tzd);
         info->tzd = NULL;
-    }
-    if (info->usb_psy) {
-        power_supply_put(info->usb_psy);
-        info->usb_psy = NULL;
-    }
-    if (info->wls_psy) {
-        power_supply_put(info->wls_psy);
-        info->wls_psy = NULL;
     }
     /* batt_psy is owned by devm_power_supply_register(). */
 }

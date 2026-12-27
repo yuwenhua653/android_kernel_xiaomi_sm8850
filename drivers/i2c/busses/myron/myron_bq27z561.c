@@ -6,6 +6,7 @@
 #include <linux/devm-helpers.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
@@ -22,10 +23,12 @@ struct myron_bq {
 	struct i2c_client *i2c;
 	struct power_supply *psy;
 	struct delayed_work poll;
+	struct notifier_block supplier_nb;
 	struct mutex lock;
 	struct bq_sample sample;
 	u64 refresh_at_ns, last_sample_ns;
-	bool confirm;
+	bool confirm, input_changed;
+	int input_state;
 	unsigned int errors;
 	bool valid;
 };
@@ -178,14 +181,60 @@ static const struct power_supply_desc bq_desc = {
 	.get_property = bq_get,
 };
 
+/* The USB source polls more often than the gauge. A cable change can
+ * otherwise be paired with the *previous* current for the entire 10 s
+ * gauge period. Only expedite a real phase transition, never a voltage
+ * fluctuation. The blocking notifier itself must not use the I2C bus.
+ */
+static int bq_input_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct myron_bq *b = container_of(nb, struct myron_bq, supplier_nb);
+	struct power_supply *psy = ptr;
+	int state = -ENODEV;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !psy || psy == b->psy ||
+	    !psy->dev.parent ||
+	    !of_device_is_compatible(psy->dev.parent->of_node, "mca,business_charger") ||
+	    !bq_read_supplier(psy, &state) || state == -ENODEV)
+		return NOTIFY_DONE;
+
+	mutex_lock(&b->lock);
+	if (state != b->input_state) {
+		b->input_state = state;
+		if (b->valid) {
+			b->input_changed = true;
+			if (b->refresh_at_ns) {
+				b->refresh_at_ns = 0;
+				mod_delayed_work(system_freezable_wq, &b->poll, 0);
+			}
+		}
+	}
+	mutex_unlock(&b->lock);
+	return NOTIFY_OK;
+}
+
+static void bq_drop_notifier(void *data)
+{
+	struct myron_bq *b = data;
+
+	power_supply_unreg_notifier(&b->supplier_nb);
+}
+
 static void bq_poll(struct work_struct *work)
 {
 	struct myron_bq *b = container_of(to_delayed_work(work), struct myron_bq, poll);
 	struct bq_sample s = {};
-	int rc = sample_read(b->i2c, &s);
+	int rc;
 	unsigned int secs = 10;
-	bool changed;
+	bool changed, input_changed;
 
+	/* Leave events arriving during I/O for the next sample. */
+	mutex_lock(&b->lock);
+	input_changed = b->input_changed;
+	b->input_changed = false;
+	b->refresh_at_ns = 0;
+	mutex_unlock(&b->lock);
+	rc = sample_read(b->i2c, &s);
 	mutex_lock(&b->lock);
 	if (!rc) {
 		u64 stamp = ktime_get_boottime_ns();
@@ -207,7 +256,7 @@ static void bq_poll(struct work_struct *work)
 		if (!b->valid)
 			dev_info(&b->i2c->dev, "MYRON29 gauge valid soc=%d mV=%d dC=%d mA=%d\n",
 				 s.soc, s.uv / 1000, s.temp, s.ua / 1000);
-		changed = !b->valid || memcmp(&s, &b->sample, sizeof(s));
+		changed = input_changed || !b->valid || memcmp(&s, &b->sample, sizeof(s));
 		b->errors = 0;
 		b->valid = true;
 		b->sample = s;
@@ -222,7 +271,10 @@ static void bq_poll(struct work_struct *work)
 		secs = 1U << b->errors;
 	}
 	/* Count time asleep towards the same poll or retry interval. */
-	b->refresh_at_ns = ktime_get_boottime_ns() + (u64)secs * NSEC_PER_SEC;
+	if (!rc && b->input_changed)
+		secs = 0;
+	else
+		b->refresh_at_ns = ktime_get_boottime_ns() + (u64)secs * NSEC_PER_SEC;
 	mutex_unlock(&b->lock);
 	if (changed)
 		power_supply_changed(b->psy);
@@ -298,6 +350,19 @@ static int bq_probe(struct i2c_client *client)
 	rc = devm_delayed_work_autocancel(dev, &b->poll, bq_poll);
 	if (rc)
 		return rc;
+	/* Reverse devres order drains the notifier before work cancellation
+	 * and unregistering the battery. The normal poll works independently.
+	 */
+	b->input_state = -ENODEV;
+	b->supplier_nb.notifier_call = bq_input_event;
+	rc = power_supply_reg_notifier(&b->supplier_nb);
+	if (!rc) {
+		rc = devm_add_action_or_reset(dev, bq_drop_notifier, b);
+		if (rc)
+			return rc;
+	} else {
+		dev_warn(dev, "USB event notifier unavailable (%d), using gauge poll\n", rc);
+	}
 	i2c_set_clientdata(client, b);
 	queue_delayed_work(system_freezable_wq, &b->poll, 0);
 	return 0;

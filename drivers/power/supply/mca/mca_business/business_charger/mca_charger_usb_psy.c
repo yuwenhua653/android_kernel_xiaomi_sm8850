@@ -68,19 +68,19 @@ static int usb_psy_get_prop(struct power_supply *psy,
 		rc = mca_strategy_func_get_status(
 			STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 			STRATEGY_STATUS_TYPE_ONLINE, &sample);
-		if (rc >= 0) {
-			info->present = sample;
-			val->intval = sample;
-		}
+		if (rc || (sample != 0 && sample != 1))
+			return -ENODATA;
+		info->present = sample;
+		val->intval = sample;
 		break;
 	case POWER_SUPPLY_PROP_ONLINE:
 		rc = mca_strategy_func_get_status(
 			STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 			STRATEGY_STATUS_TYPE_ONLINE, &sample);
-		if (rc >= 0) {
-			info->online = sample;
-			val->intval = sample;
-		}
+		if (rc || (sample != 0 && sample != 1))
+			return -ENODATA;
+		info->online = sample;
+		val->intval = sample;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		rc = platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER,
@@ -223,13 +223,14 @@ static int usb_psy_classify(int real_type, int *usb_type)
 	}
 }
 
-void business_charger_update_usb_psy(int real_type, struct usb_psy_info *info)
+void business_usb_psy_event_process(struct usb_psy_info *info)
 {
 	struct power_supply *battery;
-	int usb_type, type = usb_psy_classify(real_type, &usb_type);
 
-	WRITE_ONCE(info->usb_type, usb_type);
-	WRITE_ONCE(info->usb_psy_desc->type, type);
+	if (!info)
+		return;
+
+	/* battery.STATUS also depends on USB ONLINE when the type is unchanged. */
 	power_supply_changed(info->usb_psy);
 	battery = power_supply_get_by_name("battery");
 	if (battery) {
@@ -238,12 +239,13 @@ void business_charger_update_usb_psy(int real_type, struct usb_psy_info *info)
 	}
 }
 
-void business_usb_psy_event_process(struct usb_psy_info *info)
+void business_charger_update_usb_psy(int real_type, struct usb_psy_info *info)
 {
-	if (!info)
-		return;
+	int usb_type, type = usb_psy_classify(real_type, &usb_type);
 
-	power_supply_changed(info->usb_psy);
+	WRITE_ONCE(info->usb_type, usb_type);
+	WRITE_ONCE(info->usb_psy_desc->type, type);
+	business_usb_psy_event_process(info);
 }
 
 static int charger_usb_psy_init(struct usb_psy_info *info)

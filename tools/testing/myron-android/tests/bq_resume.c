@@ -19,7 +19,7 @@ struct myron_bq {
 	struct delayed_work poll;
 	struct bq_sample sample;
 	u64 refresh_at_ns, last_sample_ns;
-	bool confirm;
+	bool confirm, input_changed;
 	unsigned int errors;
 	bool valid, lock;
 	int i2c, psy;

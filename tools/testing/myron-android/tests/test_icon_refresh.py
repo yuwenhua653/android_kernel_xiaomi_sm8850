@@ -39,12 +39,15 @@ def driver_code(kernel):
                     for src, names in declarations for name in names)
     types += extract(inc / "common/mca_event.h", r"^#define MCA_EVENT_NOTIFY_SIZE [^\n]+")
     types += "\n".join(re.findall(r"^#define QUICK_CHG_TYPE_.*_POWER\s+\d+", bc.read_text(), re.M)) + "\n"
+    types += extract(bc, r"^#define BUSINESS_USB_RESCAN [^\n]+\n#define BUSINESS_USB_RESCAN_MAX [^\n]+")
     body = functions(mca / "mca_strategy/mca_strategy_class.c",
                      "mca_strategy_publish_wired", "mca_strategy_read_wired")
     body += functions(bc, "update_usb_pd_type", "business_charger_report_wired_quick_charge_type",
                       "business_charger_pps_icon", "business_charger_report_quick_charge_type_work",
                       "business_charger_update_wired_quick_charge_type", "business_charger_dispatch_type",
-                      "business_charger_online_sample", "business_charger_process_online_change",
+                      "business_charger_online_sample", "business_charger_usb_rescan_work",
+                      "business_charger_retry_usb", "business_charger_resume_usb_retry",
+                      "business_charger_process_online_change",
                       "business_charger_process_batt_btb_change", "business_charger_process_antiburn_change")
     return PREAMBLE + types + STUBS + body + TESTS
 
@@ -90,11 +93,25 @@ struct business_charger {
     union charger_abnormal_info abnormal_info;
     struct delayed_work report_quick_charge_type_work;
     int wired_power_max, wired_qucik_charge_type, real_type, bc12_active, bc12_type, pd_type, dam_test_flag;
-    bool recheck_after_fault;
+    bool recheck_after_fault, stopping, usb_rescan_pending, usb_rescan_recovered;
+    unsigned int usb_rescan_tries;
+    struct delayed_work usb_rescan_work;
 };
 static int health = POWER_SUPPLY_HEALTH_GOOD, health_error, ntc_fault = 1;
 static int cable = 1, ready = 1, actual_type = XM_CHARGER_TYPE_PPS;
 static int power = 50, power_error, reads, uevents, last_icon, connects;
+#define msecs_to_jiffies(ms) (ms)
+static unsigned int pending_event;
+static void business_charger_queue(struct business_charger *c, struct delayed_work *w, unsigned long ms)
+{
+    assert(!c->stopping && w == &c->usb_rescan_work && (ms == 250 || ms == 1000));
+    w->work.pending = 1;
+}
+static void business_charger_add_event_node(unsigned long event, void *data, int len, struct business_charger *c)
+{
+    assert(!c->stopping && event == BUSINESS_USB_RESCAN && !data && !len);
+    pending_event = event;
+}
 static void cancel_delayed_work_sync(struct delayed_work *d) { d->work.pending = 0; }
 static int connector_antiburn_is_triggered(void) { return ntc_fault; }
 static int strategy_class_fg_get_health(int *v) { *v = health; return health_error; }
@@ -112,6 +129,7 @@ static int mca_strategy_func_get_status(int type, int what, int *v)
 }
 static int mca_strategy_func_process(int type, int event, int value)
 {
+    assert((unsigned int)event != BUSINESS_USB_RESCAN);
     if (type == STRATEGY_FUNC_TYPE_BUCK_CHARGE && event == MCA_EVENT_USB_CONNECT)
         connects++;
     return 0;
@@ -138,8 +156,75 @@ static void check(int wanted_icon, int wanted_power)
     mca_strategy_read_wired(&icon, &watts);
     assert(icon == wanted_icon && last_icon == icon && watts == wanted_power);
 }
+static void retry(struct business_charger *c)
+{
+    struct work_struct *work = &c->usb_rescan_work.work;
+    assert(work->pending);
+    work->pending = 0;
+    pending_event = 0;
+    business_charger_usb_rescan_work(work);
+    assert(pending_event == BUSINESS_USB_RESCAN);
+    business_charger_process_online_change(c, pending_event);
+}
+static void cold_plug(void)
+{
+    struct usb_psy_info usb = { .charge_enable = 1 };
+    struct business_charger c = { .usb_psy_info = &usb };
+    cable = -EIO;
+    business_charger_process_online_change(&c, MCA_EVENT_USB_CONNECT);
+    assert(c.usb_rescan_pending && !connects && !c.bc12_active);
+    cable = 1;
+    ready = 0;
+    retry(&c);
+    ready = 1;
+    retry(&c); /* NTC still blocked */
+    ntc_fault = 0;
+    cable = -EIO;
+    retry(&c);
+    assert(c.usb_rescan_pending && !connects && !uevents);
+    cable = 1;
+    retry(&c);
+    assert(connects == 1 && c.bc12_active && !c.usb_rescan_pending);
+    assert(!c.usb_rescan_work.work.pending);
+    business_charger_process_online_change(&c, BUSINESS_USB_RESCAN);
+    business_charger_process_online_change(&c, MCA_EVENT_USB_CONNECT);
+    assert(connects == 1);
+    business_charger_process_online_change(&c, MCA_EVENT_USB_DISCONNECT);
+    assert(!c.bc12_active && !c.usb_rescan_recovered);
+    cable = -EIO;
+    business_charger_process_online_change(&c, MCA_EVENT_USB_CONNECT);
+    business_charger_process_online_change(&c, MCA_EVENT_USB_DISCONNECT);
+    cable = 1;
+    int before = uevents;
+    business_charger_process_online_change(&c, BUSINESS_USB_RESCAN);
+    assert(!c.usb_rescan_work.work.pending && connects == 1 && uevents == before);
+    cable = -EIO;
+    business_charger_process_online_change(&c, MCA_EVENT_USB_CONNECT);
+    cable = 0;
+    retry(&c);
+    assert(!c.usb_rescan_pending && !c.bc12_active && connects == 1 && uevents == before);
+    cable = -EIO;
+    business_charger_process_online_change(&c, MCA_EVENT_USB_CONNECT);
+    for (int i = 0; i < BUSINESS_USB_RESCAN_MAX; i++)
+        retry(&c);
+    assert(!c.usb_rescan_work.work.pending && connects == 1 && uevents == before);
+    cable = 1;
+    business_charger_process_online_change(&c, BUSINESS_USB_RESCAN);
+    assert(!c.usb_rescan_work.work.pending && connects == 1 && uevents == before);
+    business_charger_resume_usb_retry(&c, MCA_EVENT_USB_DISCONNECT);
+    assert(!c.usb_rescan_work.work.pending);
+    business_charger_resume_usb_retry(&c, MCA_EVENT_PMIC_INIT_DONE);
+    assert(c.usb_rescan_work.work.pending && c.usb_rescan_tries == 0);
+    c.stopping = true;
+    business_charger_process_online_change(&c, BUSINESS_USB_RESCAN);
+    assert(connects == 1 && uevents == before);
+    connects = reads = uevents = 0;
+    ntc_fault = 1;
+    puts("PASS cold USB retry, PMIC and NTC gating, duplicate connect, unplug and retry cap");
+}
 int main(void)
 {
+    cold_plug();
     struct usb_psy_info usb = { .charge_enable = 1 };
     struct business_charger c = { .usb_psy_info = &usb };
     struct work_struct *work = &c.report_quick_charge_type_work.work;

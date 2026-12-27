@@ -688,23 +688,107 @@ static int business_charger_online_sample(unsigned int event)
 	return value;
 }
 
+/* Private queue entry. Only the charger thread owns discovery state. */
+#define BUSINESS_USB_RESCAN (~0U)
+#define BUSINESS_USB_RESCAN_MAX 12
+
+static void business_charger_usb_rescan_work(struct work_struct *work)
+{
+	struct business_charger *charger = container_of(
+		work, struct business_charger, usb_rescan_work.work);
+
+	business_charger_add_event_node(BUSINESS_USB_RESCAN, NULL, 0, charger);
+}
+
+static void business_charger_retry_usb(struct business_charger *charger)
+{
+	if (!charger->usb_rescan_pending ||
+	    charger->usb_rescan_tries >= BUSINESS_USB_RESCAN_MAX)
+		return;
+	business_charger_queue(charger, &charger->usb_rescan_work,
+		msecs_to_jiffies(charger->usb_rescan_tries < 4 ? 250 : 1000));
+}
+
+/* A late supplier can appear after bounded polling ended. */
+static void business_charger_resume_usb_retry(struct business_charger *charger,
+					       unsigned int event)
+{
+	if (!charger->usb_rescan_pending ||
+	    charger->usb_rescan_tries < BUSINESS_USB_RESCAN_MAX)
+		return;
+	switch (event) {
+	case MCA_EVENT_PMIC_INIT_DONE:
+	case MCA_EVENT_CONN_ANTIBURN_CHANGE:
+	case MCA_EVENT_CHARGE_TYPE_CHANGE:
+	case MCA_EVENT_USB_STS_CHANGE:
+		charger->usb_rescan_tries = 0;
+		business_charger_retry_usb(charger);
+		break;
+	}
+}
+
 static void business_charger_process_online_change(struct business_charger *charger,
 						    unsigned int event)
 {
-	int active_flag = business_charger_online_sample(event);
+	bool rescan = event == BUSINESS_USB_RESCAN;
+	int active_flag;
+	int last_type = charger->real_type;
 	struct mca_event_notify_data n_data = { 0 };
 	union power_supply_propval pval = {
 		0,
 	};
 
+	/* An early GLINK error can lose the sole CONNECT for a cable that
+	 * was already present at boot. A retry never supplies its own ONLINE
+	 * value and cannot replay a completed session or a fault recovery.
+	 */
+	if (rescan) {
+		if (!charger->usb_rescan_pending || charger->bc12_active ||
+		    charger->usb_rescan_tries >= BUSINESS_USB_RESCAN_MAX ||
+		    charger->recheck_after_fault || READ_ONCE(charger->stopping))
+			return;
+		event = MCA_EVENT_USB_CONNECT;
+		charger->usb_rescan_tries++;
+		if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1 ||
+		    connector_antiburn_is_triggered()) {
+			business_charger_retry_usb(charger);
+			return;
+		}
+	}
+
+	active_flag = business_charger_online_sample(event);
+	if (active_flag < 0) {
+		if (charger->recheck_after_fault)
+			return;
+		if (!charger->bc12_active) {
+			if (!rescan)
+				charger->usb_rescan_tries = 0;
+			charger->usb_rescan_pending = true;
+			business_charger_retry_usb(charger);
+			return;
+		}
+		active_flag = 0;
+	}
+	if (charger->usb_rescan_pending) {
+		charger->usb_rescan_pending = false;
+		cancel_delayed_work_sync(&charger->usb_rescan_work);
+	}
+	if (rescan && (!active_flag || READ_ONCE(charger->stopping)))
+		return;
+	/* A delayed real CONNECT on the same cable can still carry a new
+	 * type. Preserve type changes without sending a second start.
+	 */
+	if (active_flag && charger->bc12_active && charger->usb_rescan_recovered &&
+	    !charger->recheck_after_fault) {
+		update_usb_pd_type(charger);
+		if (last_type != charger->real_type)
+			business_charger_dispatch_type(charger, MCA_EVENT_CHARGE_TYPE_CHANGE);
+		return;
+	}
+	charger->usb_rescan_recovered = rescan;
 	power_supply_get_property(charger->wls_psy_info->wireless_psy,
 				  POWER_SUPPLY_PROP_ONLINE, &pval);
 
-	if (active_flag < 0) {
-		if (charger->recheck_after_fault || !charger->bc12_active)
-			return;
-		active_flag = 0;
-	}
 	if (active_flag && charger->recheck_after_fault) {
 		if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1 ||
 		    connector_antiburn_is_triggered())
@@ -733,7 +817,8 @@ static void business_charger_process_online_change(struct business_charger *char
 	}
 	(void)update_usb_pd_type(charger);
 	/* An online transition still matters when the type remains unknown. */
-	business_usb_psy_event_process(charger->usb_psy_info);
+	if (last_type == charger->real_type)
+		business_usb_psy_event_process(charger->usb_psy_info);
 	business_charger_process_usb_sns_func(charger, event, &active_flag);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE, event,
 				  active_flag);
@@ -1349,7 +1434,9 @@ static void business_charger_process_event(struct business_charger *charger)
 
 			mca_log_info("event_node->event: %d\n",
 				     event_node->event);
+			business_charger_resume_usb_retry(charger, event_node->event);
 			switch (event_node->event) {
+			case BUSINESS_USB_RESCAN:
 			case MCA_EVENT_USB_DISCONNECT:
 			case MCA_EVENT_USB_CONNECT:
 				business_charger_process_online_change(
@@ -1899,7 +1986,7 @@ static int business_charger_sysfs_create_group(struct business_charger *charger)
 
 static void business_charger_sysfs_remove_group(struct device *dev)
 {
-	mca_sysfs_remove_link_group(SYSFS_DEV_1, "charge_common", dev,
+	mca_sysfs_remove_link_group(SYSFS_DEV_1, "charger_common", dev,
 				    &bussiness_charger_sysfs_attr_group);
 }
 
@@ -2136,6 +2223,7 @@ static void business_charger_quiesce(struct business_charger *charger)
 	cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
 	cancel_delayed_work_sync(&charger->wireless_rerun_usb_sns_work);
 	cancel_delayed_work_sync(&charger->pmic_init_done_notify_work);
+	cancel_delayed_work_sync(&charger->usb_rescan_work);
 	/* No producer or consumer can touch this list now. */
 	list_for_each_entry_safe(event, next, &charger->header, lnode) {
 		list_del(&event->lnode);
@@ -2177,6 +2265,7 @@ static int business_charger_probe(struct platform_device *pdev)
 			  business_charger_report_quick_charge_type_work);
 	INIT_DELAYED_WORK(&charger->wireless_rerun_usb_sns_work,
 			  business_charger_wireless_rerun_usb_sns_work);
+	INIT_DELAYED_WORK(&charger->usb_rescan_work, business_charger_usb_rescan_work);
 	INIT_DELAYED_WORK(&charger->pmic_init_done_notify_work,
 			  business_charger_pmic_init_done_notify_work);
 

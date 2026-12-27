@@ -28,7 +28,7 @@ struct business_charger {
  void *dev,*event_task,*online_wake_lock;
  struct list_head header;
  struct delayed_work delay_report_status_work,delay_enable_rx_work,reset_rx_work;
- struct delayed_work report_quick_charge_type_work,wireless_rerun_usb_sns_work,pmic_init_done_notify_work;
+ struct delayed_work report_quick_charge_type_work,wireless_rerun_usb_sns_work,pmic_init_done_notify_work,usb_rescan_work;
 };
 static int allocations,queues,drains,notifiers,task_stops,wake_stops,log_stops,sys_stops,debug_stops;
 static int g_business_charger_log_ops,stop_flag,boot_queries,wait_calls;
@@ -53,7 +53,7 @@ static void business_charger_sysfs_remove_group(void *dev) { sys_stops++; }
 static void mca_debugfs_remove_group(const char *n,void *owner) { debug_stops++; }
 static void mca_log_charge_log_unregister(int t,void *ops,void *owner) { log_stops++; }
 static void kthread_stop(void *task) { assert(current->stopping && !current->notifiers_registered);task_stops++; }
-static void wakeup_source_unregister(void *wake) { assert(drains%6==0);wake_stops++; }
+static void wakeup_source_unregister(void *wake) { assert(drains%7==0);wake_stops++; }
 static bool kthread_should_stop(void) { return stop_flag; }
 #define wait_event_interruptible(q,condition) ({wait_calls++;stop_flag=1;assert(condition);0;})
 static void business_charger_process_online_change(void *c,int e) { boot_queries++; }
@@ -72,18 +72,18 @@ int main(void)
  business_charger_add_event_node(3,NULL,4,&c);assert(allocations==3);
  business_charger_queue(&c,&c.delay_report_status_work,0);assert(queues==1);
  business_charger_quiesce(&c);
- assert(allocations==0 && list_empty(&c.header) && drains==6 && notifiers==6);
+ assert(allocations==0 && list_empty(&c.header) && drains==7 && notifiers==6);
  assert(task_stops==1 && wake_stops==1 && sys_stops==1 && debug_stops==1 && log_stops==1);
  business_charger_add_event_node(1,&value,sizeof(value),&c);assert(!allocations);
  business_charger_quiesce(&c);
- assert(drains==12 && notifiers==6 && task_stops==1 && queues==1);
+ assert(drains==14 && notifiers==6 && task_stops==1 && queues==1);
  /* A failed probe that published only two notifiers must unwind only those. */
  struct business_charger partial={.notifiers_registered=3};current=&partial;INIT_LIST_HEAD(&partial.header);
  business_charger_add_event_node(1,&value,sizeof(value),&partial);
- business_charger_quiesce(&partial);assert(notifiers==8 && drains==18 && !allocations);
+ business_charger_quiesce(&partial);assert(notifiers==8 && drains==21 && !allocations);
  /* kthread_stop must wake the idle wait and exit without processing another event. */
  stop_flag=0;business_charger_event_thread(&partial);
  assert(wait_calls==1 && boot_queries==1);
  stop_flag=1;business_charger_event_thread(&partial);assert(boot_queries==1);
- puts("PASS business teardown: event ownership, partial notifier unwind, six workers, idle thread stop and idempotent cleanup");
+ puts("PASS business teardown: event ownership, partial notifier unwind, seven workers, idle thread stop and idempotent cleanup");
 }
