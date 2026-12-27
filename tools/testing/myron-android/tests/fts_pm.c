@@ -201,6 +201,11 @@ int main(void)
 	mode(&t);
 	assert(!t.fod.running && !wake_depth && !t.fod_faults);
 	mode(&t);
+	/* A second quick rearm, this time with both mode workers frozen. */
+	assert(fod_press_status_store(dev, NULL, "0", 1) == 1);
+	assert(fod_press_status_store(dev, NULL, "1", 1) == 1);
+	assert(!fts_suspend(dev) && t.fod.running && !mask_depth && wake_depth == 1);
+	assert(!fts_resume(dev) && wake_depth == 1 && notify == 4);
 	fts_irq_thread(158, &t);
 	jiffies = t.release_at - 1;
 	fts_fod_release_work(&t.release_work.work);
@@ -227,9 +232,11 @@ int main(void)
 	pins = -EIO;
 	before = bus;
 	assert(fts_resume(dev) == -EIO && !wake_depth && mask_depth && bus == before);
+	fts_recover_work(&t.recover.work);
+	assert(t.retry_pins && mask_depth && bus == before);
 	pins = 0;
 	fts_recover_work(&t.recover.work);
-	assert(!mask_depth && !fts_fod_dirty(&t.fod) && reports == 2);
+	assert(!t.retry_pins && !mask_depth && !fts_fod_dirty(&t.fod) && reports == 2);
 	panel(&t, DRM_PANEL_EVENT_UNBLANK, false);
 	panel(&t, DRM_PANEL_EVENT_BLANK, false);
 	regs[0xcf] = 0x80;

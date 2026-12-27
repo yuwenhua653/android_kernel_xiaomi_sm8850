@@ -76,6 +76,7 @@ struct fts_myron {
 	void *panel_cookie;
 	struct pid *requester;
 	bool display_off, fod_ready, restore_pending, rearm_pending;
+	bool own_wakeup, retry_pins;
 	u32 fod_faults;
 };
 
@@ -542,9 +543,14 @@ static void fts_fod_setup(struct fts_myron *ts)
 				      GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	if (ret)
 		goto remove_device;
-	ret = device_init_wakeup(dev, true);
-	if (ret)
-		goto remove_device;
+	if (!device_can_wakeup(dev)) {
+		ret = device_init_wakeup(dev, true);
+		if (ret) {
+			device_init_wakeup(dev, false);
+			goto remove_device;
+		}
+		ts->own_wakeup = true;
+	}
 	mutex_lock(&ts->lock);
 	ts->fod_ready = true;
 	mod_delayed_work(system_freezable_wq, &ts->panel_work, 0);
@@ -575,7 +581,8 @@ static void fts_fod_teardown(struct fts_myron *ts)
 	ts->panel_cookie = NULL;
 	ts->fod_ready = false;
 	mutex_unlock(&ts->lock);
-	device_init_wakeup(&ts->spi->dev, false);
+	if (ts->own_wakeup)
+		device_init_wakeup(&ts->spi->dev, false);
 	device_unregister(ts->touch_dev);
 	class_destroy(ts->touch_class);
 }
@@ -658,8 +665,11 @@ static void fts_recover_work(struct work_struct *work)
 	mutex_lock(&ts->lock);
 	if (ts->suspended || ts->stopping)
 		goto out;
+	ret = ts->retry_pins ? pinctrl_select_state(ts->pinctrl, ts->pins_active) : 0;
+	ts->retry_pins = !!ret;
 	/* Never reset, enter a bootloader, or write to an unidentified chip. */
-	ret = fts_identify(ts);
+	if (!ret)
+		ret = fts_identify(ts);
 	if (!ret && fts_fod_dirty(&ts->fod))
 		ret = fts_fod_leave(ts, &ts->fod);
 	if (!ret)
@@ -899,8 +909,14 @@ static int fts_suspend(struct device *dev)
 	struct fts_myron *ts = spi_get_drvdata(to_spi_device(dev));
 
 	mutex_lock(&ts->lock);
-	if (ts->fod_ready)
+	if (ts->fod_ready) {
 		fts_fod_sync(ts);
+		/* A coalesced HAL replacement first leaves the old session.
+		 * Its queued rearm cannot run until freezable workers thaw.
+		 */
+		if (!ts->fod.running && fts_fod_wanted(ts))
+			fts_fod_sync(ts);
+	}
 	ts->suspended = true;
 	if (!ts->fod.running)
 		fts_mask_irq(ts);
@@ -921,6 +937,7 @@ static int fts_resume(struct device *dev)
 	mutex_lock(&ts->lock);
 	ts->suspended = false;
 	ret = pinctrl_select_state(ts->pinctrl, ts->pins_active);
+	ts->retry_pins = !!ret;
 	if (!ret && ts->fod.running && fts_fod_wanted(ts)) {
 		fts_unmask_irq(ts);
 		goto done;
