@@ -2234,6 +2234,25 @@ static bool mca_quick_charge_check_chg_done(struct mca_quick_charge_info *info)
 		(info->proc_data.vbat[FG_IC_SLAVE] < info->recharge_vbat));
 }
 
+/* A prior event cannot authorize a later session or a missing provider.
+ * All queries here are cached. Neither this nor the monitor issues MAC reads.
+ */
+static bool mca_quick_charge_pack_ready(struct mca_quick_charge_info *info)
+{
+	int auth = 0, missing = 1;
+
+	if (strategy_class_fg_is_chip_ok() <= 0 ||
+	    mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+			STRATEGY_STATUS_TYPE_FG_BATT_MATCH, &auth))
+		auth = 0;
+	if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BMD,
+			STRATEGY_STATUS_TYPE_BMD_BATT_MISSING, &missing))
+		missing = 1;
+	WRITE_ONCE(info->batt_auth, auth == 1);
+	WRITE_ONCE(info->batt_missing, missing != 0);
+	return auth == 1 && !missing;
+}
+
 static void
 mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 {
@@ -2253,11 +2272,8 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 			return;
 	}
 
-	/* if fg i2c error, don't do pre charge check */
-	if (!strategy_class_fg_is_chip_ok()) {
-		mca_log_info("fg i2c error, exit pre charge check\n");
+	if (!mca_quick_charge_pack_ready(info))
 		return;
-	}
 
 	platform_class_cp_get_present(CP_ROLE_MASTER, &cp_present);
 	if (!cp_present) {
@@ -2274,18 +2290,6 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 		info->proc_data.charge_flag = MCA_QUICK_CHG_STS_CHARGE_FAILED;
 		return;
 	}
-	if (!info->batt_auth || info->batt_missing) {
-		(void)mca_strategy_func_get_status(
-			STRATEGY_FUNC_TYPE_FG,
-			STRATEGY_STATUS_TYPE_FG_BATT_MATCH, &info->batt_auth);
-		(void)mca_strategy_func_get_status(
-			STRATEGY_FUNC_TYPE_BMD,
-			STRATEGY_STATUS_TYPE_BMD_BATT_MISSING,
-			&info->batt_missing);
-		mca_log_err("check batt auth: %d, batt missing: %d\n",
-			    info->batt_auth, info->batt_missing);
-	}
-
 	if (info->force_stop || !info->cur_support_mode ||
 	    !info->sysfs_data.chg_enable || info->taper_done_no_retry ||
 	    !info->batt_auth || info->batt_missing)
@@ -3592,8 +3596,8 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 	if (READ_ONCE(info->stopping))
 		return;
 
-	if (!strategy_class_fg_is_chip_ok()) {
-		mca_log_info("fg i2c error, exit quick charging\n");
+	if (!mca_quick_charge_pack_ready(info)) {
+		mca_log_info("battery state not confirmed, exit quick charging\n");
 		goto out;
 	}
 
@@ -3747,7 +3751,10 @@ static int mca_quick_charge_process_event(int event, int value, void *data)
 			mca_log_err("disconnect gauge fastcharge failed: %d\n", ret);
 		return ret;
 	case MCA_EVENT_BATT_AUTH_PASS:
-		info->batt_auth = 1;
+	case MCA_EVENT_BATT_AUTH_RECHECK:
+		if (!mca_quick_charge_pack_ready(info) &&
+		    info->proc_data.charge_flag == MCA_QUICK_CHG_STS_CHARGING)
+			mca_quick_charge_force_stop_charging(info);
 		break;
 	case MCA_EVENT_CHARGE_TYPE_CHANGE:
 		mca_log_info("change type change event %d cur %d\n", value,

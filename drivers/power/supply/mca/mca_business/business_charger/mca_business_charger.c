@@ -495,7 +495,8 @@ business_charger_report_quick_charge_type_work(struct work_struct *work)
 			     report_quick_charge_type_work.work);
 	int icon_type;
 
-	if (!charger->bc12_active || charger->real_type != XM_CHARGER_TYPE_PPS)
+	if (!charger->bc12_active || READ_ONCE(charger->recheck_after_fault) ||
+	    charger->real_type != XM_CHARGER_TYPE_PPS)
 		return;
 	icon_type = business_charger_pps_icon(charger);
 	business_charger_report_wired_quick_charge_type(charger, icon_type);
@@ -508,6 +509,14 @@ static void business_charger_update_wired_quick_charge_type(
 
 	if (!charger->bc12_active)
 		return;
+
+	/* An intervening health or authentication event cannot complete the
+	 * cable recheck. Do not query adapter power while the path is blocked.
+	 */
+	if (READ_ONCE(charger->recheck_after_fault) || charger->abnormal_info.asuint32) {
+		business_charger_report_wired_quick_charge_type(charger, icon_type);
+		return;
+	}
 
 	switch (charger->real_type) {
 	case XM_CHARGER_TYPE_SDP:
@@ -700,14 +709,14 @@ static void business_charger_process_online_change(struct business_charger *char
 		if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1 ||
 		    connector_antiburn_is_triggered())
 			return;
-		charger->recheck_after_fault = false;
+		WRITE_ONCE(charger->recheck_after_fault, false);
 	}
 	if (!active_flag)
 		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
 	charger->bc12_active = active_flag;
 	mca_log_info("online %d\n", active_flag);
 	if (!active_flag) {
-		charger->recheck_after_fault = false;
+		WRITE_ONCE(charger->recheck_after_fault, false);
 		charger->pd_type = 0;
 		charger->dam_test_flag = 0;
 		WRITE_ONCE(charger->wired_qucik_charge_type, ADP_ICON_TYPE_NORMAL);
@@ -1145,21 +1154,33 @@ business_charger_process_batt_btb_change(struct business_charger *charger,
 				  batt_missing);
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS, event,
 				  batt_missing);
+	/* BTB can change without a new adapter type or capability event. */
+	if (charger->bc12_active) {
+		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
+		business_charger_update_wired_quick_charge_type(charger);
+	}
 }
 
-static void
-business_charger_process_batt_auth_pass(struct business_charger *charger,
-					unsigned int event)
+static void business_charger_sync_auth(struct business_charger *charger, unsigned int event)
 {
-	mca_log_err("reviced batt_auth pass\n");
-	charger->abnormal_info.batt_auth_failed = 0;
-	business_charger_update_wired_quick_charge_type(charger);
-	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_CHARGE, event, true);
-	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE, event, true);
-	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS, event,
-				  true);
-	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS, event,
-				  true);
+	int match = 0;
+	bool valid;
+
+	valid = !mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+			STRATEGY_STATUS_TYPE_FG_BATT_MATCH, &match) && match == 1;
+	charger->abnormal_info.batt_auth_failed = !valid;
+	mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
+				  MCA_EVENT_BATT_AUTH_RECHECK, valid);
+	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+				  MCA_EVENT_BATT_AUTH_RECHECK, valid);
+	if (valid && event == MCA_EVENT_BATT_AUTH_PASS) {
+		mca_strategy_func_process(STRATEGY_FUNC_TYPE_BASIC_WIRELESS, event, true);
+		mca_strategy_func_process(STRATEGY_FUNC_TYPE_QUICK_WIRELESS, event, true);
+	}
+	if (charger->bc12_active) {
+		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
+		business_charger_update_wired_quick_charge_type(charger);
+	}
 }
 
 static void
@@ -1191,13 +1212,20 @@ business_charger_process_antiburn_change(struct business_charger *charger,
 	 * sample. Use the regular connection path and all its protection gates.
 	 */
 	if (antiburn) {
-		charger->recheck_after_fault = charger->bc12_active;
+		WRITE_ONCE(charger->recheck_after_fault, charger->bc12_active);
+		cancel_delayed_work_sync(&charger->report_quick_charge_type_work);
 		if (charger->bc12_active)
 			business_charger_report_wired_quick_charge_type(charger, ADP_ICON_TYPE_NORMAL);
 		return;
 	}
-	if (charger->recheck_after_fault && charger->bc12_active)
+	if (charger->recheck_after_fault && charger->bc12_active) {
 		business_charger_process_online_change(charger, MCA_EVENT_USB_CONNECT);
+		return;
+	}
+	/* The first valid NTC sample also clears the initial sensor fault.
+	 * No stop event preceded it, so only the display needs refreshing.
+	 */
+	business_charger_update_wired_quick_charge_type(charger);
 }
 
 static void business_charger_mievent_report_cp_vbat_ovp(void)
@@ -1411,10 +1439,11 @@ static void business_charger_process_event(struct business_charger *charger)
 				business_charger_process_batt_btb_change(
 					charger, event_node->event,
 					event_node->data);
+				business_charger_sync_auth(charger, MCA_EVENT_BATT_AUTH_RECHECK);
 				break;
 			case MCA_EVENT_BATT_AUTH_PASS:
-				business_charger_process_batt_auth_pass(
-					charger, event_node->event);
+			case MCA_EVENT_BATT_AUTH_RECHECK:
+				business_charger_sync_auth(charger, event_node->event);
 				break;
 			case MCA_EVENT_LPD_STATUS_CHANGE:
 				business_charger_process_lpd_status_change(
@@ -2137,6 +2166,7 @@ static int business_charger_probe(struct platform_device *pdev)
 	init_waitqueue_head(&charger->wait_que);
 	charger->abnormal_info.asuint32 = 0;
 	charger->abnormal_info.batt_auth_failed = 1;
+	charger->abnormal_info.batt_missing = 1;
 	INIT_DELAYED_WORK(&charger->delay_report_status_work,
 			  business_charger_wireless_report_status_work);
 	INIT_DELAYED_WORK(&charger->delay_enable_rx_work,
@@ -2228,6 +2258,9 @@ static int business_charger_probe(struct platform_device *pdev)
 		charger->event_task = NULL;
 		goto fail;
 	}
+	/* BMD or FG can bind before our notifier thread. Recover both snapshots. */
+	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BMD, MCA_EVENT_BMD_RESAMPLE, 0);
+	business_charger_add_event_node(MCA_EVENT_BATT_AUTH_RECHECK, NULL, 0, charger);
 	business_charger_queue(charger, &charger->wireless_rerun_usb_sns_work,
 			       msecs_to_jiffies(2500));
 	business_charger_queue(charger, &charger->pmic_init_done_notify_work, 0);

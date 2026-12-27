@@ -276,6 +276,58 @@ static void strategy_fg_set_fake_temp(struct strategy_fg *info, int val)
 	}
 }
 
+/* A real authorization write and matching battery power are both required.
+ * A queued PASS, the compatibility sysfs node and debug overrides are never
+ * credentials. Keep the confirmed result so late subscribers can query it
+ * without issuing a new manufacturer command on each control loop.
+ */
+static int strategy_fg_update_auth(struct strategy_fg *fg, int role, int val)
+{
+	bool dual = fg->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX;
+	bool passed;
+	int match = 0, ret;
+
+	if (role != FG_IC_MASTER && (role != FG_IC_SLAVE || !dual))
+		return -ENODEV;
+	mutex_lock(&fg->auth_lock);
+	fg->auth_power_matched = false;
+	ret = platform_fg_ops_set_authentic(role, val);
+	if (role == FG_IC_MASTER)
+		fg->batt_auth = !ret && val == 1;
+	else
+		fg->batt_slave_auth = !ret && val == 1;
+
+	if (!ret && fg->batt_auth == 1 && (!dual || fg->batt_slave_auth == 1) &&
+	    fg->fake_bap_match < 0) {
+		ret = strategy_fg_check_battery_adapt_power(fg, &match);
+		fg->auth_power_matched = !ret && match == 1;
+	}
+	passed = fg->auth_power_matched;
+	mutex_unlock(&fg->auth_lock);
+	mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+			       passed ? MCA_EVENT_BATT_AUTH_PASS : MCA_EVENT_BATT_AUTH_RECHECK,
+			       NULL);
+	return ret;
+}
+
+static int strategy_fg_confirmed_auth(struct strategy_fg *fg, int *valid)
+{
+	int primary = 0, secondary = 0, ret = 0;
+	bool dual = fg->cfg.fg_type > MCA_FG_TYPE_SINGLE_NUM_MAX;
+
+	*valid = 0;
+	mutex_lock(&fg->auth_lock);
+	if (fg->auth_power_matched && fg->fake_bap_match < 0 &&
+	    READ_ONCE(fg->fg_init_flag) && !READ_ONCE(fg->fg_error)) {
+		ret = platform_fg_ops_get_authentic(FG_IC_MASTER, &primary);
+		if (!ret && dual)
+			ret = platform_fg_ops_get_authentic(FG_IC_SLAVE, &secondary);
+		*valid = !ret && primary == 1 && (!dual || secondary == 1);
+	}
+	mutex_unlock(&fg->auth_lock);
+	return ret;
+}
+
 static ssize_t strategy_fg_sysfs_store(struct device *dev,
 					    struct device_attribute *attr,
 					    const char *buf, size_t count)
@@ -283,7 +335,6 @@ static ssize_t strategy_fg_sysfs_store(struct device *dev,
 	struct strategy_fg *info = dev_get_drvdata(dev);
 	struct mca_sysfs_attr_info *attr_info;
 	int val, ret;
-	int match = 0;
 
 	if (!info)
 		return -1;
@@ -296,33 +347,14 @@ static ssize_t strategy_fg_sysfs_store(struct device *dev,
 
 	switch (attr_info->sysfs_attr_name) {
 	case FG_PROP_MAIN_AUTH:
-		if (kstrtoint(buf, 10, &val))
-			return -EINVAL;
-		ret = platform_fg_ops_set_authentic(FG_IC_MASTER, val);
-		if (ret)
-			return ret;
-		info->batt_auth = val;
-		ret = strategy_fg_check_battery_adapt_power(info, &match);
-		if (ret)
-			return ret;
-		if (val && info->cfg.fg_type <= MCA_FG_TYPE_SINGLE_NUM_MAX &&
-		    match)
-			mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
-					       MCA_EVENT_BATT_AUTH_PASS, NULL);
-		break;
 	case FG_PROP_SLAVE_AUTH:
-		if (kstrtoint(buf, 10, &val))
+		if (kstrtoint(buf, 10, &val) || (val != 0 && val != 1))
 			return -EINVAL;
-		ret = platform_fg_ops_set_authentic(FG_IC_SLAVE, val);
+		ret = strategy_fg_update_auth(info,
+			attr_info->sysfs_attr_name == FG_PROP_MAIN_AUTH ?
+				FG_IC_MASTER : FG_IC_SLAVE, val);
 		if (ret)
 			return ret;
-		info->batt_slave_auth = val;
-		ret = strategy_fg_check_battery_adapt_power(info, &match);
-		if (ret)
-			return ret;
-		if (info->batt_auth && info->batt_slave_auth && match)
-			mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
-					       MCA_EVENT_BATT_AUTH_PASS, NULL);
 		break;
 	case FG_PROP_BATT_INDEX:
 		if (kstrtoint(buf, 10, &val))
@@ -338,7 +370,11 @@ static ssize_t strategy_fg_sysfs_store(struct device *dev,
 	case FG_PROP_BATT_POWER_MATCH:
 		if (kstrtoint(buf, 10, &val))
 			return -EINVAL;
+		mutex_lock(&info->auth_lock);
 		info->fake_bap_match = val;
+		info->auth_power_matched = false;
+		mutex_unlock(&info->auth_lock);
+		mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, MCA_EVENT_BATT_AUTH_RECHECK, NULL);
 		mca_log_info("set fake_bap_match: %d\n", val);
 		break;
 	case FG_PROP_FAKE_SOC:
@@ -2670,6 +2706,8 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 			mca_log_info("FG ready: retry deferred charging consumers\n");
 			bus_for_each_dev(&platform_bus_type, NULL, NULL,
 					 strategy_fg_attach_ready_consumer);
+			mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO,
+					       MCA_EVENT_BATT_AUTH_RECHECK, NULL);
 		}
 	}
 
@@ -3786,8 +3824,6 @@ static int strategy_fg_ops_get_temp_offset_flag(void *data, int *flag)
 static int strategy_fg_get_status(int status, void *value, void *data)
 {
 	struct strategy_fg *fg = (struct strategy_fg *)data;
-	int match = 0;
-	int ret;
 
 	if (!value || !fg)
 		return -1;
@@ -3797,12 +3833,7 @@ static int strategy_fg_get_status(int status, void *value, void *data)
 		*(int *)value = fg->first_termination;
 		return 0;
 	case STRATEGY_STATUS_TYPE_FG_BATT_MATCH:
-		*(int *)value = 0;
-		ret = strategy_fg_check_battery_adapt_power(fg, &match);
-		if (ret)
-			return ret;
-		*(int *)value = match & fg->batt_auth;
-		return 0;
+		return strategy_fg_confirmed_auth(fg, value);
 	default:
 		return -1;
 	}
@@ -4255,6 +4286,7 @@ static int strategy_fg_probe(struct platform_device *pdev)
 		mca_log_err("out of memory\n");
 		return -ENOMEM;
 	}
+	mutex_init(&fg->auth_lock);
 	fg->dev = &pdev->dev;
 	platform_set_drvdata(pdev, fg);
 	ret = strategy_fg_parse_dt(fg);

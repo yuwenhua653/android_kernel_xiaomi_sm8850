@@ -22,6 +22,7 @@
 #include <linux/iio/consumer.h>
 #include <linux/power_supply.h>
 #include <linux/ktime.h>
+#include <linux/mutex.h>
 #include "mca_battery_shutdown.h"
 #include <mca/platform/platform_fg_ic_ops.h>
 
@@ -265,6 +266,8 @@ struct strategy_fg {
 	int fake_temp;
 	int fake_dod_count;
 	bool enable_rollback;
+	struct mutex auth_lock;
+	bool auth_power_matched;
 	int batt_auth;
 	int batt_slave_auth;
 	struct fg_batt_info batt_info;

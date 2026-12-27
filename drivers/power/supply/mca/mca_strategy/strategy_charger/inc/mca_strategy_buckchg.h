@@ -118,6 +118,8 @@ struct strategy_buckchg_proc_data {
 	bool is_pd_9v;
 	ktime_t eu_start_time;
 	int num_pwr_caps;
+	unsigned int pdo_retries_left;
+	unsigned long pdo_retry_after;
 };
 
 struct mca_smartchg_data {

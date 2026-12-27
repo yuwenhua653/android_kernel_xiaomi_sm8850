@@ -217,6 +217,7 @@ struct fp_device {
 	struct workqueue_struct *screen_state_wq;
 	struct wakeup_source *wakesrc;
 	struct delayed_work screen_state_dw;
+	unsigned int panel_retries;
 	struct input_dev *input;
 	struct notifier_block notifier;
 	const char *vendor_names;

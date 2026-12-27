@@ -54,7 +54,6 @@
 #include <linux/timekeeping.h>
 #include <mca/common/mca_charge_mievent.h>
 #include <mca/common/mca_workqueue.h>
-#include <mca/common/mca_smem.h>
 #include <mca/common/mca_event.h>
 
 #ifndef MCA_LOG_TAG
@@ -63,7 +62,7 @@
 
 #define CHECK_VBUS_9V_HIGH_TH 7600
 #define CHECK_VBUS_5V_LOW_TH 6000
-#define DEFAULT_PD_CURRENT_MA 500
+#define BUCK_PDO_RETRIES 3
 #define SW_CV_FCC_STEP_DEFAULT 50
 #define SW_CV_FV_STEP_DEFAULT 5
 #define SW_CV_FV_COMP_TEMP_LOW 180
@@ -406,43 +405,25 @@ strategy_buckchg_process_multi_input_limit(struct strategy_buckchg_dev *info,
 	return 0;
 }
 
-static bool buck_pd_type(int type);
-
 static int strategy_buckchg_input_limit(struct mca_votable *votable, void *data,
 					int effective_result,
 					const char *effective_client)
 {
 	struct strategy_buckchg_dev *info = data;
-	struct timespec64 ts;
-	int is_zero_speed = 0;
-	int result = effective_result;
 
 	if (!data || READ_ONCE(info->stopping))
 		return -ESHUTDOWN;
 
-	ktime_get_boottime_ts64(&ts);
-	if ((u64)ts.tv_sec < 60) {
-		int zero_speed = mca_qcom_smem_is_zero_speed();
-
-		if (zero_speed >= 0)
-			is_zero_speed = zero_speed;
-		if (is_zero_speed && effective_result > STATEGY_INPUT_DEFAULT_VALUE &&
-		    (!buck_pd_type(info->proc_data.real_type) || info->pwr_cap.nums)) {
-			result = effective_result < 1500 ? 1500 :
-							   effective_result;
-			mca_log_err(
-				"is_zero_speed, result = %d, effective_result = %d\n",
-				result, effective_result);
-		}
-	}
-
-	mca_log_err("set input current %d\n", result);
+	/* A boot-time current floor would override the minimum selected for
+	 * a low-power source, missing battery or other active restriction.
+	 */
+	mca_log_err("set input current %d\n", effective_result);
 
 	if (info->support_multi_buck)
-		return strategy_buckchg_process_multi_input_limit(info, result);
+		return strategy_buckchg_process_multi_input_limit(info, effective_result);
 
 	return platform_class_buckchg_ops_set_input_curr_lmt(MAIN_BUCK_CHARGER,
-							     result);
+							     effective_result);
 }
 
 static int
@@ -870,6 +851,10 @@ static void strategy_buckchg_start_charging(struct strategy_buckchg_dev *info)
 	mca_log_info("start charging\n");
 	strategy_buck_update_req_volt(info);
 	cancel_delayed_work_sync(&info->monitor_work);
+	/* Only monitor_work consumes the budget. Stop drains it before reset. */
+	info->proc_data.pdo_retries_left = BUCK_PDO_RETRIES;
+	info->proc_data.pdo_retry_after = jiffies +
+		msecs_to_jiffies(CHARGE_MONITOR_WORK_FAST_INTERVAL);
 	strategy_class_buckchg_ops_adc_enable(info, true);
 	strategy_buckchg_queue(info, &info->monitor_work, 0, BUCK_WORK_SYSTEM);
 }
@@ -1042,6 +1027,53 @@ static void buck_refresh_pdos(struct strategy_buckchg_dev *info)
 	info->pwr_cap = next;
 	if (!protocol_class_pd_get_suspend_support_status(TYPEC_PORT_0, &suspend_supported))
 		info->proc_data.pdsuspendsupported = suspend_supported;
+}
+
+static bool buck_needs_pdos(struct strategy_buckchg_dev *info, int type)
+{
+	return (type == XM_CHARGER_TYPE_PD || type == XM_CHARGER_TYPE_PD_VERIFY) &&
+	       READ_ONCE(info->proc_data.real_type) == type &&
+	       READ_ONCE(info->proc_data.online) && !READ_ONCE(info->stopping) &&
+	       !READ_ONCE(info->wls_revchg_en) && !READ_ONCE(info->pwr_cap.nums);
+}
+
+/* The USB type can arrive before the fixed PDOs. If the subsequent cap
+ * notification is lost, the type may never change again on this cable.
+ * Probe only an empty table. A single 5 V offer is already a valid result.
+ */
+static void buck_retry_missing_pdos(struct strategy_buckchg_dev *info)
+{
+	struct strategy_buckchg_proc_data *p = &info->proc_data;
+	struct adapter_power_cap_info probe = { 0 };
+	int type = READ_ONCE(p->real_type);
+	unsigned int actual = 0;
+	int online = 0, verifying = 0;
+
+	if (!p->pdo_retries_left || time_before(jiffies, p->pdo_retry_after) ||
+	    !buck_needs_pdos(info, type))
+		return;
+
+	p->pdo_retries_left--;
+	p->pdo_retry_after = jiffies + msecs_to_jiffies(CHARGE_MONITOR_WORK_NORMAL_INTERVAL);
+	if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1 ||
+	    protocol_class_pd_get_verify_process(TYPEC_PORT_0, &verifying) || verifying ||
+	    protocol_class_get_adapter_power_cap(ADAPTER_PROTOCOL_PD, &probe) ||
+	    !buck_valid_pdos(&probe) || probe.cap[0].min_voltage != STATEGY_CHARGE_VBUS_5V)
+		return;
+
+	if (protocol_class_get_adapter_type(ADAPTER_PROTOCOL_PD, &actual) ||
+	    actual != (unsigned int)type ||
+	    platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online) || online != 1 ||
+	    platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1 ||
+	    !buck_needs_pdos(info, type))
+		return;
+
+	/* Never install the probe or hand its PDOs to another session. The
+	 * serialized charger event thread re-reads the live type and caps.
+	 * A synthetic CAP_CHANGE would force the quick-charge path to stop.
+	 */
+	mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE,
+			       MCA_EVENT_CHARGE_TYPE_CHANGE, &type);
 }
 
 #define PDO_9V_VOLATGE 9000
@@ -1494,6 +1526,19 @@ static void strategy_buckchg_process_pmic_init_done(struct strategy_buckchg_dev 
 	mca_rerun_election(info->vterm_voter);
 }
 
+static void strategy_buckchg_sync_auth(struct strategy_buckchg_dev *info)
+{
+	int match = 0;
+	bool valid;
+
+	valid = !mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+			STRATEGY_STATUS_TYPE_FG_BATT_MATCH, &match) && match == 1;
+	WRITE_ONCE(info->batt_auth, valid);
+	mca_vote(info->input_voltage_voter, "batt_auth", !valid, 0);
+	mca_vote(info->charge_limit_voter, "batt_auth", !valid,
+		 info->chg_batt_auth_failed);
+}
+
 static int strategy_buckchg_process_event(int event, int value, void *data)
 {
 	struct strategy_buckchg_dev *info = data;
@@ -1523,11 +1568,8 @@ static int strategy_buckchg_process_event(int event, int value, void *data)
 		strategy_buckchg_process_batt_btb_change(value, info);
 		break;
 	case MCA_EVENT_BATT_AUTH_PASS:
-		mca_log_err("receive batt_auth event, value %d", value);
-		info->batt_auth = 1;
-		mca_vote(info->input_voltage_voter, "batt_auth", false, 0);
-		mca_vote(info->charge_limit_voter, "batt_auth", false,
-			 info->chg_batt_auth_failed);
+	case MCA_EVENT_BATT_AUTH_RECHECK:
+		strategy_buckchg_sync_auth(info);
 		if (info->proc_data.online)
 			strategy_buckchg_queue(info, &info->monitor_work, 0, BUCK_WORK_MOD);
 		break;
@@ -1877,10 +1919,61 @@ update_aicl_cfg:
 	}
 }
 
+#define VBUS_9V_OVP_VOLTAGE 10000
+
+/* curr_pd_pos is the preferred offer, not confirmation of a 9 V contract.
+ * Neither voltage voter may exceed the existing selected-PDO ceiling. Keep
+ * the 5 V vote safe even if an independent voltage vote drops us back to it.
+ */
+static int buck_fixed_pd_ceiling(struct strategy_buckchg_dev *info, int type, int *limit_5v)
+{
+	struct adapter_power_cap_info caps = info->pwr_cap;
+	int pos = READ_ONCE(info->proc_data.curr_pd_pos);
+	int five = 0, nine = 0, vbus = 0;
+	int i, ceiling, ret;
+
+	if (READ_ONCE(info->stopping) || !READ_ONCE(info->proc_data.online) ||
+	    READ_ONCE(info->proc_data.real_type) != type ||
+	    !buck_valid_pdos(&caps) || pos < 0 || pos >= caps.nums)
+		return 0;
+	for (i = 0; i < caps.nums; i++) {
+		const struct adapter_power_cap *p = &caps.cap[i];
+
+		if (p->max_voltage == STATEGY_CHARGE_VBUS_5V)
+			five = five ? min(five, p->max_current) : p->max_current;
+		else if (p->max_voltage == STATEGY_CHARGE_VBUS_9V)
+			nine = nine ? min(nine, p->max_current) : p->max_current;
+	}
+	if (!five)
+		return 0;
+	ceiling = caps.cap[pos].max_current;
+	if (nine)
+		ceiling = min(ceiling, nine);
+	*limit_5v = min(ceiling, five);
+	if (!nine || ceiling == *limit_5v ||
+	    READ_ONCE(info->proc_data.voltage) != STATEGY_CHARGE_VBUS_9V)
+		return *limit_5v;
+
+	/* Only a higher-current 9 V offer needs an extra measurement. The
+	 * cached VBUS value is still from the previous monitor iteration.
+	 */
+	ret = platform_class_buckchg_ops_get_bus_volt(MAIN_BUCK_CHARGER, &vbus);
+	if (READ_ONCE(info->stopping) || !READ_ONCE(info->proc_data.online) ||
+	    READ_ONCE(info->proc_data.real_type) != type ||
+	    READ_ONCE(info->proc_data.curr_pd_pos) != pos ||
+	    memcmp(&caps, &info->pwr_cap, sizeof(caps)))
+		return 0;
+	if (ret || READ_ONCE(info->proc_data.voltage) != STATEGY_CHARGE_VBUS_9V ||
+	    vbus < CHECK_VBUS_9V_HIGH_TH * 1000 || vbus >= VBUS_9V_OVP_VOLTAGE * 1000)
+		return *limit_5v;
+	return ceiling;
+}
+
 static void
 strategy_buckchg_select_charg_para(struct strategy_buckchg_dev *info)
 {
 	int ibus_limit = CHARGE_SDP_INPUT_DEFAULT;
+	int ibus_5v_limit = 0, pd_ceiling;
 	int ibat_limit = CHARGE_SDP_CHARGE_DEFAULT;
 	int real_type = info->proc_data.real_type;
 #ifdef CONFIG_FACTORY_BUILD
@@ -1969,14 +2062,14 @@ strategy_buckchg_select_charg_para(struct strategy_buckchg_dev *info)
 	case XM_CHARGER_TYPE_PD:
 	case XM_CHARGER_TYPE_PPS:
 	case XM_CHARGER_TYPE_PD_VERIFY:
-		if (!info->pwr_cap.nums || info->proc_data.curr_pd_pos < 0 ||
-		    info->proc_data.curr_pd_pos >= info->pwr_cap.nums) {
+		pd_ceiling = buck_fixed_pd_ceiling(info, real_type, &ibus_5v_limit);
+		if (!pd_ceiling) {
 			ibus_limit = STATEGY_INPUT_DEFAULT_VALUE;
 			ibat_limit = STATEGY_INPUT_DEFAULT_VALUE;
 			break;
 		}
 		if (info->pps_ptf == USBPD_BUCK_DPM_PORT_PPS_PTF_NOT_OVERTEMP) {
-			ibus_limit = CHARGE_PPS_PTF_INPUT_DEFAULT;
+			ibus_limit = min(CHARGE_PPS_PTF_INPUT_DEFAULT, pd_ceiling);
 			ibat_limit = CHARGE_PPS_PTF_CHARGE_DEFAULT;
 		} else {
 			unsigned int in_limit = info->in_pd;
@@ -2009,19 +2102,8 @@ strategy_buckchg_select_charg_para(struct strategy_buckchg_dev *info)
 					     in_limit, chg_limit);
 			}
 
-			ibus_limit =
-				min(in_limit,
-				    (unsigned int)info->pwr_cap
-					    .cap[info->proc_data.curr_pd_pos]
-					    .max_current);
+			ibus_limit = min(in_limit, (unsigned int)pd_ceiling);
 			ibat_limit = chg_limit;
-			if (info->pwr_cap.cap[info->proc_data.curr_pd_pos]
-				    .max_current == 0) {
-				ibus_limit =
-					min(in_limit, DEFAULT_PD_CURRENT_MA);
-				mca_log_info("pdo broadcast abnormal %d \n",
-					     info->proc_data.curr_pd_pos);
-			}
 		}
 		break;
 	default:
@@ -2034,11 +2116,17 @@ strategy_buckchg_select_charg_para(struct strategy_buckchg_dev *info)
 		ibus_limit = min_t(int, ibus_limit, info->batt_type ?
 				   SOC_LIMIT_ICL_BATT_TYPE : SOC_LIMIT_ICL_DEFAULT);
 
-	if (ibus_limit != info->proc_data.ibus_limit) {
+	ibus_5v_limit = ibus_5v_limit ? min(ibus_5v_limit, ibus_limit) : ibus_limit;
+	if (ibus_limit != info->proc_data.ibus_limit ||
+	    mca_get_client_vote(info->buck_5v_in_voter, "wire_chg_type") != ibus_5v_limit)
 		mca_vote(info->buck_5v_in_voter, "wire_chg_type", true,
-			 ibus_limit);
+			 ibus_5v_limit);
+	if (ibus_limit != info->proc_data.ibus_limit ||
+	    (buck_pd_type(real_type) &&
+	     mca_get_client_vote(info->buck_9v_in_voter, "wire_chg_type") != ibus_limit))
 		mca_vote(info->buck_9v_in_voter, "wire_chg_type", true,
 			 ibus_limit);
+	if (ibus_limit != info->proc_data.ibus_limit) {
 		mca_vote(info->input_limit_voter, "subpmic_hw", false,
 			 0); //avoid vote default vaule
 		info->proc_data.ibus_limit = ibus_limit;
@@ -2148,7 +2236,6 @@ static void strategy_buck_update_req_volt(struct strategy_buckchg_dev *info)
 	return 0;
 }*/
 
-#define VBUS_9V_OVP_VOLTAGE 10000
 #define VBUS_5V_OVP_VOLTAGE 7500
 #define PMIC_INDUCTOR_SECURE_ICL 1000
 static void
@@ -2639,6 +2726,7 @@ static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 		work, struct strategy_buckchg_dev, monitor_work.work);
 	int interval = CHARGE_MONITOR_WORK_NORMAL_INTERVAL;
 	int quick_charge_status = MCA_QUICK_CHG_STS_CHARGE_FAILED;
+	int qc_ret;
 	int input_suspned = 0;
 	int chg_en = 0, system_soc;
 	int vterm = 0;
@@ -2697,9 +2785,9 @@ static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 	}
 
 qc_status:
-	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
-					   STRATEGY_STATUS_TYPE_QC_CHARGE_STS,
-					   &quick_charge_status);
+	qc_ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_QUICK_CHARGE,
+					      STRATEGY_STATUS_TYPE_QC_CHARGE_STS,
+					      &quick_charge_status);
 	if (quick_charge_status == MCA_QUICK_CHG_STS_CHARGING) {
 		info->cold_hot_zone_cnt = 0;
 		goto out;
@@ -2779,6 +2867,9 @@ qc_status:
 
 	if (quick_charge_status == MCA_QUICK_CHG_STS_CHARGE_DONE)
 		interval = CHARGE_MONITOR_WORK_FAST_INTERVAL;
+	else if (!qc_ret && (quick_charge_status == MCA_QUICK_CHG_STS_NO_CHARGING ||
+			     quick_charge_status == MCA_QUICK_CHG_STS_CHARGE_FAILED))
+		buck_retry_missing_pdos(info);
 
 out:
 	strategy_buckchg_queue(info, &info->monitor_work, msecs_to_jiffies(interval), BUCK_WORK_SYSTEM);
@@ -3639,6 +3730,8 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 	info->proc_data.voltage = STATEGY_CHARGE_VBUS_5V;
 	info->hvdcp_allow_flag = 0;
 	info->vbat_ov_count = 0;
+	/* Do not assume a present battery until both BTBs have been sampled. */
+	strategy_buckchg_process_batt_btb_change(1, info);
 	info->charge_if_ops = devm_kmemdup(info->dev, &g_strategy_buckchg_if_ops,
 					 sizeof(g_strategy_buckchg_if_ops), GFP_KERNEL);
 	info->smartchg_ops = devm_kmemdup(info->dev, &g_buck_smartchg_if_ops,
@@ -3674,6 +3767,10 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 	if (ret)
 		goto fail;
 	info->panel_registered = true;
+
+	/* Registration may follow the one-shot initial BTB/auth notifications. */
+	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BMD, MCA_EVENT_BMD_RESAMPLE, 0);
+	mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, MCA_EVENT_BATT_AUTH_RECHECK, NULL);
 
 	ret = platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online);
 	if (!ret && online) {

@@ -105,6 +105,9 @@ enum mca_event_code {
 	MCA_EVENT_PEN_PPE_HALL_CHANGE = 0x50,
 	MCA_EVENT_SBU_LPD_CHANGE = 0x51,
 	MCA_EVENT_MAX = 0x52,
+	/* Local notifications only. Preserve all firmware event IDs and MAX. */
+	MCA_EVENT_BATT_AUTH_RECHECK = 0x100,
+	MCA_EVENT_BMD_RESAMPLE = 0x101,
 };
 
 enum MCA_BATT_CHGR_STATUS_TYPE {
