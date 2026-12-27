@@ -558,12 +558,32 @@ static int qcom_subpmic_get_otg_boost_enable_status(void *data, int *val)
 static int qcom_subpmic_get_online(void *data, int *online)
 {
 	struct qcom_subpmic *sc = data;
+	u32 epoch;
+	int value, rc;
 
 	if (!sc || !online)
 		return -EINVAL;
-	if (READ_ONCE(sc->stopping) || !mca_adsp_glink_is_up())
+	epoch = READ_ONCE(sc->link_epoch);
+	if (!qcom_subpmic_session_valid(sc, epoch))
 		return -ENOTCONN;
-	return qcom_subpmic_read_usb_online(online);
+	rc = qcom_subpmic_read_usb_online(&value);
+	if (rc)
+		return rc;
+
+	/* A USB notification can precede the PMIC's ONLINE falling edge.
+	 * A later gauge/psy read is only a hint: let the existing worker
+	 * sample again before it changes state or notifies any consumer.
+	 */
+	mutex_lock(&sc->state_lock);
+	if (!qcom_subpmic_session_valid(sc, epoch)) {
+		mutex_unlock(&sc->state_lock);
+		return -ENOTCONN;
+	}
+	if (!value && sc->online_valid && sc->online)
+		queue_delayed_work(sc->workqueue, &sc->update_usb_type_work, 0);
+	mutex_unlock(&sc->state_lock);
+	*online = value;
+	return 0;
 }
 
 static int qcom_subpmic_get_otg_boost_src(void *data, int *src)
@@ -1029,9 +1049,15 @@ fault:
 	sc->online = 0;
 	mutex_unlock(&sc->state_lock);
 	qcom_subpmic_stop_charge(sc);
-	if (old_online)
+	if (old_online) {
+		/* REAL_TYPE can fail after a valid unplug. Complete the
+		 * same local cleanup even when readiness stays closed.
+		 */
+		protocol_class_pd_set_pd_active(0, 0);
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
 				       MCA_EVENT_USB_DISCONNECT, NULL);
+		pm_relax(sc->dev);
+	}
 	if (qcom_subpmic_session_valid(sc, epoch))
 		queue_delayed_work(sc->workqueue, &sc->update_usb_type_work,
 				   msecs_to_jiffies(500));
@@ -1213,9 +1239,12 @@ static void qcom_subpmic_glink_down_cb(void *priv)
 	cancel_delayed_work(&sc->update_usb_type_work);
 	cancel_delayed_work(&sc->sync_cfg_work);
 	qcom_subpmic_stop_charge(sc);
-	if (online)
+	if (online) {
+		protocol_class_pd_set_pd_active(0, 0);
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
 				       MCA_EVENT_USB_DISCONNECT, NULL);
+		pm_relax(sc->dev);
+	}
 	mca_event_block_notify(MCA_EVENT_CHARGE_STATUS,
 			       SUBPMIC_RAW_CODE_GLINK_DOWN, NULL);
 }

@@ -123,6 +123,10 @@ struct strategy_fg_device {
 	ktime_t sample_start;
 	bool sample_valid;
 	bool paused;
+	/* Owned by monitor_work, reset on reprobe. */
+	int reported_status;
+	int reported_soc;
+	int reported_temp;
 	struct strategy_fg fg;
 };
 
@@ -1477,14 +1481,22 @@ static int strategy_fg_set_clear_count_data(struct strategy_fg *fg)
 
 static void strategy_fg_report_battery_status_changed(struct strategy_fg *fg)
 {
-	static int last_soc, last_temp;
+	struct strategy_fg_device *dev = container_of(fg, struct strategy_fg_device, fg);
 	int batt_temp = fg->batt_temperature / 10;
+	int status = READ_ONCE(fg->chg_status);
 
-	if (fg->batt_ui_soc != last_soc || batt_temp != last_temp) {
-		mca_log_err("ui_soc: %d => %d, temp: %d => %d\n", last_soc,
-			    fg->batt_ui_soc, last_temp, batt_temp);
-		last_soc = fg->batt_ui_soc;
-		last_temp = batt_temp;
+	/* A short unplug can leave both integer readings unchanged.
+	 * A failed STATUS read leaves UNKNOWN and is not an edge.
+	 */
+	if (fg->batt_ui_soc != dev->reported_soc || batt_temp != dev->reported_temp ||
+	    (status != POWER_SUPPLY_STATUS_UNKNOWN && status != dev->reported_status)) {
+		mca_log_info("ui_soc: %d => %d, temp: %d => %d, status: %d => %d\n",
+			     dev->reported_soc, fg->batt_ui_soc, dev->reported_temp,
+			     batt_temp, dev->reported_status, status);
+		if (status != POWER_SUPPLY_STATUS_UNKNOWN)
+			dev->reported_status = status;
+		dev->reported_soc = fg->batt_ui_soc;
+		dev->reported_temp = batt_temp;
 		mca_event_block_notify(MCA_EVENT_TYPE_BATTERY_INFO,
 				       MCA_EVENT_BATTERY_STS_CHANGE, NULL);
 	}

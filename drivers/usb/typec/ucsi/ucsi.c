@@ -672,6 +672,67 @@ static void ucsi_unregister_altmodes(struct ucsi_connector *con, u8 recipient)
 	}
 }
 
+/* Caller must call fwnode_handle_put() after use */
+static struct fwnode_handle *ucsi_find_fwnode(struct ucsi_connector *con)
+{
+	struct fwnode_handle *fwnode;
+	int i = 1;
+
+	device_for_each_child_node(con->ucsi->dev, fwnode)
+		if (i++ == con->num)
+			return fwnode;
+	return NULL;
+}
+
+static bool ucsi_myron_peripheral(struct ucsi_connector *con)
+{
+	return con->num == 1 &&
+		device_property_read_bool(con->ucsi->dev, "qcom,myron-peripheral-only");
+}
+
+/*
+ * Only a successful status read with the complete first word is evidence
+ * of attach/detach. During negotiation a connected partner may temporarily
+ * omit its data flags. Do not convert this into a disconnect. Conversely
+ * stale data flags must never override a cleared CONNECTED bit.
+ *
+ * Look up the switch on demand so late registration does not defer the
+ * Type-C port or hold up charging. The controller is peripheral only.
+ */
+static void ucsi_sync_myron_peripheral(struct ucsi_connector *con, int length)
+{
+	struct fwnode_handle *node;
+	struct usb_role_switch *sw;
+	enum usb_role role;
+	int ret;
+
+	if (length < 4 || !ucsi_myron_peripheral(con))
+		return;
+
+	if (!UCSI_CONSTAT(con, CONNECTED))
+		role = USB_ROLE_NONE;
+	else if (UCSI_CONSTAT(con, PARTNER_FLAG_USB) &&
+		 UCSI_CONSTAT(con, PARTNER_TYPE) == UCSI_CONSTAT_PARTNER_TYPE_DFP)
+		role = USB_ROLE_DEVICE;
+	else
+		return;
+
+	node = ucsi_find_fwnode(con);
+	if (!node)
+		return;
+	sw = fwnode_usb_role_switch_get(node);
+	fwnode_handle_put(node);
+	if (IS_ERR_OR_NULL(sw))
+		return;
+
+	if (usb_role_switch_get_role(sw) != role) {
+		ret = usb_role_switch_set_role(sw, role);
+		if (ret)
+			dev_warn_ratelimited(con->ucsi->dev, "myron-usb: role failed: %d\n", ret);
+	}
+	usb_role_switch_put(sw);
+}
+
 static int ucsi_get_connector_status(struct ucsi_connector *con, bool conn_ack)
 {
 	u64 command = UCSI_GET_CONNECTOR_STATUS | UCSI_CONNECTOR_NUMBER(con->num);
@@ -680,6 +741,7 @@ static int ucsi_get_connector_status(struct ucsi_connector *con, bool conn_ack)
 	int ret;
 
 	ret = ucsi_send_command_common(con->ucsi, command, &con->status, size, conn_ack);
+	ucsi_sync_myron_peripheral(con, ret);
 
 	return ret < 0 ? ret : 0;
 }
@@ -1588,18 +1650,6 @@ static const struct typec_operations ucsi_ops = {
 	.pr_set = ucsi_pr_swap
 };
 
-/* Caller must call fwnode_handle_put() after use */
-static struct fwnode_handle *ucsi_find_fwnode(struct ucsi_connector *con)
-{
-	struct fwnode_handle *fwnode;
-	int i = 1;
-
-	device_for_each_child_node(con->ucsi->dev, fwnode)
-		if (i++ == con->num)
-			return fwnode;
-	return NULL;
-}
-
 static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 {
 	struct typec_capability *cap = &con->typec_cap;
@@ -1625,7 +1675,8 @@ static int ucsi_register_port(struct ucsi *ucsi, struct ucsi_connector *con)
 	con->ucsi = ucsi;
 
 	cap->fwnode = ucsi_find_fwnode(con);
-	con->usb_role_sw = fwnode_usb_role_switch_get(cap->fwnode);
+	if (!ucsi_myron_peripheral(con))
+		con->usb_role_sw = fwnode_usb_role_switch_get(cap->fwnode);
 	if (IS_ERR(con->usb_role_sw))
 		return dev_err_probe(ucsi->dev, PTR_ERR(con->usb_role_sw),
 			"con%d: failed to get usb role switch\n", con->num);

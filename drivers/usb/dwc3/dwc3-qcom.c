@@ -86,6 +86,9 @@ struct dwc3_qcom {
 	struct icc_path		*icc_path_apps;
 
 	enum usb_role		current_role;
+	struct usb_role_switch	*peripheral_sw;
+	bool			data_seen;
+	bool			data_attached;
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
@@ -612,6 +615,88 @@ struct dwc3_glue_ops dwc3_qcom_glue_ops = {
 	.pre_run_stop	= dwc3_qcom_run_stop_notifier,
 };
 
+/*
+ * Fixed peripheral controllers do not instantiate the DRD role switch.
+ * Keep the original pullup available in recovery, where the Type-C
+ * controller is absent, and while Android is waiting for its first
+ * confirmed USB data partner. Never start a host controller here.
+ *
+ * Serialize callback lifetime with removal. A UCSI caller may still hold
+ * a switch reference when the gadget is torn down.
+ */
+static DEFINE_MUTEX(dwc3_qcom_peripheral_lock);
+
+static int dwc3_qcom_peripheral_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct dwc3_qcom *qcom;
+	bool attached = role == USB_ROLE_DEVICE;
+	int ret = 0;
+
+	mutex_lock(&dwc3_qcom_peripheral_lock);
+	qcom = usb_role_switch_get_drvdata(sw);
+	if (!qcom) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (role == USB_ROLE_HOST) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	if (!qcom->data_seen) {
+		if (attached) {
+			qcom->data_seen = true;
+			qcom->data_attached = true;
+			dev_info(qcom->dev, "myron-usb: data partner confirmed\n");
+		}
+		goto out;
+	}
+
+	if (attached != qcom->data_attached) {
+		qcom->data_attached = attached;
+		usb_udc_vbus_handler(qcom->dwc.gadget, attached);
+		dev_info_ratelimited(qcom->dev, "myron-usb: data %s\n",
+				     attached ? "attached" : "detached");
+	}
+out:
+	mutex_unlock(&dwc3_qcom_peripheral_lock);
+	return ret;
+}
+
+static void dwc3_qcom_register_peripheral(struct dwc3_qcom *qcom)
+{
+	struct device *dev = qcom->dev;
+	struct usb_role_switch_desc desc = {
+		.fwnode = dev_fwnode(dev),
+		.set = dwc3_qcom_peripheral_set,
+		.driver_data = qcom,
+	};
+
+	if (qcom->mode != USB_DR_MODE_PERIPHERAL || !qcom->dwc.gadget ||
+	    !of_device_is_compatible(dev->of_node, "qcom,kaanapali-dwc3") ||
+	    !device_property_read_bool(dev, "usb-role-switch"))
+		return;
+
+	qcom->peripheral_sw = usb_role_switch_register(dev, &desc);
+	if (IS_ERR(qcom->peripheral_sw)) {
+		dev_warn(dev, "myron-usb: role switch unavailable: %pe\n",
+			 qcom->peripheral_sw);
+		qcom->peripheral_sw = NULL;
+	}
+}
+
+static void dwc3_qcom_unregister_peripheral(struct dwc3_qcom *qcom)
+{
+	if (!qcom->peripheral_sw)
+		return;
+
+	mutex_lock(&dwc3_qcom_peripheral_lock);
+	usb_role_switch_set_drvdata(qcom->peripheral_sw, NULL);
+	mutex_unlock(&dwc3_qcom_peripheral_lock);
+	usb_role_switch_unregister(qcom->peripheral_sw);
+}
+
 static int dwc3_qcom_probe(struct platform_device *pdev)
 {
 	struct dwc3_probe_data	probe_data = {};
@@ -723,6 +808,9 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	qcom->is_suspended = false;
 
+	if (IS_REACHABLE(CONFIG_USB_GADGET) && IS_REACHABLE(CONFIG_USB_ROLE_SWITCH))
+		dwc3_qcom_register_peripheral(qcom);
+
 	return 0;
 
 remove_core:
@@ -737,6 +825,9 @@ static void dwc3_qcom_remove(struct platform_device *pdev)
 {
 	struct dwc3 *dwc = platform_get_drvdata(pdev);
 	struct dwc3_qcom *qcom = to_dwc3_qcom(dwc);
+
+	if (IS_REACHABLE(CONFIG_USB_GADGET) && IS_REACHABLE(CONFIG_USB_ROLE_SWITCH))
+		dwc3_qcom_unregister_peripheral(qcom);
 
 	if (pm_runtime_resume_and_get(qcom->dev) < 0)
 		return;
