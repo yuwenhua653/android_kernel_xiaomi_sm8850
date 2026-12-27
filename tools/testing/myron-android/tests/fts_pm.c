@@ -123,13 +123,31 @@ static void mode(struct fts_myron *ts)
 static void status(struct device *dev, bool down)
 {
 	char buf[16];
+	int x, y, state;
 
-	assert(fod_press_status_show(dev, NULL, buf) == 2);
-	assert(!strcmp(buf, down ? "1\n" : "0\n"));
+	assert(fod_press_status_show(dev, NULL, buf) > 0);
+	assert(sscanf(buf, "%d,%d,%d", &x, &y, &state) == 3);
+	assert(state == down);
+	assert(x == (down ? (event[4] << 8) + event[5] : 0));
+	assert(y == (down ? (event[6] << 8) + event[7] : 0));
 }
+
+static void subscribe(struct device *dev, struct pid *service, bool on)
+{
+	struct pid *saved = current;
+	char buf[16];
+
+	current = service;
+	assert(fod_longpress_gesture_enabled_store(dev, NULL, on ? "1" : "0", 1) == 1);
+	assert(fod_longpress_gesture_enabled_show(dev, NULL, buf) == 2);
+	assert(!strcmp(buf, on ? "1\n" : "0\n"));
+	current = saved;
+}
+
 int main(void)
 {
 	struct pid first = { true }, second = { true };
+	struct pid sensor = { true }, replacement = { true };
 	struct spi_device spi = { .irq = 158 };
 	struct device *dev = &spi.dev;
 	u8 tx[FTS_FRAME_LEN], rx[FTS_FRAME_LEN], report[FTS_MYRON_REPORT_LEN];
@@ -159,6 +177,13 @@ int main(void)
 	fts_irq_thread(158, &t);
 	assert(reports == 1 && t.active && !notify && !e1_reads);
 	panel(&t, DRM_PANEL_EVENT_BLANK_LP, false);
+	before = bus;
+	mode(&t);
+	assert(!t.fod.running && before == bus && !notify);
+	assert(fod_longpress_gesture_enabled_store(dev, NULL, "2", 1) == -EINVAL);
+	subscribe(dev, &sensor, true);
+	subscribe(dev, &sensor, true);
+	assert(sensor.refs == 1 && !notify);
 	/* Freezable worker may not have had a chance to run before suspend. */
 	assert(!fts_suspend(dev) && !mask_depth && wake_depth == 1 && !t.active);
 	before = bus;
@@ -216,12 +241,46 @@ int main(void)
 	assert(t.fod_faults == 1 && !wake_depth && !mask_depth && notify == 6);
 	puts("PASS P11U HAL restart, coalesced rearm, lost UP and PID lifetime");
 
+	/* The one-shot sensor disables its own subscription after a DOWN.
+	 * It must not clear the HAL's independent authentication request.
+	 */
+	subscribe(dev, &sensor, false);
+	assert(!sensor.refs && second.refs == 1);
+	subscribe(dev, &sensor, true);
+	mode(&t);
+	assert(t.fod.running && wake_depth);
+	event[5] = 60; /* Off-center x=572, y=2001. Never substitute the icon. */
+	event[7] = 209;
+	fts_irq_thread(158, &t);
+	status(dev, true);
+	subscribe(dev, &sensor, false);
+	assert(!t.fod.x && !t.fod.y);
+	mode(&t);
+	status(dev, false);
+	assert(!t.fod.running && !wake_depth && !sensor.refs && second.refs == 1);
+	subscribe(dev, &sensor, true);
+	mode(&t);
+	sensor.live = false;
+	mode(&t);
+	assert(!t.fod.running && !wake_depth);
+	assert(fod_press_status_store(dev, NULL, "0", 1) == 1);
+	subscribe(dev, &replacement, true);
+	mode(&t);
+	assert(!t.fod.running && !sensor.refs && !second.refs && notify == 8);
+	assert(fod_press_status_store(dev, NULL, "1", 1) == 1);
+	mode(&t);
+	assert(t.fod.running && wake_depth && notify == 8);
+	puts("PASS P11U separate sensors.xiaomi.v2 one-shot, service turnover and HAL gate");
+
 	panel(&t, DRM_PANEL_EVENT_UNBLANK, false);
 	panel(&t, DRM_PANEL_EVENT_BLANK, false);
 	mode(&t);
+	assert(!t.fod.running && t.mode_work.work.pending);
+	mode(&t);
+	assert(t.fod.running && wake_depth);
 	bad_crc = 0xd3;
 	fts_irq_thread(158, &t);
-	assert(!wake_depth && mask_depth && notify == 6 && t.restore_pending);
+	assert(!wake_depth && mask_depth && notify == 8 && t.restore_pending);
 	bad_crc = -1;
 	fts_recover_work(&t.recover.work);
 	assert(!mask_depth && !t.restore_pending && reports == 2);
@@ -243,6 +302,8 @@ int main(void)
 	mode(&t);
 	assert(!wake_depth && !mask_depth && regs[0xcf] == 0x80 && t.fod.fault);
 	assert(fod_press_status_store(dev, NULL, "0", 1) == 1 && !second.refs);
+	subscribe(dev, &replacement, false);
+	assert(!replacement.refs);
 	puts("PASS P11U SPI CRC, pinctrl rollback, stale drain and foreign CF refusal");
 	return 0;
 }

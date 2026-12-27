@@ -74,7 +74,7 @@ struct fts_myron {
 	unsigned long release_at;
 	unsigned int panel_tries;
 	void *panel_cookie;
-	struct pid *requester;
+	struct pid *requester, *sensor;
 	bool display_off, fod_ready, restore_pending, rearm_pending;
 	bool own_wakeup, retry_pins;
 	u32 fod_faults;
@@ -268,8 +268,9 @@ static void fts_unmask_irq(struct fts_myron *ts)
 	}
 }
 
-/* The Android handler reads the contact bit with poll(POLLPRI). Its writes
- * only describe the waiting/cancelled session. A write cannot report DOWN.
+/* Myron's sensors.xiaomi.v2 polls the contact node. The fingerprint HAL
+ * writes waiting/cancelled, the one-shot sensor arms/disarms separately.
+ * Neither write path can report DOWN.
  */
 static void fts_fod_notify(struct fts_myron *ts, bool pressed)
 {
@@ -279,6 +280,8 @@ static void fts_fod_notify(struct fts_myron *ts, bool pressed)
 		mod_delayed_work(system_freezable_wq, &ts->release_work,
 				 msecs_to_jiffies(1800));
 	} else {
+		ts->fod.x = 0;
+		ts->fod.y = 0;
 		cancel_delayed_work(&ts->release_work);
 	}
 	sysfs_notify(&ts->touch_dev->kobj, NULL, "fod_press_status");
@@ -295,6 +298,7 @@ static bool fts_fod_wanted(struct fts_myron *ts)
 	return ts->fod_ready && ts->display_off && ts->panel_cookie &&
 	       !ts->stopping && !ts->rearm_pending && !ts->fod.fault && ts->requester &&
 	       pid_has_task(ts->requester, PIDTYPE_TGID) &&
+	       ts->sensor && pid_has_task(ts->sensor, PIDTYPE_TGID) &&
 	       device_may_wakeup(&ts->spi->dev);
 }
 
@@ -379,18 +383,27 @@ static ssize_t fod_press_status_show(struct device *dev, struct device_attribute
 				     char *buf)
 {
 	struct fts_myron *ts = dev_get_drvdata(dev);
+	u16 x = 0, y = 0;
 	bool pressed;
 
 	mutex_lock(&ts->lock);
 	pressed = ts->fod.pressed && fts_fod_wanted(ts);
+	if (pressed) {
+		x = ts->fod.x;
+		y = ts->fod.y;
+	}
 	mutex_unlock(&ts->lock);
-	return sysfs_emit(buf, "%u\n", pressed);
+	/* The Myron sensors sub-HAL passes x,y to SystemUI on AOD. A lone
+	 * one would decode as a press at (0,0). Do not use TIC subpixels.
+	 */
+	return sysfs_emit(buf, "%u,%u,%u\n", x, y, pressed);
 }
 
-static ssize_t fod_press_status_store(struct device *dev, struct device_attribute *attr,
-				      const char *buf, size_t count)
+static ssize_t fts_fod_request(struct device *dev, const char *buf, size_t count,
+			       bool from_sensor)
 {
 	struct fts_myron *ts = dev_get_drvdata(dev);
+	struct pid **owner = from_sensor ? &ts->sensor : &ts->requester;
 	struct pid *next = NULL;
 
 	if (!count || count > 2 || (count == 2 && buf[1] != '\n') ||
@@ -403,7 +416,7 @@ static ssize_t fod_press_status_store(struct device *dev, struct device_attribut
 	}
 	if (buf[0] == '1')
 		next = get_task_pid(current, PIDTYPE_TGID);
-	if (ts->requester != next) {
+	if (*owner != next) {
 		/* Force a real exit even if cancel and rearm coalesce in the queue. */
 		ts->rearm_pending = ts->fod.running;
 		if (ts->fod.pressed) {
@@ -412,8 +425,8 @@ static ssize_t fod_press_status_store(struct device *dev, struct device_attribut
 		}
 		if (next)
 			ts->fod.fault = false;
-		put_pid(ts->requester);
-		ts->requester = next;
+		put_pid(*owner);
+		*owner = next;
 		mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
 	} else {
 		put_pid(next);
@@ -421,10 +434,38 @@ static ssize_t fod_press_status_store(struct device *dev, struct device_attribut
 	mutex_unlock(&ts->lock);
 	return count;
 }
+
+static ssize_t fod_press_status_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	return fts_fod_request(dev, buf, count, false);
+}
 static DEVICE_ATTR(fod_press_status, 0660, fod_press_status_show, fod_press_status_store);
+
+static ssize_t fod_longpress_gesture_enabled_show(struct device *dev,
+						struct device_attribute *attr, char *buf)
+{
+	struct fts_myron *ts = dev_get_drvdata(dev);
+	bool enabled;
+
+	mutex_lock(&ts->lock);
+	enabled = ts->sensor && pid_has_task(ts->sensor, PIDTYPE_TGID);
+	mutex_unlock(&ts->lock);
+	return sysfs_emit(buf, "%u\n", enabled);
+}
+
+static ssize_t fod_longpress_gesture_enabled_store(struct device *dev,
+						 struct device_attribute *attr,
+						 const char *buf, size_t count)
+{
+	return fts_fod_request(dev, buf, count, true);
+}
+static DEVICE_ATTR(fod_longpress_gesture_enabled, 0660, fod_longpress_gesture_enabled_show,
+		   fod_longpress_gesture_enabled_store);
 
 static struct attribute *fts_fod_attrs[] = {
 	&dev_attr_fod_press_status.attr,
+	&dev_attr_fod_longpress_gesture_enabled.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(fts_fod);
@@ -543,6 +584,10 @@ static void fts_fod_setup(struct fts_myron *ts)
 				      GLOBAL_ROOT_UID, KGIDT_INIT(1000));
 	if (ret)
 		goto remove_device;
+	ret = sysfs_file_change_owner(&ts->touch_dev->kobj, "fod_longpress_gesture_enabled",
+				      GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	if (ret)
+		goto remove_device;
 	if (!device_can_wakeup(dev)) {
 		ret = device_init_wakeup(dev, true);
 		if (ret) {
@@ -578,6 +623,8 @@ static void fts_fod_teardown(struct fts_myron *ts)
 		fts_fod_wake(ts, false);
 	put_pid(ts->requester);
 	ts->requester = NULL;
+	put_pid(ts->sensor);
+	ts->sensor = NULL;
 	ts->panel_cookie = NULL;
 	ts->fod_ready = false;
 	mutex_unlock(&ts->lock);

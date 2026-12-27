@@ -24,6 +24,7 @@ struct fts_fod_state {
 	bool cf_dirty, mode_dirty, taps_dirty, wake;
 	bool running, pressed, fault;
 	u8 point, idle;
+	u16 x, y;
 };
 
 static bool fts_fod_dirty(const struct fts_fod_state *f)
@@ -204,6 +205,8 @@ static int fts_fod_irq(struct fts_myron *ts, struct fts_fod_state *f)
 		return ++f->idle >= FTS_FOD_MAX_IDLE_IRQ ? -EPROTO : 0;
 	f->idle = 0;
 	f->point = point;
+	f->x = down ? ((u16)e1[4] << 8) | e1[5] : 0;
+	f->y = down ? ((u16)e1[6] << 8) | e1[7] : 0;
 	f->pressed = down;
 	fts_fod_notify(ts, down);
 	return 0;
