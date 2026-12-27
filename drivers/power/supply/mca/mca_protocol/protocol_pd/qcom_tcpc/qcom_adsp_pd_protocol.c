@@ -172,6 +172,8 @@ static int adsp_pd_protocol_get_pps_max_power(unsigned int *max_power,
 
 static int adsp_pd_protocol_select_pps_pdo(unsigned int volt, unsigned int curr, void *data)
 {
+	struct adsp_pd_protocol *pd = data;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
 	u32 val;
 	int rc;
 	unsigned long flags;
@@ -179,6 +181,8 @@ static int adsp_pd_protocol_select_pps_pdo(unsigned int volt, unsigned int curr,
 	mca_log_info("vbus_mv: %u, ibus_ma: %u\n", volt, curr);
 	val = (curr / 50) | ((volt / 20) << 16);
 	rc = adsp_pd_write_prop(PD_PROP_SELECT_PPS_PDO, &val, sizeof(val));
+	if (!rc && epoch != READ_ONCE(pd->state_epoch))
+		rc = -ENOTCONN;
 	spin_lock_irqsave(&adsp_pd_status_lock, flags);
 	adsp_pd_status.select_mv = volt;
 	adsp_pd_status.select_ma = curr;
@@ -197,6 +201,7 @@ static int adsp_pd_protocol_set_fixed_pd_volt(unsigned int volt, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
 	int val = volt;
+	int ret;
 	unsigned int epoch = READ_ONCE(pd->state_epoch);
 
 	/* Do not race an in-flight verification state transition. */
@@ -208,8 +213,10 @@ static int adsp_pd_protocol_set_fixed_pd_volt(unsigned int volt, void *data)
 		mca_log_err("pd verify processing, won't set fixed pd volt\n");
 		return 0;
 	}
-	return adsp_pd_write_prop(PD_PROP_FIXED_PD_VOLT, &val,
-					 sizeof(val));
+	ret = adsp_pd_write_prop(PD_PROP_FIXED_PD_VOLT, &val, sizeof(val));
+	if (!ret && epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
+	return ret;
 }
 
 static int adsp_pd_protocol_set_gear_shift(int gear_shift, void *data)
@@ -227,10 +234,14 @@ static int adsp_pd_protocol_get_pps_max_cur(unsigned int *curr, void *data)
 
 static int adsp_pd_protocol_get_pps_status(unsigned int *volt, unsigned int *curr, void *data)
 {
+	struct adsp_pd_protocol *pd = data;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
 	u32 val = 0;
 	int ret;
 
 	ret = adsp_pd_read_prop(PD_PROP_PPS_STATUS, &val, sizeof(val));
+	if (!ret && epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
 	if (ret == 0) {
 		*curr = (val & 0xffff) * 50;
 		*volt = (val >> 16) * 20;
@@ -246,6 +257,8 @@ static int adsp_pd_protocol_get_pps_apdo_max(unsigned int *apdo_max, void *data)
 
 static int adsp_pd_protocol_get_pdos(struct pd_pdo *pdos, int count, void *data)
 {
+	struct adsp_pd_protocol *pd = data;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
 	int ret, i;
 	unsigned long flags;
 
@@ -253,8 +266,12 @@ static int adsp_pd_protocol_get_pdos(struct pd_pdo *pdos, int count, void *data)
 		return -EINVAL;
 	ret = adsp_pd_read_prop(PD_PROP_PDOS, pdos,
 				       count * sizeof(struct pd_pdo));
+	if (!ret && epoch != READ_ONCE(pd->state_epoch))
+		ret = -ENOTCONN;
+	if (ret)
+		memset(pdos, 0, count * sizeof(*pdos));
 	spin_lock_irqsave(&adsp_pd_status_lock, flags);
-	adsp_pd_status.pdo_count = count;
+	adsp_pd_status.pdo_count = ret ? 0 : count;
 	adsp_pd_status.pdo_errno = ret;
 	spin_unlock_irqrestore(&adsp_pd_status_lock, flags);
 	if (count > 0 && ret == 0) {
@@ -290,27 +307,33 @@ static int adsp_pd_protocol_get_pd_active(int *pd_active, void *data)
 static int adsp_pd_protocol_get_pd_type(int *type, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
+	unsigned int epoch;
 	int real_type = 0;
 	int ret;
 	unsigned long flags;
 
-	if (!pd)
-		return -1;
+	if (!pd || !type)
+		return -EINVAL;
 
-	ret = adsp_pd_read_prop(PD_PROP_USB_REAL_TYPE, &real_type,
-				       sizeof(real_type));
-	if (ret == 0) {
-		if (real_type == ADSP_REAL_TYPE_PD)
-			*type = READ_ONCE(pd->pd_verifed) ? ADSP_PD_TYPE_PD_PPS :
-						 ADSP_PD_TYPE_PD;
-		else
-			*type = 0;
-		spin_lock_irqsave(&adsp_pd_status_lock, flags);
-		adsp_pd_status.last_real_type = real_type;
-		adsp_pd_status.last_pd_type = *type;
-		spin_unlock_irqrestore(&adsp_pd_status_lock, flags);
-	}
-	return ret;
+	*type = 0;
+	epoch = READ_ONCE(pd->state_epoch);
+	ret = adsp_pd_read_prop(PD_PROP_USB_REAL_TYPE, &real_type, sizeof(real_type));
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&pd->state_lock, flags);
+	if (epoch != pd->state_epoch)
+		ret = -ENOTCONN;
+	else if (real_type == ADSP_REAL_TYPE_PD)
+		*type = pd->pd_verifed == 1 ? ADSP_PD_TYPE_PD_PPS : ADSP_PD_TYPE_PD;
+	spin_unlock_irqrestore(&pd->state_lock, flags);
+	if (ret)
+		return ret;
+	spin_lock_irqsave(&adsp_pd_status_lock, flags);
+	adsp_pd_status.last_real_type = real_type;
+	adsp_pd_status.last_pd_type = *type;
+	spin_unlock_irqrestore(&adsp_pd_status_lock, flags);
+	return 0;
 }
 
 static int adsp_pd_protocol_set_verify_process(int verify_process, void *data)
@@ -322,62 +345,94 @@ static int adsp_pd_protocol_set_verify_process(int verify_process, void *data)
 	int ret;
 
 	guard(mutex)(&pd->verify_lock);
+	if (verify_process != 0 && verify_process != 1)
+		return -EINVAL;
 	if (epoch != READ_ONCE(pd->state_epoch))
 		return -ENOTCONN;
 	ret = adsp_pd_write_prop(PD_PROP_VERIFY_PROCESS, &val, sizeof(val));
-	if (ret)
-		return ret;
 	/* A link or cable loss can invalidate the request while GLINK
 	 * sleeps. Publish only a confirmed reply for the same session.
 	 */
 	spin_lock_irqsave(&pd->state_lock, flags);
-	if (epoch == pd->state_epoch)
-		WRITE_ONCE(pd->verify_process, verify_process);
-	else
+	if (epoch != pd->state_epoch) {
 		ret = -ENOTCONN;
+	} else {
+		/* A new attempt or an ambiguous write cannot retain an old pass. */
+		if (verify_process || ret) {
+			WRITE_ONCE(pd->pd_verifed, 0);
+			WRITE_ONCE(pd->support_keep_pdo, 0);
+		}
+		if (!ret)
+			WRITE_ONCE(pd->verify_process, verify_process);
+	}
 	spin_unlock_irqrestore(&pd->state_lock, flags);
 	return ret;
 }
 
 static int adsp_pd_protocol_get_verify_process(int *verify_process, void *data)
 {
-	return adsp_pd_read_prop(PD_PROP_VERIFY_PROCESS, verify_process,
-					sizeof(*verify_process));
+	struct adsp_pd_protocol *pd = data;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
+	int val = 0, ret;
+
+	guard(mutex)(&pd->verify_lock);
+	if (epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
+	ret = adsp_pd_read_prop(PD_PROP_VERIFY_PROCESS, &val, sizeof(val));
+	if (ret)
+		return ret;
+	if (epoch != READ_ONCE(pd->state_epoch))
+		return -ENOTCONN;
+	if (val != 0 && val != 1)
+		return -EPROTO;
+	if (!val && READ_ONCE(pd->verify_process))
+		return -EAGAIN;
+	*verify_process = val;
+	return 0;
 }
 
 static int adsp_pd_protocol_set_pd_verifed(int pd_verifed, void *data)
 {
 	struct adsp_pd_protocol *pd = data;
+	unsigned int epoch = READ_ONCE(pd->state_epoch);
 	int val = pd_verifed;
 	int keep_pdo = 0;
 	int rc;
 	unsigned long flags;
-	unsigned int epoch;
 
+	if (pd_verifed != 0 && pd_verifed != 1)
+		return -EINVAL;
+
+	/* Serialize both sysfs clients with verification and fixed-PDO requests.
+	 * Never expose the previous result during a replacement or revocation.
+	 */
+	guard(mutex)(&pd->verify_lock);
 	spin_lock_irqsave(&pd->state_lock, flags);
-	epoch = pd->state_epoch;
+	if (epoch != pd->state_epoch) {
+		spin_unlock_irqrestore(&pd->state_lock, flags);
+		return -ENOTCONN;
+	}
+	WRITE_ONCE(pd->pd_verifed, 0);
+	WRITE_ONCE(pd->support_keep_pdo, 0);
 	spin_unlock_irqrestore(&pd->state_lock, flags);
-	mca_log_err("set pd_verifed: %d\n", pd_verifed);
+
 	rc = adsp_pd_write_prop(PD_PROP_PD_VERIFIED, &val, sizeof(val));
 	if (rc)
 		return rc;
-	spin_lock_irqsave(&pd->state_lock, flags);
-	if (epoch != pd->state_epoch) {
-		spin_unlock_irqrestore(&pd->state_lock, flags);
+	if (epoch != READ_ONCE(pd->state_epoch))
 		return -ENOTCONN;
-	}
-	WRITE_ONCE(pd->pd_verifed, pd_verifed);
-	WRITE_ONCE(pd->support_keep_pdo, 0);
-	spin_unlock_irqrestore(&pd->state_lock, flags);
-	/* Stock reads this capability after the verified-state write. */
-	rc = adsp_pd_read_prop(PD_PROP_SUPPORT_KEEP_PDO, &keep_pdo,
-			       sizeof(keep_pdo));
+
+	/* Keep the stock transaction order. Publish the pair only when both
+	 * operations completed on this cable. Failure never restores old PPS.
+	 */
+	rc = adsp_pd_read_prop(PD_PROP_SUPPORT_KEEP_PDO, &keep_pdo, sizeof(keep_pdo));
 	spin_lock_irqsave(&pd->state_lock, flags);
-	if (epoch != pd->state_epoch) {
-		spin_unlock_irqrestore(&pd->state_lock, flags);
-		return -ENOTCONN;
+	if (epoch != pd->state_epoch)
+		rc = -ENOTCONN;
+	else if (!rc && pd_verifed == 1) {
+		WRITE_ONCE(pd->support_keep_pdo, keep_pdo);
+		WRITE_ONCE(pd->pd_verifed, 1);
 	}
-	WRITE_ONCE(pd->support_keep_pdo, rc ? 0 : keep_pdo);
 	spin_unlock_irqrestore(&pd->state_lock, flags);
 	return rc;
 }
@@ -698,6 +753,7 @@ static void adsp_pd_invalidate_session(struct adsp_pd_protocol *pd)
 	/* Never wait for the sleeping request here. */
 	spin_lock_irqsave(&pd->state_lock, flags);
 	WRITE_ONCE(pd->state_epoch, pd->state_epoch + 1);
+	WRITE_ONCE(pd->pd_active, 0);
 	WRITE_ONCE(pd->pd_verifed, 0);
 	WRITE_ONCE(pd->verify_process, 0);
 	WRITE_ONCE(pd->support_keep_pdo, 0);

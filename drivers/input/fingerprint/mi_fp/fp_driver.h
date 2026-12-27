@@ -224,6 +224,7 @@ struct fp_device {
 	char device_available;
 	char fb_black;
 	char wait_finger_down;
+	bool panel_notified;
 	u_int32_t  fp_netlink_num;
 	int  fp_netlink_enabled;
 	int  fp_poll_have_data;
@@ -288,7 +289,7 @@ struct fp_device {
 /*fp_netlink function*/
 /*#define FP_NETLINK_ROUTE 29	for GF test temporary, need defined in include/uapi/linux/netlink.h */
 
-void fp_netlink_send(struct fp_device *fp_dev, const int command);
+bool fp_netlink_send(struct fp_device *fp_dev, const int command);
 void fp_netlink_recv(struct sk_buff *__skb);
 int fp_netlink_init(struct fp_device *fp_dev);
 int fp_netlink_destroy(struct fp_device *fp_dev);

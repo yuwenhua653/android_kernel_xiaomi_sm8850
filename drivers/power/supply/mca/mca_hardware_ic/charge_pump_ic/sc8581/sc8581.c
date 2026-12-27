@@ -2790,6 +2790,48 @@ static void sc8581_disable_wakeup(void *data)
 	device_init_wakeup(bq->dev, false);
 }
 
+/* The OF compatible names the board slot. Report the silicon selected by
+ * cp_charge_detect_device(), which matched an exact byte from REG_6E.
+ * Reading this attribute must never wake the device or touch the bus.
+ */
+static int sc8581_cached_device_id(const struct sc8581_device *bq)
+{
+	switch (bq->chip_vendor) {
+	case SC8561:
+		return SC8561_DEVICE_ID;
+	case SC8581:
+		return SC8581_DEVICE_ID;
+	case SC8585:
+		return SC8585_DEVICE_ID;
+	default:
+		return -ENODEV;
+	}
+}
+
+static ssize_t cp_device_id_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct sc8581_device *bq = dev_get_drvdata(dev);
+	int id;
+
+	if (!bq || !bq->chip_ok || READ_ONCE(bq->stopping))
+		return -ENODEV;
+	id = sc8581_cached_device_id(bq);
+	if (id < 0)
+		return id;
+	return sysfs_emit(buf, "0x%02x\n", id);
+}
+static DEVICE_ATTR_RO(cp_device_id);
+
+static struct attribute *sc8581_identity_attrs[] = {
+	&dev_attr_cp_device_id.attr,
+	NULL,
+};
+
+static const struct attribute_group sc8581_identity_group = {
+	.attrs = sc8581_identity_attrs,
+};
+
 #if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 9))
 static int sc8581_probe(struct i2c_client *client)
 #else
@@ -2822,6 +2864,8 @@ static int sc8581_probe(struct i2c_client *client,
 	ret = cp_charge_detect_device(bq);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot identify charge pump\n");
+	dev_info(dev, "charge pump role=%d detected id=0x%02x\n",
+		 bq->cp_role, sc8581_cached_device_id(bq));
 	/* No register writes or managed shutdown callbacks until the
 	 * actual chip can interpret the board's protection thresholds.
 	 */
@@ -2856,6 +2900,10 @@ static int sc8581_probe(struct i2c_client *client,
 					      bq, sizeof(sc8581_chg_ops));
 	if (ret)
 		return ret;
+	/* Diagnostics are optional. Failure must not undo a working provider. */
+	ret = devm_device_add_group(dev, &sc8581_identity_group);
+	if (ret)
+		dev_warn(dev, "charge pump identity unavailable: %d\n", ret);
 	/* Raw register overrides are not a qualified native control interface. */
 	mca_log_charge_log_register(bq->cp_role == SC8581_SLAVE ?
 				    MCA_CHARGE_LOG_ID_CP_SLAVE_IC :

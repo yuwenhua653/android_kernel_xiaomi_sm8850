@@ -67,6 +67,7 @@ static DEFINE_MUTEX(g_pd_provider_lock);
 DEFINE_STATIC_SRCU(g_pd_provider_srcu);
 static DEFINE_MUTEX(g_pd_probe_lock);
 static DEFINE_MUTEX(g_pd_state_lock);
+static DEFINE_MUTEX(g_pd_result_lock);
 static bool g_pd_bound;
 static unsigned int g_cur_port;
 static struct notifier_block g_pd_class_ntf, g_connect_nb, g_type_change_nb;
@@ -653,6 +654,7 @@ int protocol_class_pd_get_pdos(unsigned int port_num, struct pd_pdo *pdos, int c
 	if (port_num >= TYPEC_PORT_MAX || !pdos || count < 1 ||
 	    count > PROTOCOL_PD_MAX_PDO_NUMS)
 		return -EINVAL;
+	memset(pdos, 0, sizeof(*pdos) * count);
 	idx = srcu_read_lock(&g_pd_provider_srcu);
 	entry = srcu_dereference(g_protocol_pd_data[port_num], &g_pd_provider_srcu);
 	if (protocol_class_pd_invalid_ops(entry, protocol_pd_get_pdos))
@@ -662,7 +664,6 @@ int protocol_class_pd_get_pdos(unsigned int port_num, struct pd_pdo *pdos, int c
 		goto out;
 	/* Stock walks 16-byte records without compacting their indices. Clear
 	 * rejected output slots so stale caller data cannot become a capability. */
-	memset(pdos, 0, sizeof(*pdos) * count);
 	for (i = 0; i < count; i++) {
 		if (raw[i].pdo_type == 0) {
 			pdos[i] = raw[i];
@@ -686,19 +687,52 @@ int protocol_class_pd_get_pdos(unsigned int port_num, struct pd_pdo *pdos, int c
 }
 EXPORT_SYMBOL(protocol_class_pd_get_pdos);
 
+/* The strategy and qcom-battery controls share this provider. Reconcile
+ * both here, before either sysfs writer can report success. A failed
+ * replacement may only cause a downgrade, never a synthetic success.
+ */
+static int protocol_pd_write_result(unsigned int port_num, int value, bool process)
+{
+	struct protocol_class_pd_ops_data *entry;
+	int idx, ret = -ENODEV, old = 0, type = XM_CHARGER_TYPE_UNKNOW;
+	bool refresh = false;
+
+	if (port_num >= TYPEC_PORT_MAX || (value != 0 && value != 1))
+		return -EINVAL;
+
+	/* Do not queue a second result above the provider's session check.
+	 * It could otherwise be applied to the next cable after unplug.
+	 */
+	if (!mutex_trylock(&g_pd_result_lock))
+		return -EBUSY;
+	idx = srcu_read_lock(&g_pd_provider_srcu);
+	entry = srcu_dereference(g_protocol_pd_data[port_num], &g_pd_provider_srcu);
+	if (!protocol_class_pd_invalid_ops(entry, protocol_pd_get_pd_verifed))
+		entry->ops->protocol_pd_get_pd_verifed(&old, entry->data);
+	if (process) {
+		if (!protocol_class_pd_invalid_ops(entry, protocol_pd_set_verify_process)) {
+			ret = entry->ops->protocol_pd_set_verify_process(value, entry->data);
+			refresh = old && (ret || value);
+		}
+	} else if (!protocol_class_pd_invalid_ops(entry, protocol_pd_set_pd_verifed)) {
+		ret = entry->ops->protocol_pd_set_pd_verifed(value, entry->data);
+		refresh = old || (!ret && value);
+		if (!ret && value)
+			type = XM_CHARGER_TYPE_PD_VERIFY;
+	}
+	srcu_read_unlock(&g_pd_provider_srcu, idx);
+	mutex_unlock(&g_pd_result_lock);
+
+	/* The charger re-reads the actual USB type. Its notifier can sleep. */
+	if (refresh && port_num == READ_ONCE(g_cur_port))
+		mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE,
+				       MCA_EVENT_CHARGE_TYPE_CHANGE, &type);
+	return ret;
+}
+
 int protocol_class_pd_set_verify_process(unsigned int port_num, int verify_process)
 {
-	struct protocol_class_pd_ops_data *temp_data;
-	int idx, ret = -1;
-
-	if (port_num >= TYPEC_PORT_MAX)
-		return -EINVAL;
-	idx = srcu_read_lock(&g_pd_provider_srcu);
-	temp_data = srcu_dereference(g_protocol_pd_data[port_num], &g_pd_provider_srcu);
-	if (!protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_verify_process))
-		ret = temp_data->ops->protocol_pd_set_verify_process(verify_process, temp_data->data);
-	srcu_read_unlock(&g_pd_provider_srcu, idx);
-	return ret;
+	return protocol_pd_write_result(port_num, verify_process, true);
 }
 EXPORT_SYMBOL(protocol_class_pd_set_verify_process);
 
@@ -720,17 +754,7 @@ EXPORT_SYMBOL(protocol_class_pd_get_verify_process);
 
 int protocol_class_pd_set_pd_verifed(unsigned int port_num, int pd_verifed)
 {
-	struct protocol_class_pd_ops_data *temp_data;
-	int idx, ret = -1;
-
-	if (port_num >= TYPEC_PORT_MAX)
-		return -EINVAL;
-	idx = srcu_read_lock(&g_pd_provider_srcu);
-	temp_data = srcu_dereference(g_protocol_pd_data[port_num], &g_pd_provider_srcu);
-	if (!protocol_class_pd_invalid_ops(temp_data, protocol_pd_set_pd_verifed))
-		ret = temp_data->ops->protocol_pd_set_pd_verifed(pd_verifed, temp_data->data);
-	srcu_read_unlock(&g_pd_provider_srcu, idx);
-	return ret;
+	return protocol_pd_write_result(port_num, pd_verifed, false);
 }
 EXPORT_SYMBOL(protocol_class_pd_set_pd_verifed);
 
@@ -1013,11 +1037,13 @@ static int protocol_class_pd_get_pwr_cap(void *data, struct adapter_power_cap_in
 	struct pd_pdo pdos[PROTOCOL_PD_MAX_PDO_NUMS] = { 0 };
 	int i, ret;
 
+	if (!pwr_cap)
+		return -EINVAL;
+	pwr_cap->nums = 0;
 	ret = protocol_class_pd_get_pdos(READ_ONCE(g_cur_port), pdos, PROTOCOL_PD_MAX_PDO_NUMS);
 	if (ret)
-		return -1;
+		return ret;
 
-	pwr_cap->nums = 0;
 	for (i = 0; i < PROTOCOL_PD_MAX_PDO_NUMS; i++) {
 		if (pdos[i].max_volt != 0 && pdos[i].max_volt == pdos[i].min_volt) {
 			pwr_cap->cap[pwr_cap->nums].max_voltage = pdos[i].max_volt;
@@ -1122,14 +1148,20 @@ static int protocol_class_pps_adapter_get_pwr_max_power(void *data,
 	struct adapter_power_cap_info pwr_cap = {0};
 	int type = XM_CHARGER_TYPE_UNKNOW;
 	int power = 0;
-	int i = 0;
+	int i = 0, ret;
 
+	if (!max_power)
+		return -EINVAL;
 	*max_power = 0;
-	protocol_class_pd_get_pd_type(READ_ONCE(g_cur_port), &type);
+	ret = protocol_class_pd_get_pd_type(READ_ONCE(g_cur_port), &type);
+	if (ret)
+		return ret;
 	if (type != XM_CHARGER_TYPE_PPS && type != XM_CHARGER_TYPE_PD_VERIFY)
 		return 0;
 
-	protocol_class_pps_get_pwr_cap(NULL, &pwr_cap);
+	ret = protocol_class_pps_get_pwr_cap(NULL, &pwr_cap);
+	if (ret)
+		return ret;
 	for (i = 0; i < pwr_cap.nums; i++) {
 		if (support_mode == 2 && type == XM_CHARGER_TYPE_PPS &&
 		    pwr_cap.cap[i].max_voltage >= 11001)
@@ -1147,11 +1179,13 @@ static int protocol_class_pps_get_pwr_cap(void *data, struct adapter_power_cap_i
 	struct pd_pdo pdos[PROTOCOL_PD_MAX_PDO_NUMS] = { 0 };
 	int i, ret;
 
+	if (!pwr_cap)
+		return -EINVAL;
+	pwr_cap->nums = 0;
 	ret = protocol_class_pd_get_pdos(READ_ONCE(g_cur_port), pdos, PROTOCOL_PD_MAX_PDO_NUMS);
 	if (ret)
-		return -1;
+		return ret;
 
-	pwr_cap->nums = 0;
 	for (i = 0; i < PROTOCOL_PD_MAX_PDO_NUMS; i++) {
 		if (pdos[i].max_volt == pdos[i].min_volt)
 			continue;
@@ -1253,6 +1287,12 @@ static int protocol_pd_connect_cb(struct notifier_block *nb, unsigned long actio
 static int protocol_type_change_cb(struct notifier_block *nb, unsigned long action, void *data)
 {
 	unsigned int power = 0;
+
+	if (action == MCA_EVENT_CHARGE_TYPE_CHANGE) {
+		mutex_lock(&g_pd_state_lock);
+		max_apdo_max = 0;
+		mutex_unlock(&g_pd_state_lock);
+	}
 	if (action == MCA_EVENT_CHARGE_CAP_CHANGE &&
 	    !protocol_class_pps_adapter_get_max_power(NULL, &power))
 		protocol_pd_record_max(power);
@@ -1310,8 +1350,11 @@ static ssize_t pd_class_sysfs_show(struct device *dev,
 		mca_log_info("cur typec port = %d, cc_orientation = %d\n", READ_ONCE(g_cur_port), val);
 		break;
 	case PD_PROP_APDO_MAX:
-		protocol_class_pps_adapter_get_max_power(NULL, (unsigned int *)(&val));
-		val = protocol_pd_record_max(val);
+		count = protocol_class_pps_adapter_get_max_power(NULL, (unsigned int *)&val);
+		if (count)
+			return count;
+		if (val > 0)
+			val = protocol_pd_record_max(val);
 		count = scnprintf(buf, PAGE_SIZE, "%d\n", val);
 		mca_log_err("read apdo_max: %d\n", val);
 		break;

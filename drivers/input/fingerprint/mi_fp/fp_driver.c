@@ -41,6 +41,10 @@ static void fp_spi_clk_disable(struct spi_device *spi)
 static LIST_HEAD(device_list);
 static DEFINE_MUTEX(device_list_lock);
 static DEFINE_MUTEX(fp_irq_lock);
+/* Order panel changes with the threaded IRQ. Never hold across free_irq(),
+ * cancellation of work, or socket teardown.
+ */
+static DEFINE_MUTEX(fp_display_lock);
 static struct file *fp_irq_owner;
 static unsigned int fp_open_count; /* device_list_lock */
 struct work_struct fp_display_work;
@@ -57,43 +61,48 @@ static void *cookie_sec;
 #endif
 
 static void fp_screen_state_for_fingerprint_callback(enum panel_event_notifier_tag notifier_tag,
-            struct panel_event_notification *notification, void *client_data)
+		struct panel_event_notification *notification, void *client_data)
 {
 	struct fp_device *fp_dev = client_data;
-	if (!fp_dev)
+	bool blank;
+
+	if (!fp_dev || !notification || notification->notif_data.early_trigger)
+		return;
+	if (notifier_tag != PANEL_EVENT_NOTIFICATION_PRIMARY &&
+	    notifier_tag != PANEL_EVENT_NOTIFICATION_SECONDARY)
 		return;
 
-	if (!notification) {
-		pr_err("%s:Invalid notification\n", __func__);
+	switch (notification->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+		blank = false;
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
+		blank = true;
+		break;
+	default:
 		return;
 	}
 
-	if(notification->notif_data.early_trigger) {
-		return;
+	mutex_lock(&fp_display_lock);
+	if (!fp_dev->device_available || !fp_dev->fp_netlink_enabled)
+		goto out;
+	/* LP1/LP2 and OFF are a single screen-off interval for Myron.
+	 * A transition between them must not rearm an IRQ already consumed.
+	 */
+	if (fp_dev->fb_black != blank) {
+		fp_dev->fb_black = blank;
+		fp_dev->wait_finger_down = blank;
+		fp_dev->panel_notified = false;
 	}
-	if(notifier_tag == PANEL_EVENT_NOTIFICATION_PRIMARY || notifier_tag == PANEL_EVENT_NOTIFICATION_SECONDARY){
-		switch (notification->notif_type) {
-			case DRM_PANEL_EVENT_UNBLANK:
-				pr_debug("%s:DRM_PANEL_EVENT_UNBLANK\n", __func__);
-				if (READ_ONCE(fp_dev->device_available) == 1) {
-					fp_dev->fb_black = 0;
-					if (READ_ONCE(fp_dev->fp_netlink_enabled))
-						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_ON);
-				}
-				break;
-			case DRM_PANEL_EVENT_BLANK:
-				pr_debug("%s:DRM_PANEL_EVENT_BLANK\n", __func__);
-				if (READ_ONCE(fp_dev->device_available) == 1) {
-					fp_dev->fb_black = 1;
-					fp_dev->wait_finger_down = true;
-					if (READ_ONCE(fp_dev->fp_netlink_enabled))
-						fp_netlink_send(fp_dev, FP_NETLINK_SCREEN_OFF);
-				}
-				break;
-			default:
-				break;
-		}
-	}
+	/* A new HAL can be between INIT and its first netlink registration.
+	 * A failed send leaves the next matching notification eligible.
+	 */
+	if (!fp_dev->panel_notified)
+		fp_dev->panel_notified = fp_netlink_send(fp_dev,
+			blank ? FP_NETLINK_SCREEN_OFF : FP_NETLINK_SCREEN_ON);
+out:
+	mutex_unlock(&fp_display_lock);
 }
 
 /* The panel can bind after the HAL opens mi_fp. Skip unavailable panel
@@ -444,10 +453,13 @@ static irqreturn_t fp_irq(int irq, void *handle)
 	sysfs_notify(&fp_dev->driver_device->dev.kobj, NULL, dev_attr_irq.attr.name);
 #endif
 	fp_acquire_stay_wake_time_ms(fp_dev, WAKELOCK_HOLD_TIME);
-	fp_netlink_send(fp_dev, FP_NETLINK_IRQ);
-	if ((fp_dev->wait_finger_down == true) && (fp_dev->fb_black == 1)) {
-		fp_dev->wait_finger_down = false;
+	mutex_lock(&fp_display_lock);
+	if (fp_dev->device_available && fp_dev->fp_netlink_enabled) {
+		fp_netlink_send(fp_dev, FP_NETLINK_IRQ);
+		if (fp_dev->fb_black)
+			fp_dev->wait_finger_down = false;
 	}
+	mutex_unlock(&fp_display_lock);
 	return IRQ_HANDLED;
 }
 
@@ -515,8 +527,13 @@ static int fp_irq_control(struct fp_device *d, unsigned int cmd, struct file *fi
 /* device_list_lock serializes the HAL session with open/close and remove. */
 static void fp_end_session(struct fp_device *d)
 {
+	mutex_lock(&fp_display_lock);
 	WRITE_ONCE(d->device_available, 0);
 	WRITE_ONCE(d->fp_netlink_enabled, 0);
+	d->panel_notified = false;
+	d->fb_black = 0;
+	d->wait_finger_down = false;
+	mutex_unlock(&fp_display_lock);
 	fp_netlink_destroy(d);
 }
 
@@ -548,8 +565,10 @@ static int fp_session_control(struct fp_device *d, struct file *file,
 		return ret;
 	if (copy_to_user((void __user *)arg, &route, sizeof(route)))
 		return -EFAULT;
+	mutex_lock(&fp_display_lock);
 	WRITE_ONCE(d->fp_netlink_enabled, 1);
 	WRITE_ONCE(d->device_available, 1);
+	mutex_unlock(&fp_display_lock);
 	return 0;
 }
 
@@ -914,7 +933,9 @@ static int fp_open(struct inode *inode, struct file *filp)
 			filp->private_data = fp_dev;
 			nonseekable_open(inode, filp);
 			if (!fp_open_count++) {
+				mutex_lock(&fp_display_lock);
 				WRITE_ONCE(fp_dev->device_available, 1);
+				mutex_unlock(&fp_display_lock);
 #ifndef XIAOMI_DRM_INTERFACE_WA
 				fp_dev->panel_retries = 6;
 				if (fp_dev->screen_state_wq)
@@ -1247,6 +1268,7 @@ static int fp_probe(struct platform_device *driver_device)
 	fp_dev->device_available = 0;
 	fp_dev->fb_black = 0;
 	fp_dev->wait_finger_down = false;
+	fp_dev->panel_notified = false;
 	fp_dev->fp_netlink_enabled = 0;
 	fp_dev->fingerdown = 0;
 	fp_dev->irq_request = false;
@@ -1469,6 +1491,7 @@ static void fp_remove(struct platform_device *driver_device)
 	list_del_init(&fp_dev->device_entry);
 	fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, NULL);
 	fp_open_count = 0;
+	fp_end_session(fp_dev);
 	mutex_unlock(&device_list_lock);
 #ifdef FP_ULTRA_QCOM
 	xiaomifp_evdev_remove();
@@ -1478,8 +1501,6 @@ static void fp_remove(struct platform_device *driver_device)
 	/* unregister fp wakeup source */
 	wakeup_source_unregister(fp_dev->wakesrc);
 	fp_dev->wakesrc = NULL;
-
-	fp_dev->device_available = 0;
 
 #ifndef XIAOMI_DRM_INTERFACE_WA
 	if (fp_dev->screen_state_wq) {
@@ -1499,8 +1520,6 @@ static void fp_remove(struct platform_device *driver_device)
 #endif
 
 	fp_free_input_device();
-	fp_netlink_destroy(fp_dev);
-	fp_dev->fp_netlink_enabled = 0;
 #ifdef FP_ULTRA_QCOM
 	fp_ultra_dev_unregister();
 	fp_dev->fw_ipc.work_init = false;

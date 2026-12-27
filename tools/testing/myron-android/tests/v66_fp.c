@@ -4,6 +4,8 @@
 #include <stdio.h>
 #include <stdbool.h>
 #define guard(x) (void)
+#define mutex_lock(p) assert(!(*(p))++)
+#define mutex_unlock(p) assert((*(p))-- == 1)
 #define READ_ONCE(x) (x)
 #define smp_load_acquire(x) (*(x))
 #define msecs_to_jiffies(x) (x)
@@ -25,8 +27,11 @@ typedef unsigned char u8;
 #define MINOR_NUM_MIFP 0
 #define copy_to_user(ptr,src,len) (*(u8 *)(ptr)=*(src),0)
 struct file { int minor; };
-static int device_list_lock,live;
-struct fp_device { bool ready, irq_request; int irq_enabled, irq_gpio, irq_num, device_available, fp_netlink_enabled, fp_netlink_num; };
+static int device_list_lock, fp_display_lock, live;
+struct fp_device {
+ bool ready, irq_request, fb_black, wait_finger_down, panel_notified;
+ int irq_enabled, irq_gpio, irq_num, device_available, fp_netlink_enabled, fp_netlink_num;
+};
 static struct fp_device fp;
 static bool fp_publishing;
 static int fp_irq_lock, delay, gpio_error, irq_error, installs, frees, enabled;

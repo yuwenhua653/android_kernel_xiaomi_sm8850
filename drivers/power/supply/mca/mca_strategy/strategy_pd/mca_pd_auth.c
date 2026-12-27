@@ -120,9 +120,12 @@ static int strategy_pd_auth_get_vdm_cmd(char *buf, int active_port)
 static int strategy_pd_auth_is_pd_adapter(char *buf, int active_port)
 {
 	struct pd_pdo received_pdos[PROTOCOL_PD_MAX_PDO_NUMS] = { 0 };
+	int ret;
 
-	protocol_class_pd_get_pdos(active_port, received_pdos,
-				   PROTOCOL_PD_MAX_PDO_NUMS);
+	ret = protocol_class_pd_get_pdos(active_port, received_pdos,
+					 PROTOCOL_PD_MAX_PDO_NUMS);
+	if (ret)
+		return ret;
 
 	if (received_pdos[1].max_volt)
 		return snprintf(buf, PAGE_SIZE, "true\n");
@@ -138,7 +141,7 @@ static ssize_t strategy_pd_auth_sysfs_show(struct device *dev,
 	unsigned int adapter_id = 0;
 	unsigned int adapter_svid = 0;
 	int verify_process = 0;
-	int verifed = 0;
+	int verifed = 0, ret;
 	int active_port = protocol_class_pd_get_port_num();
 	unsigned char role = 0;
 	struct mca_sysfs_attr_info *attr_info;
@@ -177,12 +180,15 @@ static ssize_t strategy_pd_auth_sysfs_show(struct device *dev,
 		len = snprintf(buf, PAGE_SIZE, "%04x\n", adapter_svid);
 		break;
 	case PD_AUTH_VERIFY_PROCESS:
-		(void)protocol_class_pd_get_verify_process(active_port,
-							   &verify_process);
+		ret = protocol_class_pd_get_verify_process(active_port, &verify_process);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", verify_process);
 		break;
 	case PD_AUTH_USBPD_VERIFIED:
-		protocol_class_pd_get_pd_verifed(active_port, &verifed);
+		ret = protocol_class_pd_get_pd_verifed(active_port, &verifed);
+		if (ret)
+			return ret;
 		len = snprintf(buf, PAGE_SIZE, "%d\n", verifed);
 		break;
 	case PD_AUTH_CURRENT_PR:
@@ -289,7 +295,7 @@ static ssize_t strategy_pd_auth_sysfs_store(struct device *dev,
 {
 	struct pd_auth_strategy *info = dev_get_drvdata(dev);
 	struct mca_sysfs_attr_info *attr_info;
-	int value = 0;
+	int value = 0, ret;
 	int active_port = protocol_class_pd_get_port_num();
 
 	if (!info)
@@ -307,33 +313,23 @@ static ssize_t strategy_pd_auth_sysfs_store(struct device *dev,
 			return -1;
 		break;
 	case PD_AUTH_VERIFY_PROCESS:
-		if (sscanf(buf, "%d\n", &value) != 1) {
-			mca_log_err("verify process value invalid %s\n", buf);
+		if (kstrtoint(buf, 10, &value) || (value != 0 && value != 1))
 			return -EINVAL;
-		}
-		(void)protocol_class_pd_set_verify_process(active_port, value);
-		if (info->verify_porcess_end != value)
-			info->verify_porcess_end = value;
-		if (!value) {
-			mca_event_block_notify(
-				MCA_EVENT_TYPE_CHARGE_TYPE,
-				MCA_EVENT_CHARGE_VERIFY_PROCESS_END,
-				&info->verify_porcess_end);
-		}
+		ret = protocol_class_pd_set_verify_process(active_port, value);
+		if (ret)
+			return ret;
+		if (!value && active_port == protocol_class_pd_get_port_num())
+			mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE,
+					       MCA_EVENT_CHARGE_VERIFY_PROCESS_END, &value);
 		break;
 	case PD_AUTH_USBPD_VERIFIED:
-		if (sscanf(buf, "%d\n", &value) != 1) {
-			mca_log_err("verified value invalid %s\n", buf);
+		if (kstrtoint(buf, 10, &value) || (value != 0 && value != 1))
 			return -EINVAL;
-		}
-		mca_log_info("set pd verified %d\n", value);
-		(void)protocol_class_pd_set_pd_verifed(active_port, value);
-		if (value) {
-			info->pd_verified_type = XM_CHARGER_TYPE_PD_VERIFY;
-			mca_event_block_notify(MCA_EVENT_TYPE_CHARGE_TYPE,
-					       MCA_EVENT_CHARGE_TYPE_CHANGE,
-					       &info->pd_verified_type);
-		} else
+		/* The PD class notifies both sysfs clients after the provider commits. */
+		ret = protocol_class_pd_set_pd_verifed(active_port, value);
+		if (ret)
+			return ret;
+		if (!value && active_port == protocol_class_pd_get_port_num())
 			strategy_pd_auth_fail_report_dfx();
 		break;
 	case PD_AUTH_USBPD_DATA_ROLE:

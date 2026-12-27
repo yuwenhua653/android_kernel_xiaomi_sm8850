@@ -4,7 +4,7 @@
  * Protocol references: MeowArchMobile_sm8650AB_Touch cb907533e92d,
  * MiCode/vendor_xiaomi_proprietary_touch-driver c286ab85f498 (GPLv2).
  * Ported from myron/native-kbuild 23e07c3b630e to ACK 6.18.
- * No Xiaomi private ABI, bootloader commands, or firmware update path.
+ * Optional P11U screen-off contact notifications. No firmware commands.
  */
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
@@ -17,6 +17,11 @@
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/pm.h>
+#include <linux/pm_wakeup.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/soc/qcom/panel_event_notifier.h>
+#include <linux/sysfs.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -34,6 +39,18 @@
 #define FTS_RETRY_DELAY_MS 250
 #define FTS_OFFLINE_DELAY_MS 1000
 
+/* Only an explicit module-load option permits gesture-mode transactions.
+ * The default still uses the original TIC-only sleep path.
+ */
+static bool screen_off_fod;
+module_param(screen_off_fod, bool, 0444);
+MODULE_PARM_DESC(screen_off_fod, "Opt in to P11U off-screen fingerprint touch reporting");
+
+struct fts_myron;
+static int fts_read(struct fts_myron *ts, u8 reg, u8 *dest, size_t len);
+static int fts_write_byte(struct fts_myron *ts, u8 reg, u8 value);
+#include "fts_myron_fod.h"
+
 struct fts_myron {
 	struct spi_device *spi;
 	struct input_dev *input;
@@ -50,6 +67,16 @@ struct fts_myron {
 	u32 valid_frames, faults, recoveries;
 	u32 sequences, ends, non_touch;
 	unsigned int stray;
+	struct fts_fod_state fod;
+	struct class *touch_class;
+	struct device *touch_dev;
+	struct delayed_work panel_work, mode_work, release_work;
+	unsigned long release_at;
+	unsigned int panel_tries;
+	void *panel_cookie;
+	struct pid *requester;
+	bool display_off, fod_ready, restore_pending, rearm_pending;
+	u32 fod_faults;
 };
 
 /* All controller I/O and input reporting run under ts->lock after probe. */
@@ -103,18 +130,24 @@ static int fts_read(struct fts_myron *ts, u8 reg, u8 *dest, size_t len)
 	return ret;
 }
 
-/* The only write supported by this driver is the volatile TIC register. */
-static int fts_write_tic(struct fts_myron *ts)
+/* No raw register interface. TIC is the only write outside a verified
+ * screen-off transaction. Never send power-mode, reset or ATTN commands.
+ */
+static int fts_write_byte(struct fts_myron *ts, u8 reg, u8 value)
 {
 	unsigned int attempt;
 	int ret = -EIO;
 
+	if (reg != FTS_REG_TIC &&
+	    (!ts->fod_ready || (reg != FTS_FOD_MODE && reg != FTS_FOD_TAPS &&
+				reg != FTS_FOD_CF)))
+		return -EPERM;
 	for (attempt = 0; attempt < 3; attempt++) {
 		memset(ts->tx, 0, 8);
 		memset(ts->rx, 0, 8);
-		ts->tx[0] = FTS_REG_TIC;
+		ts->tx[0] = reg;
 		ts->tx[3] = 1;
-		/* ctrl=0 (write), three dummy bytes, payload=0 (TIC). */
+		ts->tx[FTS_DATA_OFFSET] = value;
 		ret = fts_transfer(ts, 8);
 		if (!ret)
 			return 0;
@@ -151,7 +184,7 @@ static int fts_set_tic(struct fts_myron *ts)
 	int ret = -EIO;
 
 	for (attempt = 0; attempt < 3; attempt++) {
-		ret = fts_write_tic(ts);
+		ret = fts_write_byte(ts, FTS_REG_TIC, 0);
 		if (!ret) {
 			ret = fts_read(ts, FTS_REG_TIC, &value, 1);
 			if (!ret && value)
@@ -234,6 +267,319 @@ static void fts_unmask_irq(struct fts_myron *ts)
 	}
 }
 
+/* The Android handler reads the contact bit with poll(POLLPRI). Its writes
+ * only describe the waiting/cancelled session. A write cannot report DOWN.
+ */
+static void fts_fod_notify(struct fts_myron *ts, bool pressed)
+{
+	if (pressed) {
+		pm_wakeup_event(&ts->spi->dev, 2000);
+		ts->release_at = jiffies + msecs_to_jiffies(1800);
+		mod_delayed_work(system_freezable_wq, &ts->release_work,
+				 msecs_to_jiffies(1800));
+	} else {
+		cancel_delayed_work(&ts->release_work);
+	}
+	sysfs_notify(&ts->touch_dev->kobj, NULL, "fod_press_status");
+}
+
+static int fts_fod_wake(struct fts_myron *ts, bool enable)
+{
+	return enable ? enable_irq_wake(ts->spi->irq) : disable_irq_wake(ts->spi->irq);
+}
+
+static bool fts_fod_wanted(struct fts_myron *ts)
+{
+	/* A dead HAL's old PID must not keep authorizing contacts on restart. */
+	return ts->fod_ready && ts->display_off && ts->panel_cookie &&
+	       !ts->stopping && !ts->rearm_pending && !ts->fod.fault && ts->requester &&
+	       pid_has_task(ts->requester, PIDTYPE_TGID) &&
+	       device_may_wakeup(&ts->spi->dev);
+}
+
+static void fts_fod_abort(struct fts_myron *ts, int err)
+{
+	ts->fod.fault = true;
+	ts->rearm_pending = false;
+	ts->fod_faults++;
+	fts_mask_irq(ts);
+	fts_release_all(ts);
+	fts_fod_leave(ts, &ts->fod);
+	ts->restore_pending = true;
+	dev_warn_ratelimited(&ts->spi->dev, "P11U gesture stopped (%d), restoring TIC\n", err);
+	mod_delayed_work(system_wq, &ts->recover, msecs_to_jiffies(FTS_RETRY_DELAY_MS));
+}
+
+static void fts_fod_sync(struct fts_myron *ts)
+{
+	bool want = fts_fod_wanted(ts);
+	int ret;
+
+	if (ts->suspended || ts->stopping || ts->restore_pending ||
+	    !ts->irq_enabled || want == ts->fod.running)
+		return;
+	if (want) {
+		/* Reject a firmware change or an unverified alias on a later cycle. */
+		ret = fts_identify(ts);
+		if (!ret && ts->chip_id != 0x3683)
+			ret = -ENODEV;
+		if (!ret) {
+			fts_release_all(ts);
+			ret = fts_fod_enter(ts, &ts->fod);
+		}
+		if (ret && !fts_fod_dirty(&ts->fod)) {
+			/* Nothing to restore after a refusal or a complete rollback. */
+			ts->fod.fault = true;
+			ts->fod_faults++;
+			return;
+		}
+	} else {
+		ret = fts_fod_leave(ts, &ts->fod);
+		if (!ret)
+			ret = fts_identify(ts);
+		if (!ret)
+			ret = fts_set_tic(ts);
+		ts->rearm_pending = false;
+		if (!ret && fts_fod_wanted(ts))
+			mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
+	}
+	if (ret)
+		fts_fod_abort(ts, ret);
+}
+
+static void fts_fod_mode_work(struct work_struct *work)
+{
+	struct fts_myron *ts = container_of(to_delayed_work(work), struct fts_myron,
+					   mode_work);
+
+	mutex_lock(&ts->lock);
+	fts_fod_sync(ts);
+	mutex_unlock(&ts->lock);
+}
+
+static void fts_fod_release_work(struct work_struct *work)
+{
+	struct fts_myron *ts = container_of(to_delayed_work(work), struct fts_myron,
+					   release_work);
+
+	mutex_lock(&ts->lock);
+	if (!ts->stopping && ts->fod.pressed && time_after_eq(jiffies, ts->release_at)) {
+		/* A missing UP must not latch the HAL across display transitions. */
+		ts->fod.pressed = false;
+		fts_fod_notify(ts, false);
+		ts->fod.fault = true;
+		ts->fod_faults++;
+		fts_fod_sync(ts);
+	}
+	mutex_unlock(&ts->lock);
+}
+
+static ssize_t fod_press_status_show(struct device *dev, struct device_attribute *attr,
+				     char *buf)
+{
+	struct fts_myron *ts = dev_get_drvdata(dev);
+	bool pressed;
+
+	mutex_lock(&ts->lock);
+	pressed = ts->fod.pressed && fts_fod_wanted(ts);
+	mutex_unlock(&ts->lock);
+	return sysfs_emit(buf, "%u\n", pressed);
+}
+
+static ssize_t fod_press_status_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct fts_myron *ts = dev_get_drvdata(dev);
+	struct pid *next = NULL;
+
+	if (!count || count > 2 || (count == 2 && buf[1] != '\n') ||
+	    (buf[0] != '0' && buf[0] != '1'))
+		return -EINVAL;
+	mutex_lock(&ts->lock);
+	if (!ts->fod_ready || ts->stopping) {
+		mutex_unlock(&ts->lock);
+		return -ENODEV;
+	}
+	if (buf[0] == '1')
+		next = get_task_pid(current, PIDTYPE_TGID);
+	if (ts->requester != next) {
+		/* Force a real exit even if cancel and rearm coalesce in the queue. */
+		ts->rearm_pending = ts->fod.running;
+		if (ts->fod.pressed) {
+			ts->fod.pressed = false;
+			fts_fod_notify(ts, false);
+		}
+		if (next)
+			ts->fod.fault = false;
+		put_pid(ts->requester);
+		ts->requester = next;
+		mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
+	} else {
+		put_pid(next);
+	}
+	mutex_unlock(&ts->lock);
+	return count;
+}
+static DEVICE_ATTR(fod_press_status, 0660, fod_press_status_show, fod_press_status_store);
+
+static struct attribute *fts_fod_attrs[] = {
+	&dev_attr_fod_press_status.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(fts_fod);
+
+static void fts_fod_panel(enum panel_event_notifier_tag tag,
+			  struct panel_event_notification *n, void *priv)
+{
+	struct fts_myron *ts = priv;
+	bool off;
+
+	if (!n || tag != PANEL_EVENT_NOTIFICATION_PRIMARY)
+		return;
+	switch (n->notif_type) {
+	case DRM_PANEL_EVENT_UNBLANK:
+		/* Stop gesture handling before normal contacts resume. */
+		off = false;
+		break;
+	case DRM_PANEL_EVENT_BLANK:
+	case DRM_PANEL_EVENT_BLANK_LP:
+		if (n->notif_data.early_trigger)
+			return;
+		off = true;
+		break;
+	default:
+		return;
+	}
+	mutex_lock(&ts->lock);
+	if (!ts->stopping && off != ts->display_off) {
+		ts->display_off = off;
+		if (!off) {
+			ts->rearm_pending = ts->fod.running;
+			ts->fod.fault = false;
+			if (ts->fod.pressed) {
+				ts->fod.pressed = false;
+				fts_fod_notify(ts, false);
+			}
+		}
+		mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
+	}
+	mutex_unlock(&ts->lock);
+}
+
+static void fts_fod_panel_work(struct work_struct *work)
+{
+	struct fts_myron *ts = container_of(to_delayed_work(work), struct fts_myron,
+					   panel_work);
+	struct device_node *np = ts->spi->dev.of_node, *node;
+	struct drm_panel *panel;
+	void *cookie = NULL;
+	int i;
+
+	for (i = 0; i < 5; i++) {
+		node = of_parse_phandle(np, "panel", i);
+		if (!node)
+			continue;
+		panel = of_drm_find_panel(node);
+		of_node_put(node);
+		if (IS_ERR_OR_NULL(panel))
+			continue;
+		cookie = panel_event_notifier_register(PANEL_EVENT_NOTIFICATION_PRIMARY,
+				PANEL_EVENT_NOTIFIER_CLIENT_PRIMARY_TOUCH,
+				panel, fts_fod_panel, ts);
+		break;
+	}
+	mutex_lock(&ts->lock);
+	if (!IS_ERR_OR_NULL(cookie)) {
+		ts->panel_cookie = cookie;
+		if (!ts->stopping)
+			mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
+	} else if (!ts->stopping && ++ts->panel_tries < 30) {
+		mod_delayed_work(system_freezable_wq, &ts->panel_work, HZ);
+	}
+	mutex_unlock(&ts->lock);
+}
+
+static bool fts_fod_board(struct fts_myron *ts)
+{
+	struct device *dev = &ts->spi->dev;
+	u32 support, left, top, width, height;
+
+	return ts->chip_id == 0x3683 && dev->of_node &&
+	       of_count_phandle_with_args(dev->of_node, "panel", NULL) == 5 &&
+	       !device_property_read_u32(dev, "focaltech,support-fod", &support) &&
+	       support == 1 &&
+	       !device_property_read_u32(dev, "focaltech,fod-lx", &left) && left == 526 &&
+	       !device_property_read_u32(dev, "focaltech,fod-ly", &top) && top == 1956 &&
+	       !device_property_read_u32(dev, "focaltech,fod-x-size", &width) && width == 148 &&
+	       !device_property_read_u32(dev, "focaltech,fod-y-size", &height) && height == 148;
+}
+
+static void fts_fod_setup(struct fts_myron *ts)
+{
+	struct device *dev = &ts->spi->dev;
+	int ret;
+
+	if (!fts_fod_board(ts)) {
+		dev_warn(dev, "No matching FT3683 P11U FOD binding, keeping TIC only\n");
+		return;
+	}
+	INIT_DELAYED_WORK(&ts->panel_work, fts_fod_panel_work);
+	INIT_DELAYED_WORK(&ts->mode_work, fts_fod_mode_work);
+	INIT_DELAYED_WORK(&ts->release_work, fts_fod_release_work);
+	ts->touch_class = class_create("touch");
+	if (IS_ERR(ts->touch_class))
+		return;
+
+	ts->touch_dev = device_create_with_groups(ts->touch_class, NULL, 0, ts,
+						  fts_fod_groups, "touch_dev");
+	if (IS_ERR(ts->touch_dev))
+		goto remove_class;
+
+	/* Android's fingerprint service runs in AID_SYSTEM. Never make the
+	 * session switch world-writable or relax the ROM's SELinux policy.
+	 */
+	ret = sysfs_file_change_owner(&ts->touch_dev->kobj, "fod_press_status",
+				      GLOBAL_ROOT_UID, KGIDT_INIT(1000));
+	if (ret)
+		goto remove_device;
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		goto remove_device;
+	mutex_lock(&ts->lock);
+	ts->fod_ready = true;
+	mod_delayed_work(system_freezable_wq, &ts->panel_work, 0);
+	mutex_unlock(&ts->lock);
+	return;
+
+remove_device:
+	device_unregister(ts->touch_dev);
+remove_class:
+	class_destroy(ts->touch_class);
+	dev_warn(dev, "FOD endpoint unavailable, keeping TIC only\n");
+}
+
+static void fts_fod_teardown(struct fts_myron *ts)
+{
+	cancel_delayed_work_sync(&ts->panel_work);
+	if (ts->panel_cookie)
+		panel_event_notifier_unregister(ts->panel_cookie);
+	cancel_delayed_work_sync(&ts->mode_work);
+	cancel_delayed_work_sync(&ts->release_work);
+	mutex_lock(&ts->lock);
+	if (!ts->suspended)
+		fts_fod_leave(ts, &ts->fod);
+	else if (ts->fod.wake)
+		fts_fod_wake(ts, false);
+	put_pid(ts->requester);
+	ts->requester = NULL;
+	ts->panel_cookie = NULL;
+	ts->fod_ready = false;
+	mutex_unlock(&ts->lock);
+	device_init_wakeup(&ts->spi->dev, false);
+	device_unregister(ts->touch_dev);
+	class_destroy(ts->touch_class);
+}
+
 static irqreturn_t fts_irq_thread(int irq, void *data)
 {
 	struct fts_myron *ts = data;
@@ -241,9 +587,33 @@ static irqreturn_t fts_irq_thread(int irq, void *data)
 	int ret;
 
 	mutex_lock(&ts->lock);
-	if (!ts->irq_enabled || ts->suspended || ts->stopping)
+	if (ts->stopping || !ts->irq_enabled)
 		goto out;
+	if (ts->suspended) {
+		/* IRQ158 is level low. Defer the drain until the parent bus resumes. */
+		if (ts->fod.running) {
+			fts_mask_irq(ts);
+			pm_wakeup_event(&ts->spi->dev, 1000);
+		}
+		goto out;
+	}
+	/* UNBLANK can race the first contact after wake. Complete the switch
+	 * here if the freezable workqueue has not run yet. No fault cooldown
+	 * for an ordinary cancellation, no E1 reads from a previous session.
+	 */
+	if (ts->fod.running && !fts_fod_wanted(ts)) {
+		fts_fod_sync(ts);
+		if (!ts->irq_enabled || ts->fod.running)
+			goto out;
+	}
 	ret = fts_read(ts, FTS_REG_REPORT, ts->report, FTS_MYRON_REPORT_LEN);
+	if (ts->fod.running) {
+		if (!ret)
+			ret = fts_fod_irq(ts, &ts->fod);
+		if (ret)
+			fts_fod_abort(ts, ret);
+		goto out;
+	}
 	if (!ret) {
 		/*
 		 * Some IRQs after TIC selection drain a CRC-valid packet
@@ -290,6 +660,8 @@ static void fts_recover_work(struct work_struct *work)
 		goto out;
 	/* Never reset, enter a bootloader, or write to an unidentified chip. */
 	ret = fts_identify(ts);
+	if (!ret && fts_fod_dirty(&ts->fod))
+		ret = fts_fod_leave(ts, &ts->fod);
 	if (!ret)
 		ret = fts_set_tic(ts);
 	if (!ret)
@@ -304,11 +676,14 @@ static void fts_recover_work(struct work_struct *work)
 	/* Drain succeeded; a zero-event idle packet need not block IRQ restart. */
 	ret = fts_myron_decode(ts->report, FTS_MYRON_REPORT_LEN,
 			       &ts->geometry, &frame);
-	if (!ret)
+	if (!ret && !ts->restore_pending)
 		fts_publish(ts, &frame);
+	ts->restore_pending = false;
 	ts->recoveries++;
 	ts->stray = 0;
 	fts_unmask_irq(ts);
+	if (fts_fod_wanted(ts))
+		mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
 out:
 	mutex_unlock(&ts->lock);
 }
@@ -487,6 +862,8 @@ static int fts_probe(struct spi_device *spi)
 	mutex_lock(&ts->lock);
 	fts_unmask_irq(ts);
 	mutex_unlock(&ts->lock);
+	if (screen_off_fod)
+		fts_fod_setup(ts);
 	dev_info(dev,
 		"MYRON27 TIC ready: app=%04x, 3120-byte reads, 10 slots, 119999x260799, factor 100\n",
 		ts->chip_id);
@@ -498,28 +875,35 @@ static void fts_stop(struct spi_device *spi)
 	struct fts_myron *ts = spi_get_drvdata(spi);
 
 	mutex_lock(&ts->lock);
+	if (ts->stopping) {
+		mutex_unlock(&ts->lock);
+		return;
+	}
 	ts->stopping = true;
 	fts_mask_irq(ts);
 	mutex_unlock(&ts->lock);
 	synchronize_irq(spi->irq);
 	cancel_delayed_work_sync(&ts->recover);
+	if (ts->fod_ready)
+		fts_fod_teardown(ts);
 	mutex_lock(&ts->lock);
 	fts_release_all(ts);
 	mutex_unlock(&ts->lock);
 }
 
-/*
- * Test-build PM: keep power and TIC mode. Mask the dedicated IRQ during
- * system sleep and revalidate on resume. No display notifier, gesture wake,
- * warm reset, or speculative sleep-register sequence is introduced.
+/* Panel blank can precede deep sleep by seconds. Keep a confirmed gesture
+ * session live, but never issue a bus transaction from a suspended IRQ.
  */
 static int fts_suspend(struct device *dev)
 {
 	struct fts_myron *ts = spi_get_drvdata(to_spi_device(dev));
 
 	mutex_lock(&ts->lock);
+	if (ts->fod_ready)
+		fts_fod_sync(ts);
 	ts->suspended = true;
-	fts_mask_irq(ts);
+	if (!ts->fod.running)
+		fts_mask_irq(ts);
 	mutex_unlock(&ts->lock);
 	synchronize_irq(ts->spi->irq);
 	cancel_delayed_work_sync(&ts->recover);
@@ -537,15 +921,40 @@ static int fts_resume(struct device *dev)
 	mutex_lock(&ts->lock);
 	ts->suspended = false;
 	ret = pinctrl_select_state(ts->pinctrl, ts->pins_active);
+	if (!ret && ts->fod.running && fts_fod_wanted(ts)) {
+		fts_unmask_irq(ts);
+		goto done;
+	}
+	ts->rearm_pending = false;
+	if (!ret && fts_fod_dirty(&ts->fod))
+		ret = fts_fod_leave(ts, &ts->fod);
 	if (!ret)
 		ret = fts_identify(ts);
 	if (!ret)
 		ret = fts_set_tic(ts);
-	if (!ret)
+	if (!ret) {
+		ts->restore_pending = false;
 		fts_unmask_irq(ts);
-	else
+		if (fts_fod_wanted(ts))
+			mod_delayed_work(system_freezable_wq, &ts->mode_work, 0);
+	} else {
+		fts_mask_irq(ts);
+		if (ts->fod.wake && !fts_fod_wake(ts, false))
+			ts->fod.wake = false;
+		if (ts->fod.running) {
+			ts->restore_pending = true;
+			ts->fod_faults++;
+			ts->fod.fault = true;
+			ts->fod.running = false;
+			if (ts->fod.pressed) {
+				ts->fod.pressed = false;
+				fts_fod_notify(ts, false);
+			}
+		}
 		mod_delayed_work(system_wq, &ts->recover,
 				 msecs_to_jiffies(FTS_OFFLINE_DELAY_MS));
+	}
+done:
 	mutex_unlock(&ts->lock);
 	if (ret)
 		dev_err(dev, "resume failed, delayed recovery scheduled: %d\n", ret);
@@ -563,10 +972,11 @@ static ssize_t myron_touch_status_show(struct device *dev,
 
 	mutex_lock(&ts->lock);
 	len = sysfs_emit(buf,
-			 "chip=%04x irq_on=%u suspended=%u frames=%u faults=%u recoveries=%u starts=%u ends=%u skipped=%u\n",
+			 "chip=%04x irq_on=%u suspended=%u frames=%u faults=%u recoveries=%u starts=%u ends=%u skipped=%u fod_ready=%u fod_panel=%u fod_faults=%u\n",
 			 ts->chip_id, ts->irq_enabled, ts->suspended,
 			 ts->valid_frames, ts->faults, ts->recoveries,
-			 ts->sequences, ts->ends, ts->non_touch);
+			 ts->sequences, ts->ends, ts->non_touch,
+			 ts->fod_ready, !!ts->panel_cookie, ts->fod_faults);
 	mutex_unlock(&ts->lock);
 	return len;
 }

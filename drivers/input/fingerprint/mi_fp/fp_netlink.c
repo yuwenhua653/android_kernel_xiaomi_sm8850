@@ -9,12 +9,13 @@ static DEFINE_MUTEX(fp_nl_lock);
 static struct sock __rcu *nl_sk;
 static u32 fp_portid;
 
-void fp_netlink_send(struct fp_device *fp_dev, const int command)
+bool fp_netlink_send(struct fp_device *fp_dev, const int command)
 {
 	struct nlmsghdr *nlh;
 	struct sk_buff *skb;
 	struct sock *sk;
 	u32 port;
+	bool queued = false;
 
 	/* IRQ and panel callbacks can overlap EXIT or a HAL restart. */
 	rcu_read_lock();
@@ -34,9 +35,10 @@ void fp_netlink_send(struct fp_device *fp_dev, const int command)
 	NETLINK_CB(skb).dst_group = 0;
 	memset(nlmsg_data(nlh), 0, MAX_NL_MSG_LEN);
 	*(char *)nlmsg_data(nlh) = command;
-	netlink_unicast(sk, skb, port, MSG_DONTWAIT);
+	queued = netlink_unicast(sk, skb, port, MSG_DONTWAIT) > 0;
 out:
 	rcu_read_unlock();
+	return queued;
 }
 
 void fp_netlink_recv(struct sk_buff *skb)
