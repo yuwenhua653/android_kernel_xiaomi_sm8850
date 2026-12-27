@@ -473,10 +473,30 @@ static bool mca_check_if_goto_hw_taper(struct mca_quick_charge_info *info)
 	return false;
 }
 
+/* Validate the complete list before selecting a fixed PDO or rebuilding
+ * the PPS table. The existing selector multiplies mV by mA using int.
+ */
+static bool mca_quick_charge_valid_caps(const struct adapter_power_cap_info *caps)
+{
+	int i;
+
+	if (caps->nums <= 0 || caps->nums > ARRAY_SIZE(caps->cap))
+		return false;
+	for (i = 0; i < caps->nums; i++) {
+		const struct adapter_power_cap *cap = &caps->cap[i];
+
+		if (cap->min_voltage <= 0 || cap->min_voltage > cap->max_voltage ||
+		    cap->max_current <= 0 || cap->max_current > INT_MAX / 4 ||
+		    cap->max_voltage > INT_MAX / cap->max_current)
+			return false;
+	}
+	return true;
+}
+
 #define PDO_9V_VOLATGE 9000
 static bool stategy_quickchg_is_pdo_9v(struct mca_quick_charge_info *info)
 {
-	struct adapter_power_cap_info cap_info;
+	struct adapter_power_cap_info cap_info = {};
 	bool is_support_9v = false;
 	int ret = 0;
 
@@ -487,13 +507,8 @@ static bool stategy_quickchg_is_pdo_9v(struct mca_quick_charge_info *info)
 
 	ret = protocol_class_get_adapter_power_cap(ADAPTER_PROTOCOL_PD,
 						   &cap_info);
-	if (ret)
+	if (ret || !mca_quick_charge_valid_caps(&cap_info))
 		return false;
-
-	if (cap_info.nums == 0) {
-		mca_log_info(" pd 2.0 pwr_cap.nums is null\n");
-		return false;
-	}
 
 	for (int i = 0; i < cap_info.nums; i++) {
 		if (cap_info.cap[i].max_voltage ==
@@ -703,12 +718,24 @@ mca_quick_charge_adjust_adapter_mode(struct mca_quick_charge_info *info)
 	int mode = 0;
 	int ratio = 1;
 	int max_volt;
-	struct adapter_power_cap_info cap_info;
+	struct adapter_power_cap_info cap_info = {};
 
 	ret = protocol_class_get_adapter_power_cap(info->proc_data.cur_protocol,
 						   &cap_info);
 	if (ret)
 		return ret;
+
+	if (!mca_quick_charge_valid_caps(&cap_info) ||
+	    cap_info.nums > ARRAY_SIZE(info->proc_data.adp_info))
+		return -EINVAL;
+
+	/* An adapter may remove APDOs without detaching. The selector scans
+	 * for a zero-voltage terminator, including beyond the new count.
+	 */
+	memset(info->proc_data.adp_info, 0, sizeof(info->proc_data.adp_info));
+	memset(info->proc_data.adp_mode_power, 0, sizeof(info->proc_data.adp_mode_power));
+	memset(info->proc_data.adp_info_index, 0, sizeof(info->proc_data.adp_info_index));
+	info->proc_data.adp_mode = 0;
 
 	if (info->batt_type == MCA_BATTERY_TYPE_SERIES ||
 	    info->batt_type == MCA_BATTERY_TYPE_SINGLE_SERIES)
@@ -720,10 +747,6 @@ mca_quick_charge_adjust_adapter_mode(struct mca_quick_charge_info *info)
 			     cap_info.cap[i].min_voltage,
 			     cap_info.cap[i].max_current);
 
-		if (cap_info.cap[i].max_voltage == 0)
-			break;
-
-		info->proc_data.adp_info[i].adp_mode = 0;
 		memcpy(&info->proc_data.adp_info[i].cap_info, &cap_info.cap[i],
 		       sizeof(struct adapter_power_cap));
 		if (cap_info.cap[i].max_voltage >=
@@ -1485,7 +1508,7 @@ static int mca_quick_charge_judge_soc(struct mca_quick_charge_info *info)
 	mca_quick_charge_update_system_soc(info);
 	system_soc = info->proc_data.soc;
 
-	if (system_soc <= ALLOW_ENABLE_CP_BATT_SOC_THR) {
+	if (system_soc >= 0 && system_soc <= ALLOW_ENABLE_CP_BATT_SOC_THR) {
 		return 0;
 	} else {
 		return -1;
@@ -2253,33 +2276,35 @@ static bool mca_quick_charge_pack_ready(struct mca_quick_charge_info *info)
 	return auth == 1 && !missing;
 }
 
+static bool mca_quick_charge_source_ready(struct mca_quick_charge_info *info)
+{
+	bool cp_present = false;
+	int online = 0;
+
+	/* A late quick-charge probe can miss CONNECT. Never commit the
+	 * output from a failed status read, even if it happens to be one.
+	 */
+	if (!info->online) {
+		if (mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+						 STRATEGY_STATUS_TYPE_ONLINE, &online) ||
+		    online != 1)
+			return false;
+		info->online = 1;
+	}
+	if (!mca_quick_charge_pack_ready(info))
+		return false;
+	return !platform_class_cp_get_present(CP_ROLE_MASTER, &cp_present) && cp_present;
+}
+
 static void
 mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 {
 	int ret;
-	bool cp_present = false;
 
 	if (info->proc_data.charge_flag == MCA_QUICK_CHG_STS_CHARGING)
 		return;
-
-	// quick charge driver is slow to load on power up, may miss the first charger plug-in event
-	if (!info->online) {
-		mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
-					     STRATEGY_STATUS_TYPE_ONLINE,
-					     &info->online);
-		mca_log_err("check charger online: %d\n", info->online);
-		if (!info->online)
-			return;
-	}
-
-	if (!mca_quick_charge_pack_ready(info))
+	if (!mca_quick_charge_source_ready(info))
 		return;
-
-	platform_class_cp_get_present(CP_ROLE_MASTER, &cp_present);
-	if (!cp_present) {
-		mca_log_info("cp not present, exit pre charge check\n");
-		return;
-	}
 
 	/* if battery soc is high, do not do pre charge check */
 	ret = mca_quick_charge_judge_soc(info);
@@ -5981,6 +6006,20 @@ static void mca_quick_charge_withdraw(struct mca_quick_charge_info *info)
 	mca_quick_charge_quiesce(info);
 }
 
+/* Voter names outlive their callbacks across a failed buck probe. */
+static int mca_quick_charge_wait_for_buck(void)
+{
+	int ready = 0;
+	int ret;
+
+	ret = mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
+					   STRATEGY_STATUS_TYPE_CHARGING, &ready);
+	if (ret || ready != 1)
+		return mca_quick_charge_diag_finish("buck_ready", -EPROBE_DEFER,
+						    ret ? ret : -EAGAIN);
+	return 0;
+}
+
 static int mca_quick_charge_probe(struct platform_device *pdev)
 {
 	int ret = 0, master_probe, slave_probe;
@@ -5994,6 +6033,10 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 		mca_log_info("fg is not ready, wait for it\n");
 		return mca_quick_charge_diag_finish("fg_ready", -EPROBE_DEFER, ret);
 	}
+
+	ret = mca_quick_charge_wait_for_buck();
+	if (ret)
+		return ret;
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
 	if (!info)

@@ -39,9 +39,9 @@ mca_smart_charge
 mca_buckchg_jeita
 mca_charger_thermal
 mca_strategy_buckchg
+mca_strategy_fg_comp
 mca_strategy_quickchg
 mca_strategy_fg_class
-mca_strategy_fg_comp
 mca_pd_auth
 mca_strategy_class
 mi_fp

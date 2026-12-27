@@ -16,6 +16,7 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/atomic.h>
 #include <linux/module.h>
 #include <linux/stat.h>
 #include <linux/init.h>
@@ -375,6 +376,7 @@ static int strategy_buckchg_input_voltage(struct mca_votable *votable,
 					  const char *effective_client)
 {
 	struct strategy_buckchg_dev *info = data;
+	int ret, rc;
 
 	if (!data || READ_ONCE(info->stopping))
 		return -ESHUTDOWN;
@@ -383,19 +385,19 @@ static int strategy_buckchg_input_voltage(struct mca_votable *votable,
 
 	if (info->hvdcp_allow_flag) {
 		info->proc_data.voltage = STATEGY_CHARGE_VBUS_9V;
-		mca_vote(info->input_limit_voter, "volt_limit",
+		ret = mca_vote(info->input_limit_voter, "volt_limit",
 			 info->buck_9v_in, info->buck_9v_in);
-		mca_vote(info->charge_limit_voter, "volt_thermal_limit",
+		rc = mca_vote(info->charge_limit_voter, "volt_thermal_limit",
 			 info->buck_9v_ich, info->buck_9v_ich);
 	} else {
 		info->proc_data.voltage = STATEGY_CHARGE_VBUS_5V;
-		mca_vote(info->input_limit_voter, "volt_limit",
+		ret = mca_vote(info->input_limit_voter, "volt_limit",
 			 info->buck_5v_in, info->buck_5v_in);
-		mca_vote(info->charge_limit_voter, "volt_thermal_limit",
+		rc = mca_vote(info->charge_limit_voter, "volt_thermal_limit",
 			 info->buck_5v_ich, info->buck_5v_ich);
 	}
 
-	return 0;
+	return ret ? ret : rc;
 }
 
 static int
@@ -1708,7 +1710,7 @@ static int strategy_buckchg_get_status(int status, void *value, void *data)
 		return platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER,
 							    cur_val);
 	case STRATEGY_STATUS_TYPE_CHARGING:
-		*cur_val = info->strategy_init_done;
+		*cur_val = READ_ONCE(info->strategy_init_done);
 		break;
 	case STRATEGY_STATUS_TYPE_QC_TYPE:
 		*cur_val = info->proc_data.qc_type;
@@ -2720,6 +2722,15 @@ static void strategy_buckchg_debug_soc_limit(struct strategy_buckchg_dev *info,
 				  MCA_EVENT_DEBUG_CTRL_SOC_LIMIT, en);
 }
 
+static bool strategy_buckchg_quick_allowed(struct strategy_buckchg_dev *info)
+{
+	/* chg_enable is an AND voter. JEITA votes !hot_blocked, while a
+	 * missing or disabled client returns -EINVAL rather than zero.
+	 */
+	return mca_strategy_jeita_ready() &&
+		mca_get_client_vote(info->chg_enable_voter, "jeita-hot") == 1;
+}
+
 static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 {
 	struct strategy_buckchg_dev *info = container_of(
@@ -2730,13 +2741,14 @@ static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 	int input_suspned = 0;
 	int chg_en = 0, system_soc;
 	int vterm = 0;
-	int jeita_hot_result = 1;
 	bool vbat_drop_exit_flag = false;
 	static int vbat_drop_cnt = 0;
 
 	system_soc = strategy_class_fg_ops_get_soc();
-	strategy_buckchg_debug_soc_limit(info, system_soc);
 	strategy_buckchg_check_cp_i2c_err(info);
+	if (system_soc < 0 || system_soc > 100)
+		goto qc_status;
+	strategy_buckchg_debug_soc_limit(info, system_soc);
 	if (system_soc <= ALLOW_QUICK_CHG_SOC_THR) {
 		if (info->support_low_voltage_high_current_keep_buck_chg) {
 			bool adc_enabled = false;
@@ -2763,15 +2775,12 @@ static void strategy_buckchg_monitor_workfunc(struct work_struct *work)
 			}
 		}
 
-		jeita_hot_result = mca_get_client_vote(info->chg_enable_voter,
-						       "jeita-hot");
-		mca_log_info("jeita_hot vote value: %d\n", jeita_hot_result);
 		switch (info->proc_data.real_type) {
 		case XM_CHARGER_TYPE_HVDCP3_B:
 		case XM_CHARGER_TYPE_HVDCP3P5:
 		case XM_CHARGER_TYPE_PD_VERIFY:
 		case XM_CHARGER_TYPE_PPS:
-			if (jeita_hot_result)
+			if (strategy_buckchg_quick_allowed(info))
 				mca_strategy_func_process(
 					STRATEGY_FUNC_TYPE_QUICK_CHARGE,
 					MCA_EVENT_CHARGE_ACTION, 0);
@@ -3687,11 +3696,53 @@ static void strategy_buckchg_quiesce(struct strategy_buckchg_dev *info)
 		info->owns_controls = false;
 }
 
+/* Myron OS4.0.6: the proxy can be bound before its GLINK and CP
+ * configuration completes. Match the first-probe window of the 6.12
+ * driver and do not hold up subsequent deferred probes.
+ */
+static int strategy_buckchg_wait_for_pmic(void)
+{
+	static atomic_t waited = ATOMIC_INIT(0);
+	int i;
+
+	if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) == 1)
+		return 0;
+	if (atomic_xchg(&waited, 1))
+		return -EPROBE_DEFER;
+	for (i = 0; i < 16; i++) {
+		msleep(20);
+		if (platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) == 1)
+			return 0;
+	}
+	return -EPROBE_DEFER;
+}
+
+static int strategy_buckchg_init_auth_limits(struct strategy_buckchg_dev *info)
+{
+	int ret;
+
+	/* The input voltage callback also votes on charge current. Install
+	 * the unauthenticated pack limit before it can run an election.
+	 */
+	ret = mca_vote(info->charge_limit_voter, "batt_auth", true,
+		       info->chg_batt_auth_failed);
+	if (!ret)
+		ret = mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
+	if (ret == -ENOTCONN || ret == -ETIMEDOUT || ret == -EAGAIN ||
+	    platform_class_buckchg_ops_is_init_ok(MAIN_BUCK_CHARGER) != 1)
+		return -EPROBE_DEFER;
+	return ret;
+}
+
 static int strategy_buckchg_class_probe(struct platform_device *pdev)
 {
 	struct strategy_buckchg_dev *info;
 	int online = 0;
 	int ret;
+
+	ret = strategy_buckchg_wait_for_pmic();
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "waiting for Myron sub-PMIC\n");
 
 	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
 	if (!info)
@@ -3718,16 +3769,18 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 	INIT_DELAYED_WORK(&info->soc_limit_stepper_work,
 			  strategy_buckchg_soc_limit_stepper_workfunc);
 	strategy_buckchg_parse_dt(info);
+	info->proc_data.voltage = STATEGY_CHARGE_VBUS_5V;
 	ret = strategy_buckchg_init_voter(info);
 	if (ret) {
 		mca_log_err("init voter err\n");
 		goto fail;
 	}
 
-	mca_vote(info->input_voltage_voter, "batt_auth", true, 0);
-	mca_vote(info->charge_limit_voter, "batt_auth", true,
-		 info->chg_batt_auth_failed);
-	info->proc_data.voltage = STATEGY_CHARGE_VBUS_5V;
+	ret = strategy_buckchg_init_auth_limits(info);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "initial battery authentication limits\n");
+		goto fail;
+	}
 	info->hvdcp_allow_flag = 0;
 	info->vbat_ov_count = 0;
 	/* Do not assume a present battery until both BTBs have been sampled. */
@@ -3768,12 +3821,13 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 		goto fail;
 	info->panel_registered = true;
 
+	WRITE_ONCE(info->strategy_init_done, 1);
 	/* Registration may follow the one-shot initial BTB/auth notifications. */
 	mca_strategy_func_process(STRATEGY_FUNC_TYPE_BMD, MCA_EVENT_BMD_RESAMPLE, 0);
 	mca_event_block_notify(MCA_EVENT_TYPE_HW_INFO, MCA_EVENT_BATT_AUTH_RECHECK, NULL);
 
 	ret = platform_class_buckchg_ops_get_online(MAIN_BUCK_CHARGER, &online);
-	if (!ret && online) {
+	if (!ret && online == 1) {
 		mca_log_info("avoid missing first usb connect event\n");
 		mca_event_block_notify(MCA_EVENT_TYPE_CHARGER_CONNECT,
 				       MCA_EVENT_USB_CONNECT, NULL);
@@ -3781,7 +3835,6 @@ static int strategy_buckchg_class_probe(struct platform_device *pdev)
 
 	mca_log_err("androidboot.mode=%d\n", mca_log_get_charge_boot_mode());
 
-	info->strategy_init_done = 1;
 	mca_log_err("probe success\n");
 	return 0;
 
@@ -3831,3 +3884,4 @@ module_exit(strategy_buckchg_class_exit);
 MODULE_DESCRIPTION("strategy buckchg class");
 MODULE_AUTHOR("liyuze1@xiaomi.com");
 MODULE_LICENSE("GPL v2");
+MODULE_SOFTDEP("pre: mca_qcom_subpmic_proxy");
