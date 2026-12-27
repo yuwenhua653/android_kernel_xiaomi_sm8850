@@ -402,7 +402,26 @@ static void __maybe_unused mca_buckchg_flip_jeita_update(struct mca_buckchg_jeit
 		mca_vote(info->flip_fcc_voter, "jeita", true, chg_curr);
 	}
 }
-static int mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
+
+/* Called from the monitor or after draining it, never from an event/voter
+ * callback. Revoke permission before taking the master's command lock.
+ * A missing provider (-1 from the CP class) is normal during late probe.
+ * Don't set STOP_PENDING for an unbound pump or clear a previous failure.
+ * A registered chip with chip_ok cleared still needs a disable.
+ */
+static int mca_buckchg_jeita_inhibit(void)
+{
+	bool present = false;
+
+	mca_strategy_jeita_publish(false, 0);
+	if (platform_class_cp_get_present(CP_ROLE_MASTER, &present) == -1 &&
+	    !(platform_class_cp_stop_state() & MCA_CP_STOP_PENDING))
+		return 0;
+	return platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
+}
+
+static int mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info,
+				   int *cp_ret)
 {
 	int temp = 0;
 	int i, ret;
@@ -414,7 +433,7 @@ static int mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 	int vbat = 0;
 	static int last_fastcharge_mode;
 	static int last_chg_curr;
-	bool hot_blocked;
+	bool hot_blocked, allow;
 	int vbat_index = -1;
 
 	if (!info->jeita_para.jeita_data || !info->voter_ok) {
@@ -577,6 +596,23 @@ static int mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 	if (vterm <= 0 || chg_curr < 0)
 		return -EINVAL;
 
+	/* A successful chg_enable election only controls the buck. Stop the
+	 * parallel pump independently, even on the first blocked sample.
+	 * Finish a previous stop before accepting a new permissive sample.
+	 */
+	allow = chg_curr > 0 && !hot_blocked;
+	/* Retain the hot hysteresis even if the stop or a vote fails. */
+	info->jeita_hot_blocked = hot_blocked;
+	if (!allow || (platform_class_cp_stop_state() & MCA_CP_STOP_PENDING)) {
+		*cp_ret = mca_buckchg_jeita_inhibit();
+		if (*cp_ret)
+			return *cp_ret;
+		/* Keep the AND voter closed across a hot -> zero transition. */
+		ret = mca_vote(info->en_voter, "jeita-measurement", true, 0);
+		if (ret)
+			return ret;
+	}
+
 	/* Commit current and voltage policy BEFORE a vote can enable power. */
 	if (fastcharge_mode != last_fastcharge_mode)
 		data_change = 1;
@@ -602,21 +638,23 @@ static int mca_buckchg_jeita_update(struct mca_buckchg_jeita_dev *info)
 			info->proc_data.cur_jeita_index = i;
 	}
 	last_fastcharge_mode = fastcharge_mode;
-	info->jeita_hot_blocked = hot_blocked;
 	if (!READ_ONCE(info->online) || READ_ONCE(info->stopping) ||
 	    !mca_adsp_glink_is_up())
 		return -ENOTCONN;
-	mca_strategy_jeita_publish(chg_curr > 0 && !hot_blocked,
-		jiffies + msecs_to_jiffies(MCA_BUCKCHG_JEITA_UPDATE_FAST_INTERVAL));
+	if (allow)
+		mca_strategy_jeita_publish(true, jiffies +
+			msecs_to_jiffies(MCA_BUCKCHG_JEITA_UPDATE_FAST_INTERVAL));
 	ret = mca_vote(info->en_voter, "jeita-hot", true, !hot_blocked);
 	if (ret)
 		return ret;
 	ret = mca_vote(info->en_voter, "jeita", true, chg_curr > 0);
 	if (ret)
 		return ret;
-	ret = mca_vote(info->en_voter, "jeita-measurement", true, 1);
-	if (ret)
-		return ret;
+	if (allow) {
+		ret = mca_vote(info->en_voter, "jeita-measurement", true, 1);
+		if (ret)
+			return ret;
+	}
 
 	if (!fastcharge_mode && info->base_flip_same) {
 		info->cold_zone =
@@ -685,33 +723,35 @@ static void mca_buckchg_jeita_monitor_work(struct work_struct *work)
 	struct mca_buckchg_jeita_dev *info = container_of(
 		work, struct mca_buckchg_jeita_dev, monitor_work.work);
 	int interval = MCA_BUCKCHG_JEITA_UPDATE_NORMAL_INTERVAL;
-	int ret;
+	int ret, cp_ret = 0;
 
 	if (READ_ONCE(info->stopping))
 		return;
 	if (!info->voter_ok)
 		mca_buckchg_jeita_init_voter(info);
-	if (!info->voter_ok) {
-		mca_strategy_jeita_publish(false, 0);
+	if (!info->voter_ok || !READ_ONCE(info->online)) {
+		cp_ret = mca_buckchg_jeita_inhibit();
+		if (!info->voter_ok ||
+		    mca_vote(info->en_voter, "jeita-measurement", true, 0))
+			platform_class_buckchg_ops_set_chg(MAIN_BUCK_CHARGER, false);
+		if (info->voter_ok && !cp_ret)
+			return;
 		interval = MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL;
 		goto out;
-	}
-	if (!READ_ONCE(info->online)) {
-		mca_strategy_jeita_publish(false, 0);
-		mca_vote(info->en_voter, "jeita-measurement", true, 0);
-		return;
 	}
 
 	/* Myron is a single-pack board. A multi-pack policy is not yet
 	 * qualified to publish native charge readiness. */
 	ret = info->support_base_flip ? -EOPNOTSUPP :
-		mca_buckchg_jeita_update(info);
+		mca_buckchg_jeita_update(info, &cp_ret);
 	if (ret) {
-		mca_strategy_jeita_publish(false, 0);
+		if (!cp_ret)
+			cp_ret = mca_buckchg_jeita_inhibit();
+		if (cp_ret)
+			interval = MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL;
 		info->proc_data.cur_jeita_index = -1;
 		info->baacfg_update = true;
 		mca_vote(info->en_voter, "jeita-measurement", true, 0);
-		platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
 		platform_class_buckchg_ops_set_chg(MAIN_BUCK_CHARGER, false);
 	}
 out:
@@ -1326,8 +1366,6 @@ static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 		mca_strategy_ops_unregister(STRATEGY_FUNC_TYPE_JEITA, info);
 		return ret;
 	}
-	mca_buckchg_jeita_init_voter(info);
-
 	(void)mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_BUCK_CHARGE,
 					   STRATEGY_STATUS_TYPE_ONLINE,
 					   &online);
@@ -1335,17 +1373,10 @@ static int mca_buckchg_jeita_probe(struct platform_device *pdev)
 					   STRATEGY_STATUS_TYPE_ONLINE,
 					   &wireless_online);
 
-	if (online || wireless_online) {
+	if (online || wireless_online)
 		info->online = 1;
-		schedule_delayed_work(&info->monitor_work, 0);
-		return 0;
-	}
-
-	if (!info->voter_ok)
-		schedule_delayed_work(
-			&info->monitor_work,
-			msecs_to_jiffies(
-				MCA_BUCKCHG_JEITA_INIT_VOTER_INTERVAL));
+	/* The monitor owns voter setup and the initial off-state check. */
+	schedule_delayed_work(&info->monitor_work, 0);
 	mca_log_err("probe ok\n");
 	return 0;
 }
@@ -1356,9 +1387,9 @@ static void mca_buckchg_jeita_stop(struct mca_buckchg_jeita_dev *info)
 	WRITE_ONCE(info->online, 0);
 	mca_strategy_jeita_publish(false, 0);
 	cancel_delayed_work_sync(&info->monitor_work);
+	mca_buckchg_jeita_inhibit();
 	if (info->voter_ok)
 		mca_vote(info->en_voter, "jeita-measurement", true, 0);
-	platform_class_cp_set_charging_enable(CP_ROLE_MASTER, false);
 	platform_class_buckchg_ops_set_chg(MAIN_BUCK_CHARGER, false);
 }
 

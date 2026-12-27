@@ -1361,14 +1361,87 @@ static int mca_quick_charger_set_flip_cur(struct mca_quick_charge_info *info)
 	return 0;
 }
 
+/* Direct cell temperature is independent of the last aggregate sample.
+ * Both must be valid. A warm cell must never inherit the cached cooler
+ * current limit while the regular gauge poll is delayed. Compare in
+ * tenths of a degree so -0.1 C cannot round into the zero-degree band.
+ */
+static bool mca_quick_charge_sample_ready(void)
+{
+	int ready = 0;
+
+	return mca_strategy_jeita_ready() &&
+		!mca_strategy_func_get_status(STRATEGY_FUNC_TYPE_FG,
+			STRATEGY_STATUS_TYPE_FG_SAMPLE_READY, &ready) &&
+		ready == 1;
+}
+
+static int mca_quick_charge_cell_zone(struct mca_quick_charge_info *info,
+				      int *degrees)
+{
+	const struct mca_quick_charge_batt_para_info *table =
+		&info->batt_para[FG_IC_MASTER];
+	int live, cached, i, ret;
+
+	if (!table->temp_info || !mca_quick_charge_sample_ready())
+		return -EAGAIN;
+	ret = strategy_class_fg_ops_get_temperature(&cached);
+	if (ret)
+		return -EIO;
+	ret = platform_fg_ops_get_temp(FG_IC_MASTER, &live);
+	if (ret)
+		return -EIO;
+	if (!mca_quick_charge_sample_ready())
+		return -EAGAIN;
+
+	for (i = 0; i < table->temp_para_size; i++) {
+		const struct mca_quick_charge_temp_para *band =
+			&table->temp_info[i].temp_para;
+		s64 low = (s64)band->temp_low * 10;
+		s64 high = (s64)band->temp_high * 10;
+
+		if (live < low || live >= high)
+			continue;
+		/* Preserve the stop-band hysteresis path. In an allowed
+		 * zone wait for agreement before using its voltage table.
+		 */
+		if (band->max_current > 0 && (cached < low || cached >= high))
+			return -EAGAIN;
+		*degrees = live / 10;
+		return i;
+	}
+	return -ERANGE;
+}
+
+static bool mca_quick_charge_pack_ready(struct mca_quick_charge_info *info);
+
+/* Voltage negotiation can sleep for seconds. Recheck the selected zone
+ * immediately before each enable, including retries and mode switches.
+ * A stop is always passed through to the CP provider unconditionally.
+ */
+static int mca_quick_charge_enable_cp(struct mca_quick_charge_info *info, int cp)
+{
+	int temp, zone;
+
+	if (!mca_quick_charge_pack_ready(info))
+		return -EAGAIN;
+	zone = mca_quick_charge_cell_zone(info, &temp);
+	if (zone < 0)
+		return zone;
+	if (zone != info->proc_data.temp_para_index[FG_IC_MASTER] ||
+	    info->batt_para[FG_IC_MASTER].temp_info[zone].temp_para.max_current <= 0)
+		return -EAGAIN;
+	return platform_class_cp_set_charging_enable(cp, true);
+}
+
 static int mca_quick_charge_can_tbat_do_charge(
 	unsigned int role, struct mca_quick_charge_info *info, bool init)
 {
 	struct mca_quick_charge_batt_para_info *batt_para =
-		&info->batt_para[role];
+		&info->batt_para[FG_IC_MASTER];
 	struct mca_quick_charge_temp_para *temp_para;
 	int temp = 0;
-	int ret, i, flag = 0;
+	int ret, i;
 	const struct mca_hwid *hwid = mca_get_hwid_info();
 
 	if (init && info->proc_data.adp_type == XM_CHARGER_TYPE_PPS) {
@@ -1376,30 +1449,15 @@ static int mca_quick_charge_can_tbat_do_charge(
 		mca_log_info("PD VERIFY SUCCESS\n");
 	}
 
-	ret = strategy_class_fg_ops_get_temperature(&temp);
-	if (ret) {
-		mca_log_err("get %d batt temp fail\n", role);
-		return ret;
-	}
-	temp /= 10;
-	mca_log_info("temp=%d\n", temp);
-	for (i = 0; i < batt_para->temp_para_size; i++) {
-		temp_para = &batt_para->temp_info[i].temp_para;
-		if (temp >= temp_para->temp_low &&
-		    temp < temp_para->temp_high) {
-			flag = 1;
-			break;
-		}
-	}
-
-	if (!flag) {
-		mca_log_err("%d can not find temp_para\n", role);
-		return -1;
-	}
-
+	if (role != FG_IC_MASTER)
+		return -EOPNOTSUPP;
+	i = mca_quick_charge_cell_zone(info, &temp);
+	if (i < 0)
+		return i;
+	temp_para = &batt_para->temp_info[i].temp_para;
 	mca_log_info("temp_para_index new %d, old %d\n", i,
 		     info->proc_data.temp_para_index[role]);
-	if (!temp_para->max_current) {
+	if (temp_para->max_current <= 0) {
 		mca_log_info("%d temp is out of range\n", temp);
 		mca_log_info(
 			"max_current is 0, should set fast charge to false\n");
@@ -1704,8 +1762,7 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 		return -1;
 
 	/*step 2. enable cp*/
-	ret = platform_class_cp_set_charging_enable(info->proc_data.cur_work_cp,
-						    true);
+	ret = mca_quick_charge_enable_cp(info, info->proc_data.cur_work_cp);
 	if (ret)
 		return ret;
 	if (mca_quick_charge_msleep(300, info))
@@ -1735,8 +1792,7 @@ static int mca_quick_charge_open_path(struct mca_quick_charge_info *info)
 				cur_adapt_volt > info->proc_data.cur_adp_volt ?
 					cur_adapt_volt :
 					info->proc_data.cur_adp_volt;
-			ret = platform_class_cp_set_charging_enable(
-				info->proc_data.cur_work_cp, true);
+			ret = mca_quick_charge_enable_cp(info, info->proc_data.cur_work_cp);
 			if (ret)
 				return ret;
 			if (mca_quick_charge_msleep(300, info))
@@ -1841,7 +1897,7 @@ static int mca_qc_retry_to_enable_cp(struct mca_quick_charge_info *info)
 	int i = 0;
 	int ret;
 
-	ret = platform_class_cp_set_charging_enable(CP_ROLE_MASTER, true);
+	ret = mca_quick_charge_enable_cp(info, CP_ROLE_MASTER);
 	if (ret)
 		return ret;
 	if (mca_quick_charge_msleep(200, info))
@@ -1940,8 +1996,7 @@ static int mca_qc_quick_charge_open_path(struct mca_quick_charge_info *info)
 			mca_quick_charge_req_adp_volt_and_cur(info);
 			break;
 		case XM_VBUS_TUNE_OK:
-			ret = platform_class_cp_set_charging_enable(
-				CP_ROLE_MASTER, true);
+			ret = mca_quick_charge_enable_cp(info, CP_ROLE_MASTER);
 			if (ret) {
 				mca_log_err(
 					"open path enable cp charging fail\n");
@@ -2153,6 +2208,9 @@ static void mca_quick_charge_start_charging(struct mca_quick_charge_info *info)
 {
 	int ret;
 
+	if (!mca_quick_charge_sample_ready())
+		return;
+
 	ret = mca_quick_charge_judge_soc(info);
 	if (ret) {
 		mca_log_info("soc too high\n");
@@ -2307,6 +2365,9 @@ mca_quick_charge_pre_charge_check(struct mca_quick_charge_info *info)
 		return;
 
 	/* if battery soc is high, do not do pre charge check */
+	if (!mca_quick_charge_sample_ready())
+		return;
+
 	ret = mca_quick_charge_judge_soc(info);
 	if (ret)
 		return;
@@ -3373,7 +3434,7 @@ static void mca_quick_charge_try2_multi_path(struct mca_quick_charge_info *info)
 		mca_log_err("open path set cp mode fail\n");
 		return;
 	}
-	ret = platform_class_cp_set_charging_enable(cp_role, true);
+	ret = mca_quick_charge_enable_cp(info, cp_role);
 	if (ret) {
 		platform_class_cp_enable_adc(cp_role, false);
 		return;
@@ -3621,7 +3682,7 @@ static void mca_quick_charge_monitor_work(struct work_struct *work)
 	if (READ_ONCE(info->stopping))
 		return;
 
-	if (!mca_quick_charge_pack_ready(info)) {
+	if (!mca_quick_charge_sample_ready() || !mca_quick_charge_pack_ready(info)) {
 		mca_log_info("battery state not confirmed, exit quick charging\n");
 		goto out;
 	}

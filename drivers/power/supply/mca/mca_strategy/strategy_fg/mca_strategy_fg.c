@@ -22,6 +22,7 @@
 #include <linux/string.h>
 #include <linux/delay.h>
 #include <linux/sched.h>
+#include <linux/spinlock.h>
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/init.h>
@@ -110,6 +111,109 @@
 #define DEFAULT_DESIGN_CAPACITY 5000
 #define FG_FORCE_REPORT_FULL_TIMES 2
 #define STRATEGY_FG_ABNORMAL_DFX_DELAY 17500
+
+/*
+ * Gauge presence and battery authentication have other consumers (including
+ * BTB detection). Neither proves the most recent full measurement succeeded.
+ * Keep fast-charge eligibility separate, local to the registered instance.
+ */
+struct strategy_fg_device {
+	spinlock_t sample_lock;
+	unsigned long sample_epoch;
+	ktime_t sample_start;
+	bool sample_valid;
+	bool paused;
+	struct strategy_fg fg;
+};
+
+enum strategy_fg_sample_event {
+	FG_SAMPLE_INVALIDATE,
+	FG_SAMPLE_PAUSE,
+	FG_SAMPLE_RESUME,
+};
+
+/* No gauge transaction, notification or work cancellation under sample_lock. */
+static void strategy_fg_sample_reset(struct strategy_fg *fg,
+				     enum strategy_fg_sample_event event)
+{
+	struct strategy_fg_device *dev = container_of(fg, struct strategy_fg_device, fg);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->sample_lock, flags);
+	dev->sample_epoch++;
+	dev->sample_valid = false;
+	if (event != FG_SAMPLE_INVALIDATE)
+		dev->paused = event == FG_SAMPLE_PAUSE;
+	spin_unlock_irqrestore(&dev->sample_lock, flags);
+}
+
+static bool strategy_fg_sample_begin(struct strategy_fg *fg, unsigned long *epoch)
+{
+	struct strategy_fg_device *dev = container_of(fg, struct strategy_fg_device, fg);
+	unsigned long flags;
+	bool active;
+
+	spin_lock_irqsave(&dev->sample_lock, flags);
+	*epoch = dev->sample_epoch;
+	active = !dev->paused;
+	spin_unlock_irqrestore(&dev->sample_lock, flags);
+	return active;
+}
+
+static void strategy_fg_sample_commit(struct strategy_fg *fg, unsigned long epoch,
+				      ktime_t start)
+{
+	struct strategy_fg_device *dev = container_of(fg, struct strategy_fg_device, fg);
+	unsigned long flags;
+
+	spin_lock_irqsave(&dev->sample_lock, flags);
+	/* A read spanning unplug, suspend or an error belongs to the old session. */
+	if (!dev->paused && dev->sample_epoch == epoch) {
+		dev->sample_start = start;
+		dev->sample_valid = true;
+	}
+	spin_unlock_irqrestore(&dev->sample_lock, flags);
+}
+
+static unsigned int strategy_fg_poll_delay(struct strategy_fg *fg)
+{
+	unsigned int delay = READ_ONCE(fg->update_interval);
+
+	/* During handover the PMIC may temporarily report NOT_CHARGING.
+	 * Keep the existing UI/cache mode, but don't wait a screen-off
+	 * interval for the next sample while an adapter is connected.
+	 */
+	if (READ_ONCE(fg->power_present)) {
+		unsigned int limit = READ_ONCE(fg->fast_charge) ?
+			STRATEGY_FG_WORK_INTERVAL_FAST : STRATEGY_FG_WORK_INTERVAL_NORMAL;
+
+		delay = min(delay, limit);
+	}
+	return delay;
+}
+
+static bool strategy_fg_sample_ready(struct strategy_fg *fg)
+{
+	struct strategy_fg_device *dev = container_of(fg, struct strategy_fg_device, fg);
+	unsigned long flags;
+	s64 age;
+	int interval;
+	bool ready;
+
+	/* Allow one fast tick for I2C and scheduling, never an idle poll period.
+	 * Count suspend time and the duration of the aggregate read itself.
+	 */
+	spin_lock_irqsave(&dev->sample_lock, flags);
+	interval = strategy_fg_poll_delay(fg) <= STRATEGY_FG_WORK_INTERVAL_FAST ?
+		STRATEGY_FG_WORK_INTERVAL_FAST : STRATEGY_FG_WORK_INTERVAL_NORMAL;
+	age = ktime_ms_delta(ktime_get_boottime(), dev->sample_start);
+	if (age < 0 || age >= interval + STRATEGY_FG_WORK_INTERVAL_FAST)
+		dev->sample_valid = false;
+	ready = dev->sample_valid && !dev->paused && READ_ONCE(fg->fg_init_flag) &&
+		!READ_ONCE(fg->fg_error);
+	spin_unlock_irqrestore(&dev->sample_lock, flags);
+	return ready;
+}
 
 void onewire_check_auth_pass(bool *auth_pass)
 {
@@ -1007,14 +1111,18 @@ static int strategy_fg_get_parallel_error_state(struct strategy_fg *fg)
 
 static int strategy_fg_get_error_state(struct strategy_fg *fg)
 {
+	bool fault = true;
+	int ret;
+
 	switch (fg->cfg.fg_type) {
 	case MCA_FG_TYPE_SINGLE:
 	case MCA_FG_TYPE_SINGLE_SERIES:
-		platform_fg_ops_get_error_state(FG_IC_MASTER, &fg->fg_error);
-		break;
+		ret = platform_fg_ops_get_error_state(FG_IC_MASTER, &fault);
+		if (!ret)
+			WRITE_ONCE(fg->fg_error, fault);
+		return ret;
 	case MCA_FG_TYPE_PARALLEL:
-		strategy_fg_get_parallel_error_state(fg);
-		break;
+		return strategy_fg_get_parallel_error_state(fg);
 	case MCA_FG_TYPE_SERIES:
 		break;
 	default:
@@ -2371,10 +2479,19 @@ static int mca_strategy_check_lossless_recharge(struct strategy_fg *fg)
 static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 {
 	static int exit_lowpower_pending;
+	unsigned long epoch;
+	ktime_t start;
 	int ret;
 
-	strategy_fg_get_error_state(fg);
+	if (!strategy_fg_sample_begin(fg, &epoch))
+		return -EAGAIN;
+	ret = strategy_fg_get_error_state(fg);
+	if (ret) {
+		strategy_fg_sample_reset(fg, FG_SAMPLE_INVALIDATE);
+		return ret;
+	}
 	if (fg->fg_error) {
+		strategy_fg_sample_reset(fg, FG_SAMPLE_INVALIDATE);
 		if (fg->cfg.support_base_flip &&
 		    fg->dual_error[FG_IC_MASTER] &&
 		    !fg->dual_error[FG_IC_SLAVE])
@@ -2397,9 +2514,12 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 		exit_lowpower_pending = 0;
 	}
 
+	start = ktime_get_boottime();
 	ret = strategy_fg_get_batt_info(fg);
-	if (ret)
-		return ret;
+	if (ret || fg->batt_info.fcc < 1000) {
+		strategy_fg_sample_reset(fg, FG_SAMPLE_INVALIDATE);
+		return ret ? ret : -ERANGE;
+	}
 
 	if (fg->cyclecount_hundred != fg->batt_cyclecount / 100 &&
 	    fg->batt_cyclecount % 100 == 0) {
@@ -2435,6 +2555,10 @@ static int mca_strategy_update_fg_info(struct strategy_fg *fg)
 	}
 	ret |= strategy_fg_get_dod_count(fg, &fg->dod_count);
 	fg->fast_charge = strategy_fg_get_fast_charge(fg);
+	if (ret)
+		strategy_fg_sample_reset(fg, FG_SAMPLE_INVALIDATE);
+	else
+		strategy_fg_sample_commit(fg, epoch, start);
 
 	return ret;
 }
@@ -2726,6 +2850,8 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 		strategy_fg_init_voter(fg);
 
 	ret = fg_update_status(fg, prohibit_jump);
+	if (ret)
+		goto reschedule;
 	strategy_fg_update_qbg_chg_data(fg);
 	mca_strategy_check_termination(fg);
 	if (fg->cfg.base_flip_same) {
@@ -2745,9 +2871,10 @@ static void strategy_fg_monitor_workfunc(struct work_struct *work)
 		mca_strategy_check_lossless_recharge(fg);
 	fg_check_batt_auth(fg);
 
+reschedule:
 	strategy_fg_adjust_interval(fg);
 	mca_queue_delayed_work(&fg->monitor_work,
-			       msecs_to_jiffies(fg->update_interval));
+			       msecs_to_jiffies(strategy_fg_poll_delay(fg)));
 }
 
 static void strategy_fg_dtpt_monitor_work(struct work_struct *work)
@@ -3834,6 +3961,9 @@ static int strategy_fg_get_status(int status, void *value, void *data)
 		return 0;
 	case STRATEGY_STATUS_TYPE_FG_BATT_MATCH:
 		return strategy_fg_confirmed_auth(fg, value);
+	case STRATEGY_STATUS_TYPE_FG_SAMPLE_READY:
+		*(int *)value = strategy_fg_sample_ready(fg);
+		return 0;
 	default:
 		return -1;
 	}
@@ -4036,6 +4166,8 @@ static int strategy_fg_process_event(int event, int value, void *data)
 	switch (event) {
 	case MCA_EVENT_USB_CONNECT:
 	case MCA_EVENT_WIRELESS_CONNECT:
+		if (!info->power_present)
+			strategy_fg_sample_reset(info, FG_SAMPLE_INVALIDATE);
 		info->power_present = true;
 		info->plugin_time = ktime_get_boottime_seconds();
 		info->online_time = info->plugin_time;
@@ -4067,6 +4199,7 @@ static int strategy_fg_process_event(int event, int value, void *data)
 		break;
 	case MCA_EVENT_USB_DISCONNECT:
 	case MCA_EVENT_WIRELESS_DISCONNECT:
+		strategy_fg_sample_reset(info, FG_SAMPLE_INVALIDATE);
 		if (!info->eu_policy_valid) {
 			/* Unplug ends this charging session, independent of region. */
 			mca_vote(info->en_voter, "term_recharge", false, 0);
@@ -4142,8 +4275,12 @@ static int strategy_fg_process_event(int event, int value, void *data)
 		info->real_type = value;
 		break;
 	case MCA_EVENT_BQ_FG_ERROR:
-		info->fg_error = 1;
-		fg_update_status(info, true);
+		/* The monitor is the only writer of complete samples. Do not
+		 * start a second synchronous gauge read from an event callback.
+		 */
+		strategy_fg_sample_reset(info, FG_SAMPLE_INVALIDATE);
+		WRITE_ONCE(info->fg_error, true);
+		mca_mod_delayed_work(&info->monitor_work, 0);
 		break;
 	default:
 		break;
@@ -4276,16 +4413,19 @@ static int strategy_fg_read_eu_policy(struct strategy_fg *fg)
 
 static int strategy_fg_probe(struct platform_device *pdev)
 {
+	struct strategy_fg_device *dev;
 	struct strategy_fg *fg;
 	int ret = 0;
 	static int probe_cnt;
 
 	mca_log_info("%s probe_begin, probe_cnt = %d\n", __func__, ++probe_cnt);
-	fg = devm_kzalloc(&pdev->dev, sizeof(*fg), GFP_KERNEL);
-	if (!fg) {
+	dev = devm_kzalloc(&pdev->dev, sizeof(*dev), GFP_KERNEL);
+	if (!dev) {
 		mca_log_err("out of memory\n");
 		return -ENOMEM;
 	}
+	spin_lock_init(&dev->sample_lock);
+	fg = &dev->fg;
 	mutex_init(&fg->auth_lock);
 	fg->dev = &pdev->dev;
 	platform_set_drvdata(pdev, fg);
@@ -4351,6 +4491,7 @@ static int strategy_fg_probe(struct platform_device *pdev)
 
 static void strategy_fg_remove(struct platform_device *pdev)
 {
+	strategy_fg_sample_reset(platform_get_drvdata(pdev), FG_SAMPLE_PAUSE);
 	strategy_fg_auth_remove_group(&pdev->dev);
 }
 
@@ -4363,6 +4504,7 @@ static int strategy_fg_suspend(struct platform_device *pdev, pm_message_t state)
 	if (!fg)
 		return -1;
 
+	strategy_fg_sample_reset(fg, FG_SAMPLE_PAUSE);
 	if (ktime_ms_delta(time_now, fg->suspend_time) >
 	    STRATEGY_FG_RESUME_UPDATE_TIME_MS)
 		fg->suspend_time = time_now;
@@ -4381,6 +4523,7 @@ static int strategy_fg_resume(struct platform_device *pdev)
 	if (!fg)
 		return -1;
 
+	strategy_fg_sample_reset(fg, FG_SAMPLE_RESUME);
 	if (ktime_ms_delta(ktime_get_boottime(), fg->suspend_time) >
 	    STRATEGY_FG_RESUME_UPDATE_TIME_MS) {
 		interval = 0;
@@ -4389,7 +4532,8 @@ static int strategy_fg_resume(struct platform_device *pdev)
 		fg->resume_update_soc = false;
 	}
 
-	mca_queue_delayed_work(&fg->monitor_work, msecs_to_jiffies(interval));
+	mca_mod_delayed_work(&fg->monitor_work,
+		msecs_to_jiffies(fg->power_present ? 0 : interval));
 	return 0;
 }
 
@@ -4398,6 +4542,7 @@ static void strategy_fg_shutdown(struct platform_device *pdev)
 	struct strategy_fg *fg =
 		(struct strategy_fg *)platform_get_drvdata(pdev);
 
+	strategy_fg_sample_reset(fg, FG_SAMPLE_PAUSE);
 	mca_log_err(
 		"battery shutdown, soc: %d, rsoc: %d, vbat: %d, vbat_mean: %d, empty: %d\n",
 		fg->batt_ui_soc, fg->batt_rsoc, fg->batt_voltage,
