@@ -1019,6 +1019,74 @@ static int sc8581_get_int_stat(struct sc8581_device *bq, int channel,
 	}
 	return ret;
 }
+
+/* A timeout does not tell us whether the write reached the chip. Stop
+ * both controls independently, then verify the controls and switching.
+ * Called under control_lock or with exclusive probe/teardown ownership.
+ */
+static int sc8581_stop_converter(struct sc8581_device *bq)
+{
+	int attempt, ret = -EIO, qb;
+	bool switching;
+	u8 ctrl;
+
+	for (attempt = 0; attempt < 3; attempt++) {
+		if (attempt)
+			usleep_range(5000, 7000);
+		ret = sc8581_enable_charge(bq, false);
+		qb = sc8581_enable_qb(bq, false);
+		if (ret || qb) {
+			ret = ret ?: qb;
+			continue;
+		}
+		ret = cp_read_byte(bq->client, SC8581_REG_0B, &ctrl);
+		if (ret)
+			continue;
+		ret = sc8581_get_int_stat(bq, CP_SWITCHING_STAT, &switching);
+		if (ret)
+			continue;
+		if (!(ctrl & (SC8581_CHG_EN_MASK | SC8581_QB_EN_MASK)) && !switching)
+			return 0;
+		ret = -EBUSY;
+	}
+	return ret;
+}
+
+static void sc8581_reject_mode(struct sc8581_device *bq)
+{
+	int ret;
+
+	bq->work_mode = -1;
+	bq->operation_mode = -1;
+	ret = sc8581_stop_converter(bq);
+	if (ret)
+		mca_log_err("%s converter stop unconfirmed: %d\n", bq->log_tag, ret);
+}
+
+/* Some callers request QB and charging even after a failed mode change.
+ * A partial protection table must not inherit a previous successful mode.
+ * Require a confirmed stop before retrying and verify the normalized mode.
+ */
+static int sc8581_program_mode(struct sc8581_device *bq, int requested)
+{
+	int ret, actual;
+
+	if (bq->work_mode < 0) {
+		ret = sc8581_stop_converter(bq);
+		if (ret)
+			return ret;
+	}
+	ret = sc8581_set_operation_mode(bq, requested);
+	if (!ret) {
+		ret = sc8581_get_operation_mode(bq, &actual);
+		if (!ret && actual != bq->operation_mode)
+			ret = -EIO;
+	}
+	if (ret)
+		sc8581_reject_mode(bq);
+	return ret;
+}
+
 /* SC8581_ACDRV_MANUAL_EN */
 static int sc8581_enable_acdrv_manual(struct sc8581_device *bq, bool enable)
 {
@@ -1068,13 +1136,16 @@ static int sc8581_enable_ovpgate(struct sc8581_device *bq, bool enable)
 		if (ret)
 			goto retry;
 		if (!!(value & SC8581_OVPGATE_EN_MASK) == enable) {
-			bq->ovpgate_en = enable;
+			WRITE_ONCE(bq->ovpgate_en, enable);
 			return 0;
 		}
 		ret = -EIO;
 retry:
 		msleep(10);
 	}
+	/* Never preserve an enable request after an uncertain gate write. */
+	WRITE_ONCE(bq->ovpgate_en, false);
+	sc8581_reject_mode(bq);
 	return ret;
 }
 
@@ -1564,13 +1635,9 @@ static int sc8581_dump_important_regs(struct sc8581_device *bq,
 		}
 	}
 
-	if (!!(data[11] & SC8581_OVPGATE_EN_MASK) != bq->ovpgate_en) {
-		mca_log_info(
-			"set cp ovpgate not effective, repeat set ovpgate\n");
-		ret = sc8581_enable_ovpgate(bq, bq->ovpgate_en);
-		if (ret)
-			return ret;
-	}
+	/* A stale diagnostic sample must never override a protection vote. */
+	if (!!(data[11] & SC8581_OVPGATE_EN_MASK) != READ_ONCE(bq->ovpgate_en))
+		mca_log_info("OVP gate differs from cached request\n");
 
 	base_addr = SC8581_REG_10;
 	ret = cp_read_i2c_block_data(bq->client, base_addr, CP_DUMP_REG_LEN,
@@ -1800,7 +1867,7 @@ static int sc8581_init_device(struct sc8581_device *cp)
 		ret = sc8581_init_int_src(cp);
 		if (ret)
 			continue;
-		ret = sc8581_set_operation_mode(cp, SC8581_FORWARD_2_1_CHARGER_MODE);
+		ret = sc8581_program_mode(cp, SC8581_FORWARD_2_1_CHARGER_MODE);
 		if (ret)
 			continue;
 		if (cp->chip_vendor == SC8581) {
@@ -1928,7 +1995,8 @@ static int sc8581_check_enable(struct sc8581_device *bq, bool charging)
 {
 	if (READ_ONCE(bq->stopping))
 		return -ESHUTDOWN;
-	if (bq->ovp_blockers || platform_class_cp_stop_state())
+	if (!bq->chip_ok || bq->work_mode < 0 || bq->ovp_blockers ||
+	    platform_class_cp_stop_state())
 		return -EAGAIN;
 	return charging ? mca_charge_allow_enable() : mca_charge_allow_power_path();
 }
@@ -1945,6 +2013,8 @@ static int ops_cp_enable_charge(bool enable, void *chg_dev)
 	}
 
 	ret = sc8581_enable_charge(bq, enable);
+	if (ret && enable)
+		sc8581_reject_mode(bq);
 
 	if (ret)
 		mca_log_err("%s failed enable cp charge\n", bq->log_tag);
@@ -1978,6 +2048,8 @@ static int ops_cp_enable_qb(bool enable, void *chg_dev)
 			return ret;
 	}
 	ret = sc8581_enable_qb(bq, enable);
+	if (ret && enable)
+		sc8581_reject_mode(bq);
 
 	if (ret)
 		mca_log_err("%s failed enable cp qb\n", bq->log_tag);
@@ -2003,7 +2075,12 @@ static int ops_cp_set_pmid2outuvp_th(int operation_mode, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
+	guard(mutex)(&bq->control_lock);
+	if (bq->work_mode < 0)
+		return -EAGAIN;
 	ret = sc8581_set_pmid2outuvp_th(bq, operation_mode);
+	if (ret)
+		sc8581_reject_mode(bq);
 
 	if (ret)
 		mca_log_err("%s failed set pmid2outuvp_th\n", bq->log_tag);
@@ -2076,7 +2153,12 @@ static int ops_cp_set_mode(int value, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
-	ret = sc8581_set_operation_mode(bq, value);
+	guard(mutex)(&bq->control_lock);
+	if (READ_ONCE(bq->stopping))
+		return -ESHUTDOWN;
+	if (!bq->chip_ok)
+		return -EAGAIN;
+	ret = sc8581_program_mode(bq, value);
 
 	if (ret)
 		mca_log_err("%s failed set cp charge mode\n", bq->log_tag);
@@ -2089,6 +2171,9 @@ static int ops_cp_get_mode(int *mode, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
+	guard(mutex)(&bq->control_lock);
+	if (!bq->chip_ok || bq->work_mode < 0)
+		return -EAGAIN;
 	ret = sc8581_get_operation_mode(bq, mode);
 	if (ret)
 		mca_log_err("%s failed to get div_mode\n", bq->log_tag);
@@ -2101,10 +2186,23 @@ static int ops_cp_device_init(int value, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
-	ret = sc8581_init_device(bq);
-
+	guard(mutex)(&bq->control_lock);
+	/* Runtime reset reprograms the input gates. Respect independent
+	 * protection votes and never reset an unconfirmed live converter.
+	 */
+	if (READ_ONCE(bq->stopping))
+		return -ESHUTDOWN;
+	if (bq->ovp_blockers || platform_class_cp_stop_state())
+		return -EAGAIN;
+	ret = mca_charge_allow_power_path();
 	if (ret)
-		mca_log_err("%s failed init cp init device\n", bq->log_tag);
+		return ret;
+	ret = sc8581_stop_converter(bq);
+	if (!ret)
+		ret = sc8581_init_device(bq);
+	WRITE_ONCE(bq->chip_ok, !ret);
+	if (ret)
+		sc8581_reject_mode(bq);
 
 	return ret;
 }
@@ -2132,6 +2230,12 @@ static int ops_enable_acdrv_manual(bool enable, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
+	guard(mutex)(&bq->control_lock);
+	if (enable) {
+		ret = sc8581_check_enable(bq, false);
+		if (ret)
+			return ret;
+	}
 	ret = sc8581_enable_acdrv_manual(bq, enable);
 
 	if (ret)
@@ -2220,7 +2324,7 @@ static int ops_cp_get_present(bool *present, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
-	*present = bq->chip_ok;
+	*present = READ_ONCE(bq->chip_ok);
 	return ret;
 }
 
@@ -2270,7 +2374,12 @@ static int ops_cp_enable_busucp(bool en, void *chg_dev)
 	struct sc8581_device *bq = (struct sc8581_device *)chg_dev;
 	int ret = 0;
 
+	guard(mutex)(&bq->control_lock);
+	if (!en && bq->work_mode < 0)
+		return -EAGAIN;
 	ret = sc8581_enable_busucp(bq, en);
+	if (ret)
+		sc8581_reject_mode(bq);
 	if (ret)
 		mca_log_err("%s failed to [%d] busucp ret=%d\n", bq->log_tag,
 			    en, ret);
@@ -2340,50 +2449,36 @@ static int sc8581_get_ovpgate_enable(struct sc8581_device *bq, int *enable)
 static int ops_cp_set_revchg(bool enable, void *data)
 {
 	struct sc8581_device *bq = data;
-	int retry, ret = -EIO;
-	int mode, ovpgate_en;
-	bool charging_en;
+	int ret, gate;
 
 	guard(mutex)(&bq->control_lock);
-	for (retry = 0; retry < 10; retry++) {
-		if (enable) {
-			ret = sc8581_check_enable(bq, false);
-			if (ret)
-				break;
-			ret = sc8581_set_operation_mode(bq,
-				SC8581_REVERSE_1_2_CONVERTER_MODE);
-			if (!ret)
-				ret = sc8581_enable_ovpgate(bq, true);
-			if (!ret)
-				ret = sc8581_get_ovpgate_enable(bq, &ovpgate_en);
-			if (!ret)
-				ret = sc8581_get_operation_mode(bq, &mode);
-			if (!ret && ovpgate_en &&
-			    mode == SC8581_REVERSE_1_2_CONVERTER_MODE)
-				return 0;
-		} else {
-			/* A stop must try both controls and not trust a failed read. */
-			ret = sc8581_enable_charge(bq, false);
-			ret |= sc8581_enable_qb(bq, false);
-			ret |= sc8581_set_operation_mode(bq,
-				SC8581_FORWARD_2_1_CHARGER_MODE);
-			ret |= sc8581_get_operation_mode(bq, &mode);
-			ret |= sc8581_check_charge_enabled(bq, &charging_en);
-			if (!ret && mode == SC8581_FORWARD_2_1_CHARGER_MODE &&
-			    !charging_en)
-				return 0;
+	if (!enable) {
+		ret = sc8581_stop_converter(bq);
+		if (ret) {
+			bq->work_mode = -1;
+			bq->operation_mode = -1;
+			return ret;
 		}
-		ret = -EIO;
-		msleep(20);
+		return sc8581_program_mode(bq, SC8581_FORWARD_2_1_CHARGER_MODE);
 	}
-	if (enable) {
-		/* Incomplete reverse-mode transitions are not a valid enable. */
-		sc8581_enable_charge(bq, false);
-		sc8581_enable_qb(bq, false);
-		sc8581_enable_ovpgate(bq, false);
-		sc8581_set_operation_mode(bq, SC8581_FORWARD_2_1_CHARGER_MODE);
-	}
-	return ret;
+
+	ret = sc8581_check_enable(bq, false);
+	if (ret)
+		return ret;
+	ret = sc8581_program_mode(bq, SC8581_REVERSE_1_2_CONVERTER_MODE);
+	if (!ret)
+		ret = sc8581_check_enable(bq, false);
+	if (!ret)
+		ret = sc8581_enable_ovpgate(bq, true);
+	if (!ret)
+		ret = sc8581_get_ovpgate_enable(bq, &gate);
+	if (!ret && gate)
+		return 0;
+	if (bq->work_mode >= 0)
+		sc8581_reject_mode(bq);
+	if (sc8581_enable_ovpgate(bq, false))
+		mca_log_err("%s failed to close OVP gate\n", bq->log_tag);
+	return ret ?: -EIO;
 }
 
 static int ops_cp_get_adc_enabled(bool *enabled, void *chg_dev)
@@ -2394,10 +2489,15 @@ static int ops_cp_get_adc_enabled(bool *enabled, void *chg_dev)
 static int ops_cp_set_busovp(int threshold, void *chg_dev)
 {
 	struct sc8581_device *bq = chg_dev;
+	int ret;
 
+	guard(mutex)(&bq->control_lock);
 	if (bq->work_mode < 0 || bq->work_mode >= CP_MODE_DIV_MAX)
 		return -EINVAL;
-	return sc8581_set_busovp_th(bq, threshold, bq->work_mode);
+	ret = sc8581_set_busovp_th(bq, threshold, bq->work_mode);
+	if (ret)
+		sc8581_reject_mode(bq);
+	return ret;
 }
 
 static struct platform_class_cp_ops sc8581_chg_ops = {
@@ -2441,6 +2541,23 @@ static struct platform_class_cp_ops sc8581_chg_ops = {
 	.cp_set_busovp = ops_cp_set_busovp,
 };
 
+/* If hardware lost an OFF request, recheck under the control lock.
+ * Never infer permission to open a gate from a register dump or an IRQ.
+ * This supplements, and does not replace, synchronous protection votes.
+ */
+static void sc8581_enforce_gate_off(struct sc8581_device *bq)
+{
+	int gate;
+
+	guard(mutex)(&bq->control_lock);
+	if (READ_ONCE(bq->stopping) || (bq->ovpgate_en && !bq->ovp_blockers))
+		return;
+	if (!sc8581_get_ovpgate_enable(bq, &gate) && !gate)
+		return;
+	if (sc8581_enable_ovpgate(bq, false))
+		mca_log_err("%s OVP stop unconfirmed\n", bq->log_tag);
+}
+
 static void sc8581_irq_handler(struct work_struct *work)
 {
 	struct sc8581_device *bq =
@@ -2451,6 +2568,7 @@ static void sc8581_irq_handler(struct work_struct *work)
 	if (READ_ONCE(bq->stopping) || !bq->i2c_is_working)
 		return;
 
+	sc8581_enforce_gate_off(bq);
 	ret = sc8581_get_int_stat(bq, VUSB_PRESENT_STAT, &usb_present);
 	if (ret)
 		return;
@@ -2776,7 +2894,7 @@ static void sc8581_quiesce_device(void *data)
 	struct sc8581_device *bq = data;
 	int ret;
 
-	ret = sc8581_enable_charge(bq, false);
+	ret = sc8581_stop_converter(bq);
 	if (ret)
 		mca_log_err("%s failed to quiesce CP: %d\n", bq->log_tag, ret);
 	ret = sc8581_enable_adc(bq, false);
@@ -2814,7 +2932,7 @@ static ssize_t cp_device_id_show(struct device *dev,
 	struct sc8581_device *bq = dev_get_drvdata(dev);
 	int id;
 
-	if (!bq || !bq->chip_ok || READ_ONCE(bq->stopping))
+	if (!bq || !READ_ONCE(bq->chip_ok) || READ_ONCE(bq->stopping))
 		return -ENODEV;
 	id = sc8581_cached_device_id(bq);
 	if (id < 0)
@@ -2970,8 +3088,6 @@ static void sc8581_withdraw(struct sc8581_device *bq)
 	 */
 	devm_remove_action(bq->dev, sc8581_quiesce_device, bq);
 	sc8581_quiesce_device(bq);
-	if (sc8581_enable_qb(bq, false))
-		mca_log_err("%s failed to stop CP bypass\n", bq->log_tag);
 }
 
 static void sc8581_remove(struct i2c_client *client)

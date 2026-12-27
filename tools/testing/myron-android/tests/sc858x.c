@@ -24,7 +24,8 @@ struct sc8581_device {
 	struct device *dev;
 	void *client;
 	int cp_role, chip_vendor, irq_gpio, nlpm_gpio;
-	bool stopping;
+	bool stopping, chip_ok;
+	int work_mode;
 	unsigned long ovp_blockers;
 	char log_tag[25];
 	struct sc8581_cfg cfg;
@@ -84,9 +85,8 @@ static unsigned int pending_stop;
 static unsigned int platform_class_cp_stop_state(void) { return pending_stop; }
 static int mca_charge_allow_enable(void) { return enable_error; }
 static int mca_charge_allow_power_path(void) { return path_error; }
-static int sc8581_enable_charge(struct sc8581_device *cp, bool en)
+static int sc8581_stop_converter(struct sc8581_device *cp)
 {
-	assert(!en);
 	stopped++;
 	return -EIO;
 }
@@ -169,6 +169,11 @@ int main(void)
 	result = 0;
 	assert(!sc8581_get_int_stat(&chip, VUSB_PRESENT_STAT, &value));
 	assert(last_reg == 0x10 && !value);
+	assert(sc8581_check_enable(&chip, true) == -EAGAIN);
+	chip.chip_ok = true;
+	chip.work_mode = -1;
+	assert(sc8581_check_enable(&chip, false) == -EAGAIN);
+	chip.work_mode = CP_MODE_DIV2;
 	assert(!sc8581_check_enable(&chip, true));
 	pending_stop = 1;
 	assert(sc8581_check_enable(&chip, true) == -EAGAIN);
