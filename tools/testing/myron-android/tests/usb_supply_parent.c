@@ -14,7 +14,7 @@ struct platform_device { struct device dev; };
 struct device_node { bool available,compatible; };
 struct power_supply { int unused; };
 struct power_supply_config { void *fwnode,*drv_data; char **supplied_to; unsigned num_supplicants; };
-struct mr_device { struct device *dev; struct power_supply *psy; };
+struct mr_device { struct device *dev; struct power_supply *psy; int supply_desc; };
 static struct device_node node={true,true};
 static struct platform_device business={.dev={"soc:mca_business_charger"}};
 static struct device owner={"soc:pmic-glink:mca,adsp_glink"};
@@ -24,7 +24,6 @@ static struct platform_device *found_device;
 static int node_puts,device_puts,register_calls,register_error;
 static struct mr_device *expected_context;
 static char *mr_supplied_to[]={"battery"};
-static int mr_supply_desc;
 static struct device_node *of_find_node_by_path(const char *path) {
     assert(!strcmp(path,"/soc/mca_business_charger"));return found_node;
 }
@@ -39,7 +38,7 @@ static const char *dev_name(struct device *d){return d->name;}
 static struct power_supply *power_supply_register(struct device *parent,void *desc,struct power_supply_config *cfg) {
     register_calls++;
     assert(parent==&business.dev && parent!=&owner);
-    assert(desc==&mr_supply_desc && cfg->fwnode==&business.dev);
+    assert(desc==&expected_context->supply_desc && cfg->fwnode==&business.dev);
     assert(cfg->drv_data==expected_context && cfg->supplied_to==mr_supplied_to && cfg->num_supplicants==1);
     return register_error ? ERR_PTR(register_error) : &supply;
 }

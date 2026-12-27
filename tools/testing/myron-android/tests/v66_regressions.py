@@ -26,9 +26,9 @@ check('v66_battery', gauge, ['bq_read_supplier', 'bq_battery_status', 'bq_get'],
       types=decl(bridge, 'struct mr_supply_cache') + decl(gauge, 'struct bq_sample') +
             decl(bridge, 'struct mr_sample') + decl(bridge, 'struct mr_cache') +
             re.search(r'static const u32 mr_properties\[.*?\};', bridge.read_text(), re.S)[0] + '\n' +
-            'struct mr_device { int lock; struct mr_supply_cache supply; bool stopping, finished, link_up, '
+            'struct mr_device { int lock; struct { int type; } supply_desc; struct mr_supply_cache supply; bool stopping, finished, link_up, '
             'notify_pending, reporting; u32 generation; struct { int state; } extra; };\n' +
-            definitions(bridge, ['mr_supply_fresh', 'mr_status', 'mr_usb_type', 'mr_input_limit', 'mr_supply_get',
+            definitions(bridge, ['mr_invalidate', 'mr_supply_fresh', 'mr_status', 'mr_usb_type', 'mr_input_limit', 'mr_supply_get',
                                  'mr_keep_supply', 'mr_publish']))
 wire_types = decl(proto, 'enum xm_charger_type') + decl(proto, 'struct adapter_power_cap')
 wire_types += re.search(r'^#define ADAPTER_CAP_MAX_NR.*$', proto.read_text(), re.M)[0] + '\n'

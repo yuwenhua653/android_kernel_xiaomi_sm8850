@@ -362,7 +362,7 @@ static ssize_t power_supply_format_property(struct device *dev,
 	union power_supply_propval value;
 
 	if (psp == POWER_SUPPLY_PROP_TYPE) {
-		value.intval = psy->desc->type;
+		value.intval = READ_ONCE(psy->desc->type);
 	} else {
 		ret = power_supply_get_property(psy, psp, &value);
 

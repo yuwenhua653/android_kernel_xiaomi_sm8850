@@ -144,6 +144,7 @@ struct mr_device {
 	struct delayed_work work;
 	struct delayed_work notify_work;
 	struct power_supply *psy;
+	struct power_supply_desc supply_desc;
 	bool reporting;
 	bool extra_enabled;
 	struct mr_extra_cache extra;
@@ -209,6 +210,7 @@ static void mr_invalidate(struct mr_device *m)
 	if (m->supply.valid)
 		m->notify_pending = true;
 	m->supply.valid = false;
+	WRITE_ONCE(m->supply_desc.type, POWER_SUPPLY_TYPE_USB);
 	mr_extra_stop(m, m->stopping ? -ESHUTDOWN : -ENODATA);
 }
 
@@ -335,7 +337,7 @@ static int mr_register_supply(struct mr_device *m)
 	cfg.drv_data = m;
 	cfg.supplied_to = mr_supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(mr_supplied_to);
-	m->psy = power_supply_register(&business->dev, &mr_supply_desc, &cfg);
+	m->psy = power_supply_register(&business->dev, &m->supply_desc, &cfg);
 	ret = PTR_ERR_OR_ZERO(m->psy);
 	dev_info(m->dev, "MYRON charge USB parent=%s rc=%d\n",
 		 dev_name(&business->dev), ret);
@@ -483,6 +485,13 @@ static void mr_publish(struct mr_device *m, const struct mr_cache *cache,
 	    next.status != m->supply.status)
 		m->notify_pending = true;
 	m->supply = next;
+	/* Android reads type independently of usb_type. Publish only the
+	 * confirmed PD family, never inferred wattage or a PPS contract.
+	 * The descriptor belongs to this instance until unregister drains.
+	 */
+	WRITE_ONCE(m->supply_desc.type,
+		   next.online && next.usb_type == POWER_SUPPLY_USB_TYPE_PD ?
+		   POWER_SUPPLY_TYPE_USB_PD : POWER_SUPPLY_TYPE_USB);
 	mr_queue_notify(m);
 	return;
 invalid:
@@ -1017,6 +1026,7 @@ static int mr_probe(struct platform_device *pdev)
 	if (!m)
 		return -ENOMEM;
 	m->dev = &pdev->dev;
+	m->supply_desc = mr_supply_desc;
 	spin_lock_init(&m->lock);
 	init_completion(&m->ack);
 	INIT_DELAYED_WORK(&m->work, mr_work);

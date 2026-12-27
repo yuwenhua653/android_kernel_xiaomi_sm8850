@@ -14,6 +14,8 @@ typedef uint64_t u64;
 #define MR_FRESH_MS 15000U
 #define MR_MAX_BUS_UA 15000000U
 #define READ_ONCE(x) (x)
+#define WRITE_ONCE(x, v) ((x) = (v))
+enum { POWER_SUPPLY_TYPE_USB = 4, POWER_SUPPLY_TYPE_USB_PD = 9 };
 #define fallthrough __attribute__((fallthrough))
 #define mutex_lock(x) assert(!(*(x))++)
 #define mutex_unlock(x) assert((*(x))-- == 1)
@@ -49,7 +51,6 @@ static void mr_invalidate(struct mr_device *);
 struct myron_bq { int lock; struct bq_sample sample; bool valid; };
 static void mr_queue_notify(struct mr_device *d) { }
 static void mr_extra_stop(struct mr_device *d,int err) { }
-static void mr_invalidate(struct mr_device *d) { d->supply.valid=false; }
 static int power_supply_get_property_direct(struct power_supply *, enum power_supply_property, union power_supply_propval *);
 static int power_supply_for_each_psy(void *,int (*)(struct power_supply *,void *));
 /* DRIVER FUNCTIONS */
@@ -128,7 +129,8 @@ int main(void)
  parent.of_node="mca,business_charger"; other=1;
  assert(status(-200000,1,3)==POWER_SUPPLY_STATUS_DISCHARGING && reads==old+1);
  struct mr_cache c={0};
- struct mr_device d={.link_up=true,.reporting=true,.generation=3};
+ struct mr_device d={.link_up=true,.reporting=true,.generation=3,
+                     .supply_desc.type=POWER_SUPPLY_TYPE_USB};
  const u32 values[]={1,5000000,800000,0,3,1200};
  for (int i=0;i<MR_PROPERTIES;i++) {
   c.samples[i].property=mr_properties[i]; c.samples[i].raw=values[i];
@@ -136,6 +138,7 @@ int main(void)
  }
  mr_publish(&d,&c,3);
  assert(d.supply.valid && d.notify_pending);
+ assert(d.supply_desc.type == POWER_SUPPLY_TYPE_USB);
  d.notify_pending=false;
  mr_publish(&d,&c,3);
  assert(!d.notify_pending);
@@ -146,6 +149,10 @@ int main(void)
  d.notify_pending=false; c.samples[3].raw=11;
  mr_publish(&d,&c,3);
  assert(d.notify_pending && d.supply.usb_type==POWER_SUPPLY_USB_TYPE_PD);
+ assert(d.supply_desc.type == POWER_SUPPLY_TYPE_USB_PD);
+ d.notify_pending=false;
+ mr_publish(&d,&c,3);
+ assert(!d.notify_pending && d.supply_desc.type == POWER_SUPPLY_TYPE_USB_PD);
  d.notify_pending=false; c.samples[5].raw=2000;
  mr_publish(&d,&c,3);
  assert(d.notify_pending && d.supply.input_limit_ua==2000000);
@@ -154,9 +161,31 @@ int main(void)
  c.samples[5].response_seen=false; c.samples[5].error=-ETIMEDOUT;
  mr_publish(&d,&c,3);
  assert(d.supply.valid && d.supply.expires_ms==30000);
+ assert(d.supply_desc.type == POWER_SUPPLY_TYPE_USB_PD);
  c.samples[3].raw=1;
  mr_publish(&d,&c,3);
- assert(!d.supply.valid);
+ assert(!d.supply.valid && d.supply_desc.type == POWER_SUPPLY_TYPE_USB);
+ c.samples[5].response_seen=true; c.samples[5].error=0;
+ c.samples[3].raw=11;
+ mr_publish(&d,&c,3);
+ assert(d.supply_desc.type == POWER_SUPPLY_TYPE_USB_PD);
+ struct mr_device other_dev=d;
+ d.notify_pending=false;
+ c.samples[3].raw=12; /* Unverified PPS value, even at 9 V. */
+ c.samples[1].raw=9000000;
+ mr_publish(&d,&c,3);
+ assert(d.notify_pending && d.supply.valid && d.supply_desc.type == POWER_SUPPLY_TYPE_USB);
+ assert(other_dev.supply_desc.type == POWER_SUPPLY_TYPE_USB_PD);
+ c.samples[3].raw=11;
+ mr_publish(&d,&c,3);
+ assert(d.supply_desc.type == POWER_SUPPLY_TYPE_USB_PD);
+ c.samples[0].raw=0; c.samples[4].raw=7;
+ mr_publish(&d,&c,3);
+ assert(d.supply.valid && !d.supply.online && d.supply_desc.type == POWER_SUPPLY_TYPE_USB);
+ now=other_dev.supply.expires_ms;
+ mr_publish(&other_dev,&c,3);
+ assert(!other_dev.supply.valid && other_dev.supply_desc.type == POWER_SUPPLY_TYPE_USB);
+ puts("PASS read-only USB_PD type, instance isolation, unplug, expiry and unknown adapter fallback");
  puts("PASS identical sample after expiry, protocol/ICL changes and partial GLink response");
  puts("PASS battery/USB net direction, termination, phase conflict, expiry, removal and limit units");
 }

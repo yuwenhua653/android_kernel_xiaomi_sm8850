@@ -15,7 +15,10 @@ struct delayed_work {struct work_struct work;unsigned int queued;};
 #define spin_lock_irqsave(l,f) do {(void)(l);(f)=0;} while(0)
 #define spin_unlock_irqrestore(l,f) do {(void)(l);(void)(f);} while(0)
 #define msecs_to_jiffies(t) (t)
+#define WRITE_ONCE(x, v) ((x) = (v))
+enum { POWER_SUPPLY_TYPE_USB = 4, POWER_SUPPLY_TYPE_USB_PD = 9 };
 struct mr_device {
+	struct { int type; } supply_desc;
 	int lock;struct delayed_work notify_work;
 	bool notify_ready,notify_pending,stopping,finished,link_up;
 	struct {bool valid;u64 expires_ms;} supply;
@@ -36,13 +39,17 @@ static void power_supply_changed(void *psy) {assert(psy);events++;}
 int main(void)
 {
 	struct mr_device m={.notify_ready=true,.notify_pending=true,.link_up=true,.psy=&m};
-	m.supply.valid=true;m.supply.expires_ms=20000;now_ms=6000;
+	m.supply_desc.type = POWER_SUPPLY_TYPE_USB_PD;
+	m.supply.valid = true;
+	m.supply.expires_ms = 20000;
+	now_ms = 6000;
 	assert(mr_supply_fresh(&m,now_ms));
 	mr_queue_notify(&m);assert(m.notify_work.queued==1);
 	/* BOOTTIME advances across suspend even when freezable workers don't run. */
 	now_ms=60000;
 	assert(!mr_supply_fresh(&m,now_ms));
 	mr_notify_work(&m.notify_work.work);
+	assert(m.supply_desc.type == POWER_SUPPLY_TYPE_USB);
 	assert(!m.supply.valid && !m.notify_pending && events==1 && extra_stops==1);
 	assert(m.notify_work.queued==2); /* expiry watchdog rearmed on the same queue */
 	m.stopping=true;m.notify_pending=true;
