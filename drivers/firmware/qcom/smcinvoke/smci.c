@@ -1712,7 +1712,7 @@ static int smcinvoke_probe(struct platform_device *pdev)
 	dev_t smcinvoke_device_no;
 	int ret;
 
-	if (!of_machine_is_compatible("qcom,canoe"))
+	if (!of_machine_is_compatible("qcom,canoe") && !of_machine_is_compatible("qcom,canoep"))
 		return -ENODEV;
 	if (!si_core_ready())
 		return -EPROBE_DEFER;

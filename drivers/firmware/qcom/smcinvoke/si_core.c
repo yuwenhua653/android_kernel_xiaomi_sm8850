@@ -1212,7 +1212,7 @@ static int si_core_probe(struct platform_device *pdev)
 	};
 	int ret;
 
-	if (!of_machine_is_compatible("qcom,canoe"))
+	if (!of_machine_is_compatible("qcom,canoe") && !of_machine_is_compatible("qcom,canoep"))
 		return -ENODEV;
 	if (!qcom_scm_is_available())
 		return -EPROBE_DEFER;
