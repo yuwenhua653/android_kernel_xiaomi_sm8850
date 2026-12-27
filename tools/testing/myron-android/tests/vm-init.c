@@ -307,6 +307,10 @@ static void validate_events(void)
 
 #endif
 
+#ifdef MYRON_QEMU_FP_PROBE
+#include "fixtures/fp-probe.h"
+#endif
+
 void _start(void)
 {
 	static char line[140] = "/modules/";
@@ -381,7 +385,11 @@ void _start(void)
 		require(ret == offset ? 0 : -5, "record loaded module");
 		len = prefix;
 	}
-	require(ret,"read manifest"); closefd(manifest); closefd(kmsg);
+	require(ret,"read manifest"); closefd(manifest);
+#ifdef MYRON_QEMU_FP_PROBE
+	check_fp_probe(kmsg);
+#endif
+	closefd(kmsg);
 	if (len != prefix) require(-22,"incomplete manifest");
 	fd = op("/sys/module/msm_geni_serial", 0);
 	if (fd >= 0) {

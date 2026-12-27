@@ -35,7 +35,9 @@ struct fp_device {
 static struct fp_device fp;
 static bool fp_publishing;
 static int fp_irq_lock, delay, gpio_error, irq_error, installs, frees, enabled;
-static struct file *fp_irq_owner;
+static struct file *fp_irq_owner, *fp_session_owner;
+static bool fp_irq_wake;
+#define disable_irq_wake(n) 0
 static int wait_probe(int timeout) {
  assert(timeout==1000);
  if (delay>0) fp.ready=true;

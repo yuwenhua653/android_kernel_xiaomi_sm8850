@@ -9,7 +9,21 @@ import shutil
 import subprocess
 import tempfile
 
-from check_boards import nodes, strings
+from check_boards import nodes, strings, u32
+
+def fp_overlay(tree):
+    """Resolve only a real, enabled PL061 from the running QEMU version."""
+    controllers = [props for props in tree.values()
+                   if "arm,pl061" in strings(props.get("compatible", b""))
+                   and props.get("status", b"okay\0") in (b"okay\0", b"ok\0")
+                   and "gpio-controller" in props and props.get("#gpio-cells") == b"\0\0\0\2"]
+    if len(controllers) != 1:
+        raise ValueError("fingerprint fixture needs one PL061 controller")
+    handle = controllers[0].get("phandle", b"")
+    if len(handle) != 4 or u32(handle, 0) in (0, 0xffffffff):
+        raise ValueError("PL061 missing a valid phandle")
+    template = (Path(__file__).with_name("fixtures") / "fp-probe.dtsi").read_text()
+    return template.replace("VM_PL061", hex(u32(handle, 0)))
 
 def run(args, **kw):
     return subprocess.run(args, check=True, **kw)
@@ -95,11 +109,15 @@ def main():
     p.add_argument("--image", type=Path, help="Kernel extracted from the candidate Android boot image")
     p.add_argument("--boot-dtb", type=Path, help="Merged Myron DTB supplying the Android PCIe module option")
     p.add_argument("--fixture-soc", choices=("canoe", "canoep"), default="canoe")
+    p.add_argument("--fp-probe", action="store_true",
+                   help="Bind mi_fp on the virtual PL061 and exercise the HAL-facing devices")
     a = p.parse_args()
     if a.allow_mixed_btf and not a.candidate_graph:
         p.error("--allow-mixed-btf is only for the exploratory offline candidate")
     normalize = lambda name: name.replace("-", "_")
     wanted = a.modules.read_text().split()
+    if a.fp_probe and (not a.candidate_graph or a.fixtures or "mi_fp" not in wanted):
+        p.error("fingerprint probing requires the offline mi_fp graph only")
     if a.candidate_graph:
         if a.signed_dir or a.image:
             p.error("--candidate-graph is a separate test, not a signed-image qualification")
@@ -140,7 +158,10 @@ def main():
     with tempfile.TemporaryDirectory() as scratch:
         t = Path(scratch)
         init = t / "init"
-        run(["clang", "--target=aarch64-linux-gnu", *(["-DMYRON_QEMU_FIXTURES"] if a.fixtures else []), "-Os", "-nostdlib", "-static", "-fno-builtin", "-fuse-ld=lld", "-Wl,-e,_start", Path(__file__).with_name("vm-init.c"), "-o", init])
+        defines = ["-DMYRON_QEMU_FIXTURES"] if a.fixtures else []
+        if a.fp_probe:
+            defines.append("-DMYRON_QEMU_FP_PROBE")
+        run(["clang", "--target=aarch64-linux-gnu", *defines, "-Os", "-nostdlib", "-static", "-fno-builtin", "-fuse-ld=lld", "-Wl,-e,_start", Path(__file__).with_name("vm-init.c"), "-o", init])
         entries = [f"file /init {init} 0755 0 0", "dir /sys 0755 0 0", "dir /modules 0755 0 0", "dir /dev 0755 0 0",
                    "nod /dev/console 0600 0 0 c 5 1", "nod /dev/ttyAMA0 0600 0 0 c 204 64"]
         board_option = a.boot_dtb is not None and "pci_msm_drv" in ordered
@@ -219,6 +240,8 @@ def main():
             run(["qemu-system-aarch64","-M",f"virt,gic-version=3,dumpdtb={t / 'base.dtb'}","-cpu","max",
                  "-m",guest_ram,"-smp","2","-nodefaults","-display","none", *pci_device])
             overlay = (Path(__file__).with_name("fixtures") / "touch.dtso").read_text()
+            if a.fp_probe:
+                overlay += "\n" + fp_overlay(nodes((t / "base.dtb").read_bytes()))
             (t / "test.dtso").write_text(overlay.replace('"qcom,canoe"', f'"qcom,{a.fixture_soc}"'))
             run(["dtc","-q","-@","-I","dts","-O","dtb","-o",t / "test.dtbo",t / "test.dtso"])
             run(["fdtoverlay","-i",t / "base.dtb","-o",t / "test.dtb",t / "test.dtbo"])
@@ -232,6 +255,10 @@ def main():
             raise RuntimeError(f"{failure[0]}; inspect {a.log}")
         if loaded != ordered or "MYRON_618_OFFLINE_PASS" not in output:
             raise RuntimeError(f"incomplete guest boot ({len(loaded)}/{len(ordered)} modules); inspect {a.log}")
+        if a.fp_probe:
+            if "MYRON_FP_PROBE_REOPEN_OK" not in output:
+                raise RuntimeError(f"missing fingerprint device or session test; inspect {a.log}")
+            print("PASS mi_fp PL061 probe, 3 devices, vendor ABI, netlink, HAL and IPC reopen", a.fixture_soc)
         if re.search(r"BUG:|Oops:|Kernel panic|WARNING: CPU:", output):
             raise RuntimeError("guest kernel reported a fault or warning")
         btf_errors = re.findall(r"BPF:[^\r\n]*Invalid name_offset", output)

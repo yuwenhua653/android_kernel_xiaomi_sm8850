@@ -46,6 +46,13 @@ static DEFINE_MUTEX(fp_irq_lock);
  */
 static DEFINE_MUTEX(fp_display_lock);
 static struct file *fp_irq_owner;
+/* INIT can precede REQUEST_RESOURCE. Both sequences have one session owner. */
+static struct file *fp_session_owner;
+static bool fp_irq_wake;
+#ifdef FP_ULTRA_QCOM
+static struct file *fp_ipc_owner;
+static bool fp_ipc_wake;
+#endif
 static unsigned int fp_open_count; /* device_list_lock */
 struct work_struct fp_display_work;
 static struct fp_device fp;
@@ -257,68 +264,120 @@ static void disable_intr2_report(struct fp_device *fp_dev)
 	memset(fp_dev->position.touch_y, 0, sizeof(int) * 32);
 }
 
-static int setup_ipc_irq(struct fp_device *fp_dev)
+static int setup_ipc_irq(struct fp_device *d)
 {
-	int rc = 0;
-	const char *desc = "qbt_ipc";
+	unsigned long flags = IRQF_ONESHOT | IRQF_NO_AUTOEN;
+	int ret;
 
-	INIT_WORK(&fp_dev->fw_ipc.work, qbt_irq_report_event);
+	if (d->fw_ipc.irq < 0)
+		return d->fw_ipc.irq;
+	ret = gpio_direction_input(d->fw_ipc.gpio);
+	if (ret)
+		return ret;
 
-	pr_debug("irq %d gpio %d\n",
-			fp_dev->fw_ipc.irq, fp_dev->fw_ipc.gpio);
+	/* Keep this line masked until QBT_ENABLE_IPC. In particular, do not
+	 * accept an event between request_threaded_irq() and disable_irq().
+	 */
+	INIT_WORK(&d->fw_ipc.work, qbt_irq_report_event);
+	flags |= d->intr1_trigger_high ? IRQF_TRIGGER_HIGH : IRQF_TRIGGER_FALLING;
+	ret = request_threaded_irq(d->fw_ipc.irq, NULL, qbt_ipc_irq_handler,
+				   flags, "qbt_ipc", d);
+	if (ret)
+		return ret;
 
-	if (fp_dev->fw_ipc.irq < 0) {
-		rc = fp_dev->fw_ipc.irq;
-		pr_err("no irq for gpio %d, error=%d\n",
-		  fp_dev->fw_ipc.gpio, rc);
-		goto end;
-	}
-
-	gpio_direction_input(fp_dev->fw_ipc.gpio);
-
-	if (fp_dev->intr1_trigger_high){
-          rc = request_threaded_irq(fp_dev->fw_ipc.irq, NULL, qbt_ipc_irq_handler,
-                          IRQF_ONESHOT |
-                          IRQF_TRIGGER_HIGH, desc,
-                          fp_dev);
-          pr_err("IPC trigger is high\n");
-        } else {
-          rc = request_threaded_irq(fp_dev->fw_ipc.irq, NULL, qbt_ipc_irq_handler,
-                          IRQF_ONESHOT |
-                          IRQF_TRIGGER_FALLING, desc,
-                          fp_dev);
-          pr_err("IPC trigger is falling\n");
-        }
-
-	if (rc < 0) {
-		pr_err("failed to register for ipc irq %d, rc = %d\n",
-			fp_dev->fw_ipc.irq, rc);
-		goto end;
-	}
-
-end:
-	if (!rc)
-		fp_dev->fw_ipc.work_init = true;
-	pr_debug("Setup ipc irq success, rc=%d\n", rc);
-	return rc;
+	d->fw_ipc.irq_enabled = false;
+	d->fw_ipc.work_init = true;
+	return 0;
 }
 
-static void free_ipc_irq(struct fp_device *fp_dev)
+/* device_list_lock protects request, free, PM and transfer to a new HAL.
+ * The IRQ thread and worker never acquire it. Stop both producers before
+ * dropping the old events or allowing another open.
+ */
+static void free_ipc_irq(struct fp_device *d)
 {
-	if (fp_dev->fw_ipc.work_init) {
-		if (fp_dev->fw_ipc.irq_enabled) {
-			disable_irq(fp_dev->fw_ipc.irq);
-			fp_dev->fw_ipc.irq_enabled = false;
-			pr_debug("disable fw_ipc.irq success!\n");
-		} else {
-			pr_err("fw_ipc.irq is already disable!\n");
-		}
-		free_irq(fp_dev->fw_ipc.irq, fp_dev);
-		cancel_work_sync(&fp_dev->fw_ipc.work);
-		fp_dev->fw_ipc.work_init = false;
-	} else {
-		pr_err("fw_ipc.irq is not apply!\n");
+	if (d->fw_ipc.work_init) {
+		if (d->fw_ipc.irq_enabled)
+			disable_irq(d->fw_ipc.irq);
+		d->fw_ipc.irq_enabled = false;
+		if (fp_ipc_wake && !disable_irq_wake(d->fw_ipc.irq))
+			fp_ipc_wake = false;
+		free_irq(d->fw_ipc.irq, d);
+		if (cancel_work_sync(&d->fw_ipc.work) && !atomic_read(&d->wakelock_acquired))
+			fp_release_stay_wake(d);
+		d->fw_ipc.work_init = false;
 	}
+	fp_ipc_owner = NULL;
+	mutex_lock(&d->ipc_events_mutex);
+	kfifo_reset(&d->ipc_events);
+	mutex_unlock(&d->ipc_events_mutex);
+}
+
+static int fp_ipc_control(struct fp_device *d, struct file *file, unsigned int cmd)
+{
+	int ret;
+
+	guard(mutex)(&device_list_lock);
+	if (!READ_ONCE(d->ready))
+		return -ENODEV;
+	switch (cmd) {
+	case FP_IOC_REQUEST_IPC:
+		if (d->fw_ipc.work_init)
+			return -EFAULT;
+		ret = setup_ipc_irq(d);
+		if (ret)
+			return ret;
+		fp_ipc_owner = file;
+		return 0;
+	case FP_IOC_FREE_IPC:
+		if (!d->fw_ipc.work_init)
+			return -EFAULT;
+		free_ipc_irq(d);
+		return 0;
+	case QBT_ENABLE_IPC:
+	case QBT_DISABLE_IPC:
+		if (!d->fw_ipc.work_init)
+			return -ENODEV;
+		if (cmd == QBT_ENABLE_IPC && !d->fw_ipc.irq_enabled) {
+			enable_irq(d->fw_ipc.irq);
+			d->fw_ipc.irq_enabled = true;
+		} else if (cmd == QBT_DISABLE_IPC && d->fw_ipc.irq_enabled) {
+			disable_irq(d->fw_ipc.irq);
+			d->fw_ipc.irq_enabled = false;
+		}
+		return 0;
+	case QBT_ACQUIRE_WAKELOCK:
+		if (atomic_inc_return(&d->wakelock_acquired) == 1)
+			fp_acquire_stay_wake(d);
+		return 0;
+	case QBT_RELEASE_WAKELOCK:
+		if (atomic_read(&d->wakelock_acquired) &&
+		    atomic_dec_and_test(&d->wakelock_acquired))
+			fp_release_stay_wake(d);
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+/* The caller holds device_list_lock across the complete fd release. */
+static void fp_ipc_close(struct fp_device *d, struct file *file, int minor)
+{
+	if (minor != MINOR_NUM_IPC) {
+		if (fp_ipc_owner != file)
+			return;
+		/* A control fd can set up IPC before the dedicated node opens.
+		 * Once that node owns the stream, let its close perform cleanup.
+		 */
+		fp_ipc_owner = NULL;
+		if (!atomic_read(&d->ipc_available))
+			return;
+	}
+	free_ipc_irq(d);
+	if (atomic_xchg(&d->wakelock_acquired, 0))
+		fp_release_stay_wake(d);
+	if (minor == MINOR_NUM_IPC)
+		atomic_inc(&d->ipc_available);
 }
 
 #endif
@@ -490,6 +549,8 @@ static int fp_irq_control(struct fp_device *d, unsigned int cmd, struct file *fi
 		if (!d->irq_request || (file && fp_irq_owner != file))
 			return 0;
 		fp_disable_irq(d);
+		if (fp_irq_wake && !disable_irq_wake(d->irq_num))
+			fp_irq_wake = false;
 		free_irq(d->irq_num, d);
 		d->irq_request = false;
 		d->irq_enabled = 0;
@@ -527,6 +588,7 @@ static int fp_irq_control(struct fp_device *d, unsigned int cmd, struct file *fi
 /* device_list_lock serializes the HAL session with open/close and remove. */
 static void fp_end_session(struct fp_device *d)
 {
+	fp_session_owner = NULL;
 	mutex_lock(&fp_display_lock);
 	WRITE_ONCE(d->device_available, 0);
 	WRITE_ONCE(d->fp_netlink_enabled, 0);
@@ -548,6 +610,8 @@ static int fp_session_control(struct fp_device *d, struct file *file,
 	guard(mutex)(&device_list_lock);
 	if (!READ_ONCE(d->ready))
 		return -ENODEV;
+	if (fp_session_owner && fp_session_owner != file && cmd != FP_IOC_RELEASE_RESOURCE)
+		return -EBUSY;
 	if (cmd == FP_IOC_EXIT) {
 		ret = fp_irq_control(d, FP_IOC_DISABLE_IRQ, file);
 		if (!ret)
@@ -563,8 +627,12 @@ static int fp_session_control(struct fp_device *d, struct file *file,
 	ret = fp_netlink_init(d);
 	if (ret)
 		return ret;
-	if (copy_to_user((void __user *)arg, &route, sizeof(route)))
+	if (copy_to_user((void __user *)arg, &route, sizeof(route))) {
+		if (!fp_session_owner)
+			fp_end_session(d);
 		return -EFAULT;
+	}
+	fp_session_owner = file;
 	mutex_lock(&fp_display_lock);
 	WRITE_ONCE(d->fp_netlink_enabled, 1);
 	WRITE_ONCE(d->device_available, 1);
@@ -775,69 +843,12 @@ static long fp_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 #ifdef FP_ULTRA_QCOM
 		case FP_IOC_REQUEST_IPC:
-			pr_debug( "FP_IOC_REQUEST_IPC ======\n" );
-			if (!fp_dev->fw_ipc.work_init) {
-				int ret = setup_ipc_irq(fp_dev);
-				if (ret < 0) {
-					retval = -EFAULT;
-					pr_err("setup_ipc_irq failed.\n");
-					break;
-				}
-				fp_dev->fw_ipc.irq_enabled = false;
-				disable_irq(fp_dev->fw_ipc.irq);
-			} else {
-				retval = -EFAULT;
-				pr_err("fw_ipc thread already request.\n");
-			}
-			break;
 		case FP_IOC_FREE_IPC:
-			pr_debug( "FP_IOC_FREE_IPC ======\n" );
-			if (fp_dev->fw_ipc.work_init) {
-				free_ipc_irq(fp_dev);
-			} else {
-				retval = -EFAULT;
-				pr_err("fw_ipc thread is not request.\n");
-			}
-			break;
-
 		case QBT_ENABLE_IPC:
-			if (!fp_dev->fw_ipc.work_init)
-				return -ENODEV;
-			pr_debug( "QBT_ENABLE_IPC ======\n" );
-			if (!fp_dev->fw_ipc.irq_enabled) {
-				enable_irq(fp_dev->fw_ipc.irq);
-				fp_dev->fw_ipc.irq_enabled = true;
-			}
-			break;
-
 		case QBT_DISABLE_IPC:
-			if (!fp_dev->fw_ipc.work_init)
-				return -ENODEV;
-			pr_debug( "QBT_DISABLE_IPC ======\n" );
-			if (fp_dev->fw_ipc.irq_enabled) {
-				disable_irq(fp_dev->fw_ipc.irq);
-				fp_dev->fw_ipc.irq_enabled = false;
-				pr_debug("%s: QBT_DISABLE_IPC\n", __func__);
-			}
-			break;
-
 		case QBT_ACQUIRE_WAKELOCK:
-			pr_debug( "QBT_ACQUIRE_WAKELOCK ======\n" );
-			if (atomic_read(&fp_dev->wakelock_acquired) == 0) {
-				pr_debug("Acquiring wakelock\n");
-				fp_acquire_stay_wake(fp_dev);
-			}
-			atomic_inc(&fp_dev->wakelock_acquired);
-			break;
-
 		case QBT_RELEASE_WAKELOCK:
-			pr_debug( "QBT_RELEASE_WAKELOCK ======\n" );
-			if (atomic_read(&fp_dev->wakelock_acquired) == 0)
-				break;
-			if (atomic_dec_and_test(&fp_dev->wakelock_acquired)) {
-				pr_debug("Releasing wakelock\n");
-				fp_release_stay_wake(fp_dev);
-			}
+			retval = fp_ipc_control(fp_dev, filp, cmd);
 			break;
 #endif
 
@@ -960,18 +971,17 @@ static int fp_open(struct inode *inode, struct file *filp)
 
 #ifdef FP_ULTRA_QCOM
 	else if (minor_no == MINOR_NUM_IPC) {
-		pr_debug("Found QBT_IPC\n" );
+		guard(mutex)(&device_list_lock);
 		fp_dev = container_of(inode->i_cdev,
 				struct fp_device, qbt_ipc_cdev);
-
-		filp->private_data = fp_dev;
-		status = 0;
-
-		/* disallowing concurrent opens */
+		if (!READ_ONCE(fp_dev->ready))
+			return -ENODEV;
 		if (!atomic_dec_and_test(&fp_dev->ipc_available)) {
 			atomic_inc(&fp_dev->ipc_available);
 			return -EBUSY;
 		}
+		filp->private_data = fp_dev;
+		status = 0;
 	}
 #endif
 
@@ -998,15 +1008,15 @@ static int fp_release(struct inode *inode, struct file *filp)
 	fp_dev = filp->private_data;
 	minor_no = iminor(inode);
 
+	mutex_lock(&device_list_lock);
 	if (minor_no == MINOR_NUM_MIFP) {
 		bool owner, last;
 
 		pr_debug("Found MIFP\n" );
-		mutex_lock(&device_list_lock);
 		/* A crashed HAL can miss EXIT while another fd remains open.
 		 * Retire its netlink route before the next IRQ owner can start.
 		 */
-		owner = fp_irq_owner == filp;
+		owner = fp_irq_owner == filp || fp_session_owner == filp;
 		fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, filp);
 		last = fp_open_count && !--fp_open_count;
 #ifndef XIAOMI_DRM_INTERFACE_WA
@@ -1015,7 +1025,6 @@ static int fp_release(struct inode *inode, struct file *filp)
 #endif
 		if (last || owner)
 			fp_end_session(fp_dev);
-		mutex_unlock(&device_list_lock);
 	}
 	else if (minor_no == MINOR_NUM_MIFP_ID) {
 		pr_debug("Found MIFP_ID\n" );
@@ -1024,21 +1033,15 @@ static int fp_release(struct inode *inode, struct file *filp)
 #ifdef FP_ULTRA_QCOM
 	else if (minor_no == MINOR_NUM_IPC) {
 		pr_debug("Found QBT_IPC\n");
-		atomic_inc(&fp_dev->ipc_available);
-		if (fp_dev->fw_ipc.work_init) {
-			free_ipc_irq(fp_dev);
-		}
-
-		if (atomic_read(&fp_dev->wakelock_acquired) != 0) {
-			pr_debug("Releasing wakelock\n");
-			fp_release_stay_wake(fp_dev);
-			atomic_set(&fp_dev->wakelock_acquired, 0);
-		}
 	}
 #endif
 	else {
 		pr_err("Invalid minor number %d\n", minor_no);
 	}
+#ifdef FP_ULTRA_QCOM
+	fp_ipc_close(fp_dev, filp, minor_no);
+#endif
+	mutex_unlock(&device_list_lock);
 	return 0;
 }
 
@@ -1113,7 +1116,7 @@ static __poll_t fp_poll(struct file *filp,
 
 	if (minor_no == MINOR_NUM_IPC) {
 		poll_wait(filp, &fp_dev->read_wait_queue_ipc, wait);
-		if (kfifo_len(&fp_dev->ipc_events) > 0)
+		if (get_events_fifo_len_locked(fp_dev, minor_no) > 0)
 			mask |= (POLLIN | POLLRDNORM);
 	} else {
 		pr_err("Invalid minor number\n");
@@ -1492,10 +1495,12 @@ static void fp_remove(struct platform_device *driver_device)
 	fp_irq_control(fp_dev, FP_IOC_RELEASE_RESOURCE, NULL);
 	fp_open_count = 0;
 	fp_end_session(fp_dev);
+#ifdef FP_ULTRA_QCOM
+	free_ipc_irq(fp_dev);
+#endif
 	mutex_unlock(&device_list_lock);
 #ifdef FP_ULTRA_QCOM
 	xiaomifp_evdev_remove();
-	free_ipc_irq(fp_dev);
 #endif
 	sysfs_remove_group(&driver_device->dev.kobj, &attribute_group);
 	/* unregister fp wakeup source */
@@ -1550,55 +1555,34 @@ static void fp_remove(struct platform_device *driver_device)
 
 static int fp_suspend(struct platform_device *pdev, pm_message_t state)
 {
-	struct fp_device *fp_dev = &fp;
-	/*
-	 * Returning an error code if driver currently making a TZ call.
-	 * Note: The purpose of this driver is to ensure that the clocks are on
-	 * while making a TZ call. Hence the clock check to determine if the
-	 * driver will allow suspend to occur.
-	 */
+	struct fp_device *d = &fp;
+
 	if (!mutex_trylock(&device_list_lock))
 		return -EBUSY;
-	else {
+	/* A non-wake-capable GPIO can reject enable_irq_wake(). Record
+	 * ownership only on success, without blocking system suspend.
+	 */
 #ifdef FP_ULTRA_QCOM
-		if (fp_dev->fw_ipc.work_init) {
-			if (fp_dev->fw_ipc.irq_enabled) {
-				enable_irq_wake(fp_dev->fw_ipc.irq);
-				pr_debug("enable IPC irq wake\n");
-			}
-		}
+	if (d->fw_ipc.work_init && d->fw_ipc.irq_enabled && !fp_ipc_wake)
+		fp_ipc_wake = !enable_irq_wake(d->fw_ipc.irq);
 #endif
-		if (fp_dev->irq_request) {
-			if (fp_dev->irq_enabled) {
-				enable_irq_wake(fp_dev->irq_num);
-				pr_debug("enable irq wake\n");
-			}
-		}
-	}
-
+	if (d->irq_request && d->irq_enabled && !fp_irq_wake)
+		fp_irq_wake = !enable_irq_wake(d->irq_num);
 	mutex_unlock(&device_list_lock);
-
 	return 0;
 }
 
 static int fp_resume(struct platform_device *pdev)
 {
-	struct fp_device *fp_dev = &fp;
+	struct fp_device *d = &fp;
 
+	guard(mutex)(&device_list_lock);
 #ifdef FP_ULTRA_QCOM
-	if (fp_dev->fw_ipc.work_init) {
-		if (fp_dev->fw_ipc.irq_enabled) {
-			disable_irq_wake(fp_dev->fw_ipc.irq);
-			pr_debug("disable IPC irq wake\n");
-		}
-	}
+	if (fp_ipc_wake && !disable_irq_wake(d->fw_ipc.irq))
+		fp_ipc_wake = false;
 #endif
-	if (fp_dev->irq_request) {
-		if (fp_dev->irq_enabled) {
-			disable_irq_wake(fp_dev->irq_num);
-			pr_debug("disable irq wake\n");
-		}
-	}
+	if (fp_irq_wake && !disable_irq_wake(d->irq_num))
+		fp_irq_wake = false;
 	return 0;
 }
 

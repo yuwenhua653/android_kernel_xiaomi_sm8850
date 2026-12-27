@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Only appended to QEMU's overlay. Pin 3 belongs to the power key. */
+&{/} {
+	vm_fp_rail: vm-fp-3v3 {
+		compatible = "regulator-fixed";
+		regulator-name = "mock-fp-3v3";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	vm-fingerprint {
+		compatible = "xiaomi,xiaomi-fp";
+		xiaomi,gpio_irq = <VM_PL061 2 0>;
+		xiaomi,gpio_ipc = <VM_PL061 2 0>;
+		xiaomi,vendor_names = "VM_P11U";
+		intr2-default-electrical = <1 1>;
+		intr2-pin-enable;
+		intr2-side-config = "TIC";
+		fp_3v3_vreg-supply = <&vm_fp_rail>;
+		netlink-event = <25>;
+		pinctrl-names = "irq_default";
+		pinctrl-0 = <>;
+	};
+};

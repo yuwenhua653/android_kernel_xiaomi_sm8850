@@ -94,7 +94,9 @@ static int netlink_unicast(struct sock *sk, struct sk_buff *skb, u32 peer, int f
 
 struct inode { int minor; };
 struct file { struct inode inode; void *private_data; };
-static struct file *fp_irq_owner;
+static struct file *fp_irq_owner, *fp_session_owner;
+static bool fp_irq_wake;
+#define disable_irq_wake(n) 0
 static unsigned int fp_open_count;
 static int fp_irq_lock;
 static DEFINE_MUTEX(device_list_lock);
