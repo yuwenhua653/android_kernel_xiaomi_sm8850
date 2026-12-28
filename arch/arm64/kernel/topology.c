@@ -119,6 +119,32 @@ static inline bool freq_counters_valid(int cpu)
 	return true;
 }
 
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && defined(CONFIG_ARM64_AMU_EXTN)
+/*
+ * Match freq_counters_valid() without printk in the scheduler. The local
+ * references are seeded only after cpu_amu_enable() has applied the
+ * broken CORE/CONST counter errata checks. No remote callbacks or probing
+ * on guest configurations. Callers must hold their local rq lock.
+ */
+bool nezha_camera_amu_local(u64 *cycles, u64 *stalls);
+
+bool nezha_camera_amu_local(u64 *cycles, u64 *stalls)
+{
+	int cpu = raw_smp_processor_id();
+
+	if (IS_ENABLED(CONFIG_GUNYAH_GUEST) || IS_ENABLED(CONFIG_QTI_VM) ||
+	    !irqs_disabled() || !cycles || !stalls ||
+	    !cpu_has_amu_feat(cpu) || !this_cpu_read(arch_core_cycles_prev) ||
+	    !this_cpu_read(arch_const_cycles_prev))
+		return false;
+
+	*cycles = read_corecnt();
+	*stalls = read_sysreg_s(SYS_AMEVCNTR0_MEM_STALL);
+	return *cycles && *stalls;
+}
+EXPORT_SYMBOL_GPL(nezha_camera_amu_local);
+#endif
+
 void freq_inv_set_max_ratio(int cpu, u64 max_rate)
 {
 	u64 ratio, ref_rate = arch_timer_get_rate();

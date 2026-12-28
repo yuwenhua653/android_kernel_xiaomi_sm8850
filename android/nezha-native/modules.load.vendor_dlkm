@@ -96,6 +96,8 @@ sps_drv.ko
 altmode-glink.ko
 cpuss_telemetry.ko
 eud.ko
+bwmon.ko
+memlat.ko
 msm_performance.ko
 panel_event_notifier.ko
 pcie-pdc.ko
@@ -192,6 +194,9 @@ btfmcodec.ko
 bt_fm_swr.ko
 spi_cnss_proto.ko
 camera.ko
+cameralog.ko
+cameramsger.ko
+mi_cam.ko
 smem-mailbox.ko
 gsim.ko
 ipam.ko

@@ -21,6 +21,10 @@
 #include <linux/slab.h>
 #include <linux/irq.h>
 #include <linux/cpu_pm.h>
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+#include <linux/suspend.h>
+#include <linux/workqueue.h>
+#endif
 #include <linux/cpu.h>
 #include <linux/of_fdt.h>
 #include <linux/of_device.h>
@@ -195,6 +199,13 @@ struct memlat_mon {
 	bool				is_compute;
 	u32				index;
 	struct mutex			sysfs_lock;
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	struct notifier_block		min_freq_pm;
+	struct work_struct		min_freq_work;
+	u32				pending_min_freq;
+	bool				min_freq_suspended;
+	bool				min_freq_pending;
+#endif
 };
 
 struct memlat_group {
@@ -369,6 +380,125 @@ static ssize_t store_##name(struct kobject *kobj,                      \
 		return count;                                                   \
 }
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+/*
+ * Perf clients can write min_freq while other tasks are still thawing.
+ * Coalesce CPUCP requests until PM_POST_SUSPEND, including aborted sleeps.
+ * Keep min_freq at the last committed vote until SCMI accepts the new one.
+ * Lock order for submissions: memlat_lock, then the monitor's sysfs_lock.
+ */
+static int nezha_set_min_freq_locked(struct memlat_mon *mon, u32 freq)
+{
+	const struct qcom_scmi_vendor_ops *ops = memlat_data->ops;
+	struct memlat_group *grp = mon->memlat_grp;
+	struct scalar_param_msg msg;
+	int ret;
+
+	freq = clamp(freq, grp->hw_min_freq, mon->max_freq);
+	if ((mon->type & CPUCP_MON) && ops) {
+		msg.hw_type = grp->hw_type;
+		msg.mon_idx = mon->index;
+		msg.val = freq;
+		ret = ops->set_param(memlat_data->ph, &msg, MEMLAT_ALGO_STR,
+				     MEMLAT_SET_MIN_FREQ, sizeof(msg));
+		if (ret < 0)
+			return ret;
+	}
+
+	mon->min_freq = freq;
+	return 0;
+}
+
+static void nezha_min_freq_replay(struct work_struct *work)
+{
+	struct memlat_mon *mon = container_of(work, struct memlat_mon, min_freq_work);
+	int ret;
+
+	mutex_lock(&memlat_lock);
+	mutex_lock(&mon->sysfs_lock);
+	/* A new write supersedes this work. Another suspend keeps it pending. */
+	if (mon->min_freq_pending && !mon->min_freq_suspended) {
+		mon->min_freq_pending = false;
+		if (memlat_data->ops)
+			ret = nezha_set_min_freq_locked(mon, mon->pending_min_freq);
+		else
+			ret = -ENODEV;
+		if (ret < 0)
+			dev_err_ratelimited(mon->dev, "deferred min_freq failed: %d\n", ret);
+	}
+	mutex_unlock(&mon->sysfs_lock);
+	mutex_unlock(&memlat_lock);
+}
+
+static int nezha_min_freq_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct memlat_mon *mon = container_of(nb, struct memlat_mon, min_freq_pm);
+
+	if (event != PM_SUSPEND_PREPARE && event != PM_POST_SUSPEND)
+		return NOTIFY_DONE;
+
+	/* This is a blocking PM notifier. Do not issue SCMI commands here. */
+	mutex_lock(&mon->sysfs_lock);
+	mon->min_freq_suspended = event == PM_SUSPEND_PREPARE;
+	if (!mon->min_freq_suspended && mon->min_freq_pending)
+		queue_work(memlat_data->memlat_wq, &mon->min_freq_work);
+	mutex_unlock(&mon->sysfs_lock);
+	return NOTIFY_OK;
+}
+
+static void nezha_min_freq_unregister(void *data)
+{
+	struct memlat_mon *mon = data;
+
+	unregister_pm_notifier(&mon->min_freq_pm);
+	cancel_work_sync(&mon->min_freq_work);
+	mutex_lock(&mon->sysfs_lock);
+	mon->min_freq_suspended = false;
+	mon->min_freq_pending = false;
+	mutex_unlock(&mon->sysfs_lock);
+}
+
+static int nezha_min_freq_register(struct memlat_mon *mon)
+{
+	int ret;
+
+	INIT_WORK(&mon->min_freq_work, nezha_min_freq_replay);
+	mon->min_freq_pm.notifier_call = nezha_min_freq_notify;
+	ret = register_pm_notifier(&mon->min_freq_pm);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(mon->dev, nezha_min_freq_unregister, mon);
+}
+
+static ssize_t store_min_freq(struct kobject *kobj,
+			      struct attribute *attr, const char *buf,
+			      size_t count)
+{
+	struct memlat_mon *mon = to_memlat_mon(kobj);
+	unsigned int freq;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &freq);
+	if (ret < 0)
+		return ret;
+
+	mutex_lock(&memlat_lock);
+	mutex_lock(&mon->sysfs_lock);
+	if (mon->min_freq_suspended && memlat_data->ops) {
+		mon->pending_min_freq = freq;
+		mon->min_freq_pending = true;
+	} else {
+		mon->min_freq_pending = false;
+		ret = nezha_set_min_freq_locked(mon, freq);
+	}
+	mutex_unlock(&mon->sysfs_lock);
+	mutex_unlock(&memlat_lock);
+
+	if (ret < 0)
+		return ret;
+	return count;
+}
+#else
 static ssize_t store_min_freq(struct kobject *kobj,
 			struct attribute *attr, const char *buf,
 			size_t count)
@@ -402,6 +532,7 @@ static ssize_t store_min_freq(struct kobject *kobj,
 	mutex_unlock(&mon->sysfs_lock);
 	return count;
 }
+#endif
 
 static ssize_t store_max_freq(struct kobject *kobj,
 			struct attribute *attr, const char *buf,
@@ -417,9 +548,15 @@ static ssize_t store_max_freq(struct kobject *kobj,
 	ret = kstrtouint(buf, 10, &freq);
 	if (ret < 0)
 		return ret;
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	/* Serialize the floor check with a queued CPUCP replay. */
+	mutex_lock(&mon->sysfs_lock);
+#endif
 	freq = max(freq, mon->min_freq);
 	freq = min(freq, grp->hw_max_freq);
+#ifndef CONFIG_TARGET_PRODUCT_NEZHA
 	mutex_lock(&mon->sysfs_lock);
+#endif
 	if ((mon->type & CPUCP_MON) && ops) {
 		msg.hw_type = grp->hw_type;
 		msg.mon_idx = mon->index;
@@ -2086,6 +2223,11 @@ static int memlat_mon_probe(struct platform_device *pdev)
 	mon->min_freq = memlat_grp->hw_min_freq;
 	mon->max_freq = memlat_grp->hw_max_freq;
 	mon->cur_freq = mon->min_freq;
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	/* Initialize these before kobject_init_and_add exposes the sysfs files. */
+	mon->index = memlat_grp->num_inited_mons;
+	mutex_init(&mon->sysfs_lock);
+#endif
 
 	if (mon->is_compute)
 		ret = kobject_init_and_add(&mon->kobj, &compute_mon_ktype,
@@ -2099,8 +2241,18 @@ static int memlat_mon_probe(struct platform_device *pdev)
 		goto unlock_out;
 	}
 
+#ifdef CONFIG_TARGET_PRODUCT_NEZHA
+	memlat_grp->num_inited_mons++;
+	if (mon->type & CPUCP_MON) {
+		int pm_ret = nezha_min_freq_register(mon);
+
+		if (pm_ret)
+			dev_warn(dev, "min_freq PM hook unavailable: %d\n", pm_ret);
+	}
+#else
 	mon->index = memlat_grp->num_inited_mons++;
 	mutex_init(&mon->sysfs_lock);
+#endif
 unlock_out_init:
 	if (memlat_grps_and_mons_inited()) {
 		memlat_data->inited = true;

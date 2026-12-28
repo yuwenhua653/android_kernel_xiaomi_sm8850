@@ -219,6 +219,8 @@ sps_drv.ko
 altmode-glink.ko
 cpuss_telemetry.ko
 eud.ko
+bwmon.ko
+memlat.ko
 msm_performance.ko
 panel_event_notifier.ko
 pcie-pdc.ko

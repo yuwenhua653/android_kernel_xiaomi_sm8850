@@ -25,6 +25,9 @@
 #include "walt.h"
 #include "trace.h"
 #include "sysctl_walt_stats.h"
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && defined(CONFIG_ARM64_AMU_EXTN)
+#include "nezha_cam_walt.h"
+#endif
 
 const char *task_event_names[] = {
 	"PUT_PREV_TASK",
@@ -2510,11 +2513,21 @@ done:
 	trace_sched_update_history(rq, p, runtime, samples, event, wrq, wts, trailblazer_demand);
 }
 
-static u64 add_to_task_demand(struct rq *rq, struct task_struct *p, u64 delta)
+static inline u64 walt_camera_demand(u64 delta, unsigned int pct)
+{
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && defined(CONFIG_ARM64_AMU_EXTN)
+	if (unlikely(pct))
+		return delta - mult_frac(delta, pct, 100);
+#endif
+	return delta;
+}
+
+static u64 add_to_task_demand(struct rq *rq, struct task_struct *p, u64 delta,
+			      unsigned int camera_pct)
 {
 	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
 
-	delta = scale_exec_time(delta, rq, wts);
+	delta = walt_camera_demand(scale_exec_time(delta, rq, wts), camera_pct);
 	wts->sum += delta;
 	if (unlikely(wts->sum > sched_ravg_window))
 		wts->sum = sched_ravg_window;
@@ -2573,7 +2586,7 @@ static u64 add_to_task_demand(struct rq *rq, struct task_struct *p, u64 delta)
  * depends on it!
  */
 static u64 update_task_demand(struct task_struct *p, struct rq *rq,
-			       int event, u64 wallclock)
+			       int event, u64 wallclock, unsigned int camera_pct)
 {
 	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
 	struct walt_related_thread_group *rtg = wts->grp;
@@ -2612,7 +2625,7 @@ static u64 update_task_demand(struct task_struct *p, struct rq *rq,
 		 * The simple case - busy time contained within the existing
 		 * window.
 		 */
-		return add_to_task_demand(rq, p, wallclock - mark_start);
+		return add_to_task_demand(rq, p, wallclock - mark_start, camera_pct);
 	}
 
 	/*
@@ -2624,12 +2637,13 @@ static u64 update_task_demand(struct task_struct *p, struct rq *rq,
 	window_start -= (u64)nr_full_windows * (u64)window_size;
 
 	/* Process (window_start - mark_start) first */
-	runtime = add_to_task_demand(rq, p, window_start - mark_start);
+	runtime = add_to_task_demand(rq, p, window_start - mark_start, camera_pct);
 
 	/* Push new sample(s) into task's demand history */
 	update_history(rq, p, wts->sum, 1, event);
 	if (nr_full_windows) {
-		u64 scaled_window = scale_exec_time(window_size, rq, wts);
+		u64 scaled_window = walt_camera_demand(
+			scale_exec_time(window_size, rq, wts), camera_pct);
 		int exmples = nr_full_windows;
 
 		if (nr_full_windows > RAVG_HIST_SIZE)
@@ -2646,7 +2660,7 @@ static u64 update_task_demand(struct task_struct *p, struct rq *rq,
 
 	/* Process (wallclock - window_start) next */
 	mark_start = window_start;
-	runtime += add_to_task_demand(rq, p, wallclock - mark_start);
+	runtime += add_to_task_demand(rq, p, wallclock - mark_start, camera_pct);
 
 	return runtime;
 }
@@ -2933,6 +2947,7 @@ static void walt_update_task_ravg(struct task_struct *p, struct rq *rq, int even
 	int this_cpu_runs_window_rollover;
 	bool old_lrb_pipeline_task_state;
 	bool old_lrb_pipeline_cpu_state;
+	unsigned int camera_pct = 0;
 	struct walt_rq *wrq = &per_cpu(walt_rq, cpu_of(rq));
 	struct walt_task_struct *wts = (struct walt_task_struct *)android_task_vendor_data(p);
 #ifdef TRACEHOOK_INST_CNT
@@ -2970,7 +2985,11 @@ static void walt_update_task_ravg(struct task_struct *p, struct rq *rq, int even
 	}
 
 	update_task_rq_cpu_cycles(p, rq, event, wallclock, irqtime);
-	update_task_demand(p, rq, event, wallclock);
+#if defined(CONFIG_TARGET_PRODUCT_NEZHA) && defined(CONFIG_ARM64_AMU_EXTN)
+	camera_pct = nezha_cam_percent(p, cpu_of(rq), event, wts->mark_start,
+				       wallclock, irqtime);
+#endif
+	update_task_demand(p, rq, event, wallclock, camera_pct);
 	update_cpu_busy_time(p, rq, event, wallclock, irqtime);
 	update_task_pred_demand(rq, p, event);
 	update_busy_bitmap(p, rq, event, wallclock);
