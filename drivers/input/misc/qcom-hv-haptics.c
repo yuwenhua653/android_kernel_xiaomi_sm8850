@@ -3478,14 +3478,14 @@ static int haptics_upload_effect(struct input_dev *dev,
 		amplitude = tmp / 0x7fff;
 		dev_dbg(chip->dev, "upload constant effect, length = %dms, amplitude = %#x\n",
 				length_ms, amplitude);
-		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
-		haptics_load_constant_effect(chip, amplitude);
+		rc = haptics_load_constant_effect(chip, amplitude);
 		if (rc < 0) {
 			dev_err(chip->dev, "set direct play failed, rc=%d\n",
 					rc);
 			goto restore;
 		}
-
+		/* Keep the upload watchdog, but never arm it for a failed load. */
+		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
 		break;
 	case FF_PERIODIC:
 		if (effect->u.periodic.waveform != FF_CUSTOM) {
@@ -3569,13 +3569,20 @@ auto_suspend:
 static int haptics_playback(struct input_dev *dev, int effect_id, int val)
 {
 	struct haptics_chip *chip = input_get_drvdata(dev);
+	int rc;
 
 	dev_dbg(chip->dev, "playback val = %d\n", val);
-	if (!!val) {
+	if (val) {
 		if (chip->config.measure_lra_impedance && chip->visense_enabled)
 			chip->pattern_start_time = ktime_get_boottime();
 
-		return haptics_enable_play(chip, true);
+		rc = haptics_enable_play(chip, true);
+		/* input_ff_event() does not pass the result back to evdev. */
+		if (rc < 0)
+			dev_err_once(chip->dev, "Myron FF PLAY_EN failed, rc=%d\n", rc);
+		else
+			dev_info_once(chip->dev, "Myron FF PLAY_EN written\n");
+		return rc;
 	}
 
 	return 0;
@@ -5414,9 +5421,9 @@ static int haptics_parse_dt(struct haptics_chip *chip)
 	}
 
 	chip->fifo_empty_irq = platform_get_irq_byname(pdev, "fifo-empty");
-	if (!chip->fifo_empty_irq) {
-		dev_err(chip->dev, "Get fifo-empty IRQ failed\n");
-		rc = -EINVAL;
+	if (chip->fifo_empty_irq <= 0) {
+		/* Preserve -EPROBE_DEFER before requesting the threaded IRQ. */
+		rc = chip->fifo_empty_irq ?: -ENXIO;
 		goto free_pbs;
 	}
 

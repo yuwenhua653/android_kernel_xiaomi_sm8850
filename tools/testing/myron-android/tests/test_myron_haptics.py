@@ -31,7 +31,9 @@ code=r'''
 typedef uint32_t u32;
 typedef uint8_t u8;
 struct haptics_chip {
- struct {u32 t_lra_us;} config;
+ struct {u32 t_lra_us; bool measure_lra_impedance;} config;
+ bool visense_enabled;
+ int pattern_start_time;
  u32 max_vmax_mv, cfg_addr_base;
  bool is_hv_haptics;
 };
@@ -58,11 +60,92 @@ static int haptics_check_hpwr_status(struct haptics_chip *c)
 '''
 for func in ('get_fifo_play_length_us','haptics_convert_sample_period','__haptics_set_vmax_mv'):
     code+=section('static int '+func+'(', '\n}')
+# Exercise the driver's real IRQ error path and FF_CONSTANT branch with fake I/O.
+code+=r'''
+#define EPROBE_DEFER 517
+#define platform_get_irq_byname(pdev,name) (pdev)
+static int try_irq(int pdev)
+{
+ struct {int fifo_empty_irq;} state, *chip = &state;
+ int rc;
+'''
+code+=section('chip->fifo_empty_irq = platform_get_irq_byname(', '\n\t}')
+code+=r'''
+ return 0;
+free_pbs:
+ return rc;
+}
+
+typedef int16_t s16;
+enum {FF_CONSTANT=0x52};
+static int load_rc, timer_ms;
+#define get_direct_play_max_amplitude(c) 255U
+#define msecs_to_jiffies(ms) (ms)
+#define schedule_delayed_work(work,delay) (timer_ms=(delay))
+static int haptics_load_constant_effect(struct haptics_chip *c, u8 amplitude)
+{
+ assert(c && amplitude==255 && !timer_ms);
+ return load_rc;
+}
+static int try_constant(struct haptics_chip *chip)
+{
+ struct {struct {u32 length;} replay; struct {struct {s16 level;} constant;} u;} e={
+     .replay.length=25,.u.constant.level=0x7fff}, *effect=&e;
+ u32 length_ms,tmp;
+ s16 level;
+ u8 amplitude;
+ int rc=0;
+ switch (FF_CONSTANT) {
+'''
+code+=section('case FF_CONSTANT:', '\n\t\tbreak;')
+code+=r'''
+ }
+ return 0;
+restore:
+ return rc;
+}
+
+static int play_rc, started, errors;
+struct input_dev {struct haptics_chip *chip;};
+#define input_get_drvdata(d) ((d)->chip)
+#define ktime_get_boottime() 42
+#define dev_info_once(...) (started++)
+#define dev_err_once(...) (errors++)
+static int haptics_enable_play(struct haptics_chip *chip, bool en)
+{
+ assert(chip && en);
+ return play_rc;
+}
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+'''
+code+=section('static int haptics_playback(', '\n}')
+code+=r'''
+#pragma GCC diagnostic pop
+static void test_ff(struct haptics_chip *chip)
+{
+ struct input_dev dev={chip};
+ assert(try_irq(-EPROBE_DEFER)==-EPROBE_DEFER);
+ assert(try_irq(-ENXIO)==-ENXIO && try_irq(0)==-ENXIO && !try_irq(47));
+ load_rc=-EBUSY;
+ assert(try_constant(chip)==-EBUSY && timer_ms==0);
+ load_rc=-EIO;
+ assert(try_constant(chip)==-EIO && timer_ms==0);
+ load_rc=0;
+ assert(!try_constant(chip) && timer_ms==25);
+ assert(!haptics_playback(&dev,0,0) && !started && !errors);
+ play_rc=-EIO;
+ assert(haptics_playback(&dev,0,1)==-EIO && !started && errors==1);
+ play_rc=0;
+ assert(!haptics_playback(&dev,0,1) && started==1 && errors==1);
+}
+'''
 code+=r'''
 int main(void)
 {
  struct haptics_chip c={.config={.t_lra_us=0x16fa},.cfg_addr_base=0xf000,.max_vmax_mv=MAX_HV_VMAX_MV,.is_hv_haptics=true};
  u8 samples[]={1,1,0,0};
+ test_ff(&c);
  for (int i=0;i<=BRAKE_CAL_SCALAR;i++)assert(strcmp(haptics_status_name(i),"UNKNOWN"));
  assert(!strcmp(haptics_status_name(0x8003),"CLAMPED_DUTY_CYCLE_STS"));
  assert(!strcmp(haptics_status_name(0x8005),"FIFO_REAL_TIME_STS"));
@@ -98,6 +181,6 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-fsanitize=undefined','-fno-sanitize-recover=all','-x','c','-','-o',elf],
                    input=code,text=True,check=True)
     subprocess.run([elf],check=True)
-print('PASS PMIH010x status names, FF registration contract, FIFO duration, sample rates, voltage caps and I/O error propagation')
+print('PASS PMIH010x status names, FF registration contract, FIFO duration, sample rates, voltage caps, IRQ deferral, direct upload and playback errors')
 assert driver.count('IRQF_ONESHOT | IRQF_NO_AUTOEN, "fifo-empty"')==2
 assert driver.count('disable_irq_nosync(chip->fifo_empty_irq)')==1
