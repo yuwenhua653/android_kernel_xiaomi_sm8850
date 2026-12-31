@@ -23,6 +23,8 @@ code=r'''
 #include <stdint.h>
 #include <errno.h>
 #include <stddef.h>
+#include <string.h>
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
 #define dev_dbg(...) ((void)0)
 #define dev_err(...) ((void)0)
 #define USEC_PER_SEC 1000000U
@@ -34,6 +36,8 @@ struct haptics_chip {
  bool is_hv_haptics;
 };
 '''
+code+=section('enum hap_status_sel {','\n};')
+code+=section('static const char *haptics_status_name(', '\n}')
 code+=section('enum s_period {','\n};')+section('struct fifo_cfg {','\n};')
 code+=section('#define is_between(', '\n\n')
 for k in ('F_LRA_VARIATION_HZ','VMAX_HV_STEP_MV','VMAX_MV_STEP_MV','MAX_HV_VMAX_MV','MAX_MV_VMAX_MV','HAP_CFG_VMAX_REG'):
@@ -59,6 +63,13 @@ int main(void)
 {
  struct haptics_chip c={.config={.t_lra_us=0x16fa},.cfg_addr_base=0xf000,.max_vmax_mv=MAX_HV_VMAX_MV,.is_hv_haptics=true};
  u8 samples[]={1,1,0,0};
+ for (int i=0;i<=BRAKE_CAL_SCALAR;i++)assert(strcmp(haptics_status_name(i),"UNKNOWN"));
+ assert(!strcmp(haptics_status_name(0x8003),"CLAMPED_DUTY_CYCLE_STS"));
+ assert(!strcmp(haptics_status_name(0x8005),"FIFO_REAL_TIME_STS"));
+ assert(!strcmp(haptics_status_name(0x8006),"AUTO_BRAKE_CAL_STS"));
+ assert(!strcmp(haptics_status_name(8),"UNKNOWN"));
+ assert(!strcmp(haptics_status_name(0x8004),"UNKNOWN"));
+ assert(!strcmp(haptics_status_name((enum hap_status_sel)-1),"UNKNOWN"));
  struct fifo_cfg fifo={.num_s=4,.samples=samples,.period_per_s=T_LRA};
  assert(get_fifo_play_length_us(NULL,1)==-EINVAL);
  assert(get_fifo_play_length_us(&fifo,5882)==11764);
@@ -87,6 +98,6 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-fsanitize=undefined','-fno-sanitize-recover=all','-x','c','-','-o',elf],
                    input=code,text=True,check=True)
     subprocess.run([elf],check=True)
-print('PASS PMIH010x FF registration contract, FIFO duration, sample rates, voltage caps and I/O error propagation')
+print('PASS PMIH010x status names, FF registration contract, FIFO duration, sample rates, voltage caps and I/O error propagation')
 assert driver.count('IRQF_ONESHOT | IRQF_NO_AUTOEN, "fifo-empty"')==2
 assert driver.count('disable_irq_nosync(chip->fifo_empty_irq)')==1
