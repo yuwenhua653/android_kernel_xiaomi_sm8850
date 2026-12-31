@@ -695,7 +695,7 @@ static void mca_quick_charge_stop_charging(struct mca_quick_charge_info *info)
 	memset(info->proc_data.cur_stage, 0, sizeof(info->proc_data.cur_stage));
 	memset(&(info->proc_data.secure_info), 0,
 	       sizeof(info->proc_data.secure_info));
-	if (info->master_batt_close) {
+	if (info->support_base_flip && info->master_batt_close) {
 		int term_volt = mca_get_client_vote(info->term_volt_voter,
 						    "jeita");
 
@@ -706,7 +706,8 @@ static void mca_quick_charge_stop_charging(struct mca_quick_charge_info *info)
 			       true, info->base_close_curr);
 		info->master_batt_close = false;
 	}
-	(void)mca_rerun_election(info->flip_charge_curr_voter);
+	if (info->support_base_flip)
+		(void)mca_rerun_election(info->flip_charge_curr_voter);
 	if (info->proc_data.charge_flag != MCA_QUICK_CHG_STS_CHARGE_DONE)
 		info->proc_data.charge_flag = MCA_QUICK_CHG_STS_NO_CHARGING;
 }
@@ -4556,6 +4557,10 @@ static void update_batt_para(struct mca_quick_charge_info *info)
 	int cc[FG_SITE_MAX] = { 0 };
 	int i, j;
 
+	/* Only foldable packs have cycle-dependent base/flip tables. */
+	if (!info->support_base_flip)
+		return;
+
 	(void)platform_fg_ops_get_cyclecount(FG_IC_SLAVE, &cc[FG_IC_SLAVE]);
 	(void)platform_fg_ops_get_cyclecount(FG_IC_MASTER, &cc[FG_IC_MASTER]);
 	mca_log_err("base_flip_cc, update_batt_para, master:%d, slave:%d\n",
@@ -4997,8 +5002,6 @@ static int mca_quick_charge_parse_dt(struct mca_quick_charge_info *info)
 				MCA_QUICK_CHG_SWITCH_PMIC_TH);
 	info->has_gbl_batt_para =
 		of_property_read_bool(node, "has-global-batt-para");
-	info->support_base_flip =
-		of_property_read_bool(node, "support-base-flip");
 	info->pmic_single_cp_chg =
 		of_property_read_bool(node, "pmic_single_cp_chg");
 	(void)mca_parse_dts_u32(node, "pmic_fv_compensation",
@@ -6138,11 +6141,16 @@ static int mca_quick_charge_probe(struct platform_device *pdev)
 		return mca_quick_charge_diag_finish("voter_term_volt",
 						     -EPROBE_DEFER, -ENOENT);
 	}
-	info->flip_charge_curr_voter = mca_find_votable("flip_charge_curr");
-	if (!info->flip_charge_curr_voter) {
-		mca_log_info("get flip_charge_curr voter fail, wait for it\n");
-		return mca_quick_charge_diag_finish("voter_flip_charge_curr",
-						     -EPROBE_DEFER, -ENOENT);
+	/* JEITA creates this voter asynchronously. Require it only on
+	 * base/flip packs, before allocating any battery tables.
+	 */
+	info->support_base_flip =
+		of_property_read_bool(pdev->dev.of_node, "support-base-flip");
+	if (info->support_base_flip) {
+		info->flip_charge_curr_voter = mca_find_votable("flip_charge_curr");
+		if (!info->flip_charge_curr_voter)
+			return mca_quick_charge_diag_finish("voter_flip_charge_curr",
+							    -EPROBE_DEFER, -ENOENT);
 	}
 
 	info->dev = &pdev->dev;

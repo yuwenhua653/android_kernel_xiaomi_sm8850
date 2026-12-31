@@ -13,6 +13,16 @@ menuconfig INPUT_MISC
 
 if INPUT_MISC
 
+config INPUT_QCOM_HV_HAPTICS
+	tristate "Qualcomm high-voltage force feedback on Myron"
+	depends on TARGET_PRODUCT_MYRON && OF && MFD_SPMI_PMIC
+	depends on REGULATOR && NVMEM_SPMI_SDAM && QCOM_RPROC_COMMON
+	depends on QTI_BATTERY_CHARGER || !QTI_BATTERY_CHARGER
+	help
+	  Support the PMIH010x LRA via the input force-feedback interface.
+	  This is separate from the audio SoundWire slave. The module
+	  name is qcom-hv-haptics.
+
 config INPUT_88PM860X_ONKEY
 	tristate "88PM860x ONKEY support"
 	depends on MFD_88PM860X
