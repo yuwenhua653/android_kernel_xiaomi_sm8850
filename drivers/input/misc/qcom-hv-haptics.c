@@ -860,6 +860,15 @@ enum myron_ff_mode {
 };
 
 struct myron_ff_stats {
+	u64 start_us;
+	u64 last_erase_us;
+	u64 burst_us;
+	u64 prev_burst_us;
+	u32 burst_count;
+	u32 run_us;
+	u32 end;
+	u32 gain;
+	int gain_rc;
 	u32 count[8];
 	u32 mode;
 	u32 id;
@@ -2910,14 +2919,58 @@ static void myron_ff_loaded(struct haptics_chip *chip, enum myron_ff_mode mode,
 	ff->request = request;
 	ff->duration_us = duration_us;
 	ff->target_mv = target_mv;
+	WRITE_ONCE(ff->start_us, 0);
+	ff->run_us = 0;
+	ff->end = 0;
+	ff->gain = 0;
+	ff->gain_rc = 0;
 	WRITE_ONCE(ff->play_rc, -ENODATA);
+}
+
+/* Under play.lock. Measure software requests, not actuator movement. */
+static void myron_ff_stopping(struct haptics_chip *chip, u32 end)
+{
+	struct myron_ff_stats *ff = &chip->ff_stats;
+	u64 start = READ_ONCE(ff->start_us);
+	u64 now = ktime_to_us(ktime_get_boottime());
+
+	if (!ff->mode || ff->end)
+		return;
+	ff->end = end;
+	if (start && now >= start && now - start <= U32_MAX &&
+	    READ_ONCE(ff->play_rc) == 0)
+		ff->run_us = now - start;
+}
+
+/*
+ * Catch closely spaced effects after two seconds of quiet, independent of
+ * their IDs or caller. Limit to three summaries in 200 ms, twice per 30 s.
+ * Keep the original logarithmic sampling for continuous use.
+ */
+static u32 myron_ff_burst(struct myron_ff_stats *ff)
+{
+	u64 last = ff->last_erase_us;
+	u64 start = READ_ONCE(ff->start_us);
+
+	ff->last_erase_us = ktime_to_us(ktime_get_boottime());
+	if (!start || start < last || start > ff->last_erase_us)
+		return 0;
+	if (start - last >= 2 * USEC_PER_SEC &&
+	    (!ff->prev_burst_us || start - ff->prev_burst_us >= 30 * USEC_PER_SEC)) {
+		ff->prev_burst_us = ff->burst_us;
+		ff->burst_us = start;
+		ff->burst_count = 0;
+	}
+	if (ff->burst_us && start - ff->burst_us <= 200000 && ff->burst_count < 3)
+		return ++ff->burst_count;
+	return 0;
 }
 
 static void myron_ff_summary(struct haptics_chip *chip, int erase_rc)
 {
 	struct myron_ff_stats *ff = &chip->ff_stats;
 	struct haptics_play_info *play = &chip->play;
-	u32 bucket = ff->mode, count, samples = 0, written = 0, cancelled = 0;
+	u32 bucket = ff->mode, count, burst, samples = 0, written = 0, cancelled = 0;
 
 	if (!bucket || bucket > MYRON_FF_PRIMITIVE)
 		return;
@@ -2930,9 +2983,10 @@ static void myron_ff_summary(struct haptics_chip *chip, int erase_rc)
 	else if (ff->mode == MYRON_FF_CUSTOM && ff->duration_us >= 40000)
 		bucket = 7;
 
-	/* At most 32 reports per bucket, no logging from the FIFO IRQ. */
+	/* No logging from the FIFO IRQ. */
 	count = ++ff->count[bucket];
-	if (count && !(count & (count - 1))) {
+	burst = myron_ff_burst(ff);
+	if (count && (burst || !(count & (count - 1)))) {
 		if (play->pattern_src == FIFO && play->effect && play->effect->fifo) {
 			samples = play->effect->fifo->num_s;
 			written = play->fifo_status.samples_written;
@@ -2940,10 +2994,12 @@ static void myron_ff_summary(struct haptics_chip *chip, int erase_rc)
 		}
 		dev_info(chip->dev, "Myron FF summary mode=%u src=%u id=%u count=%u "
 			 "request=%d us=%u target_mv=%u programmed_mv=%u samples=%u "
-			 "written=%u cancelled=%u play_rc=%d erase_rc=%d\n",
+			 "written=%u cancelled=%u play_rc=%d erase_rc=%d "
+			 "run_us=%u end=%u gain=%u gain_rc=%d burst=%u\n",
 			 ff->mode, play->pattern_src, ff->id, count, ff->request,
 			 ff->duration_us, ff->target_mv, READ_ONCE(ff->programmed_mv),
-			 samples, written, cancelled, READ_ONCE(ff->play_rc), erase_rc);
+			 samples, written, cancelled, READ_ONCE(ff->play_rc), erase_rc,
+			 ff->run_us, ff->end, ff->gain, ff->gain_rc, burst);
 	}
 	ff->mode = 0;
 }
@@ -3677,6 +3733,7 @@ static int haptics_playback(struct input_dev *dev, int effect_id, int val)
 		if (chip->config.measure_lra_impedance && chip->visense_enabled)
 			chip->pattern_start_time = ktime_get_boottime();
 
+		WRITE_ONCE(chip->ff_stats.start_us, ktime_to_us(ktime_get_boottime()));
 		rc = haptics_enable_play(chip, true);
 		WRITE_ONCE(chip->ff_stats.play_rc, rc);
 		/* input_ff_event() does not pass the result back to evdev. */
@@ -3784,6 +3841,7 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 			atomic_set(&play->fifo_status.cancelled, 1);
 		}
 
+		myron_ff_stopping(chip, 2); /* FIFO still active at erase */
 		rc = haptics_stop_fifo_play(chip);
 		if (rc < 0) {
 			dev_err(chip->dev, "stop FIFO playing failed, rc=%d\n",
@@ -3791,6 +3849,8 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 			goto restore;
 		}
 	} else {
+		if (play->pattern_src != FIFO)
+			myron_ff_stopping(chip, 3); /* non-FIFO erase */
 		if ((play->pattern_src == DIRECT_PLAY) &&
 		    (pattern_run_time >= FREQUENCY_DETECT_STABLE_US) &&
 		    chip->config.freq_det_in_play) {
@@ -3896,6 +3956,10 @@ static void haptics_set_gain_work(struct work_struct *work)
 	play->vmax_mv = ((u32)(gain * vmax_mv)) / 0x7fff;
 	rc = haptics_set_vmax_mv(chip, play->vmax_mv);
 report:
+	if (chip->ff_stats.mode) {
+		chip->ff_stats.gain = gain;
+		chip->ff_stats.gain_rc = rc;
+	}
 	if (rc < 0)
 		dev_err_once(chip->dev, "Myron FF gain failed src=%u value=%u rc=%d\n",
 			     play->pattern_src, gain, rc);
@@ -4703,6 +4767,7 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 			goto unlock;
 		}
 
+		myron_ff_stopping(chip, 1); /* empty IRQ confirmed FIFO drained */
 		rc = haptics_stop_fifo_play(chip);
 		if (rc < 0)
 			goto unlock;

@@ -32,7 +32,7 @@ typedef uint32_t u32;
 typedef uint8_t u8;
 #define WRITE_ONCE(field,value) ((field)=(value))
 struct haptics_chip {
- struct {u32 programmed_mv; int play_rc;} ff_stats;
+ struct {u32 programmed_mv; uint64_t start_us; int play_rc;} ff_stats;
  struct {u32 t_lra_us; bool measure_lra_impedance;} config;
  bool visense_enabled;
  int pattern_start_time;
@@ -113,6 +113,7 @@ static int play_rc, started, errors;
 struct input_dev {struct haptics_chip *chip;};
 #define input_get_drvdata(d) ((d)->chip)
 #define ktime_get_boottime() 42
+#define ktime_to_us(x) (x)
 #undef dev_info_once
 #define dev_info_once(...) (started++)
 #define dev_err_once(...) (errors++)
@@ -144,7 +145,7 @@ static void test_ff(struct haptics_chip *chip)
  assert(chip->ff_stats.play_rc==-EIO);
  play_rc=0;
  assert(!haptics_playback(&dev,0,1) && started==1 && errors==1);
- assert(!chip->ff_stats.play_rc);
+ assert(!chip->ff_stats.play_rc && chip->ff_stats.start_us==42);
 }
 '''
 code+=r'''
@@ -211,7 +212,7 @@ typedef uint8_t u8;
 enum { HAP525_HV=4, HAP530_HV=5 };
 #define WRITE_ONCE(field,value) ((field)=(value))
 struct haptics_chip {
- struct {u32 programmed_mv; int play_rc;} ff_stats;
+ struct {u32 programmed_mv; uint64_t start_us; int play_rc;} ff_stats;
     u16 cfg_addr_base, ptn_addr_base;
     u32 clamped_vmax_mv, max_vmax_mv;
     int hw_type, vmax_lock;
@@ -358,6 +359,12 @@ typedef int16_t s16;
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x,v) ((x)=(v))
 #define atomic_read(p) (*(p))
+typedef uint64_t u64;
+#define USEC_PER_SEC 1000000U
+#define U32_MAX UINT32_MAX
+static u64 clock_us;
+#define ktime_get_boottime() clock_us
+#define ktime_to_us(x) (x)
 static int lines;
 static char logline[512];
 #define dev_info(dev,...) do { lines++; snprintf(logline,sizeof(logline),__VA_ARGS__); } while(0)
@@ -375,8 +382,9 @@ struct haptics_play_info {
 };
 struct haptics_chip {struct myron_ff_stats ff_stats; struct haptics_play_info play;};
 '''
-for fn in ('myron_ff_loaded','myron_ff_summary'):
-    code+=section('static void '+fn+'(', '\n}')
+for fn in ('myron_ff_loaded','myron_ff_stopping','myron_ff_burst','myron_ff_summary'):
+    kind='u32' if fn=='myron_ff_burst' else 'void'
+    code+=section('static '+kind+' '+fn+'(', '\n}')
 code+=r'''
 int main(void)
 {
@@ -396,7 +404,7 @@ int main(void)
     assert(lines==10);
     assert(!strcmp(logline,"Myron FF summary mode=2 src=0 id=0 count=512 request=32767 us=39999 "
                     "target_mv=1286 programmed_mv=1250 samples=120 written=90 cancelled=1 "
-                    "play_rc=-5 erase_rc=-16\n"));
+                    "play_rc=-5 erase_rc=-16 run_us=0 end=0 gain=0 gain_rc=0 burst=0\n"));
     myron_ff_loaded(&c,MYRON_FF_CUSTOM,0,32767,40000,1286);
     myron_ff_summary(&c,0);
     assert(lines==11 && strstr(logline,"count=1 "));
@@ -414,6 +422,53 @@ int main(void)
     myron_ff_loaded(&c,MYRON_FF_DIRECT,0,12000,25000,1286);
     myron_ff_summary(&c,0);
     assert(lines==16 && strstr(logline,"mode=1 src=1 id=0 count=1 request=12000 us=25000 "));
+    c.play.pattern_src=FIFO;
+    c.play.effect=&effect;
+    c.ff_stats.count[2]=10;
+    lines=0;
+    for (unsigned int i=0; i<4; i++) {
+        clock_us=3000000 + 60000*i;
+        myron_ff_loaded(&c,MYRON_FF_CUSTOM,0,32767,16666,1286);
+        c.ff_stats.start_us=clock_us;
+        c.ff_stats.play_rc=0;
+        c.ff_stats.gain=16000;
+        c.ff_stats.gain_rc=-EIO;
+        clock_us+=16711;
+        myron_ff_stopping(&c,1);
+        clock_us+=5000;
+        myron_ff_stopping(&c,2);
+        myron_ff_summary(&c,0);
+        assert(c.ff_stats.end==1 && c.ff_stats.run_us==16711);
+    }
+    assert(lines==3 && strstr(logline,"count=13 "));
+    assert(strstr(logline,"run_us=16711 end=1 gain=16000 gain_rc=-5 burst=3"));
+    clock_us=6000000;
+    myron_ff_loaded(&c,MYRON_FF_CUSTOM,0,32767,16666,1286);
+    assert(c.ff_stats.gain==0 && !c.ff_stats.gain_rc);
+    c.ff_stats.start_us=clock_us;
+    c.ff_stats.play_rc=0;
+    clock_us+=8000;
+    myron_ff_stopping(&c,2);
+    myron_ff_summary(&c,0);
+    assert(lines==4 && strstr(logline,"count=15 "));
+    assert(strstr(logline,"run_us=8000 end=2 gain=0 gain_rc=0 burst=1"));
+    c.ff_stats.start_us=clock_us=6200001;
+    assert(!myron_ff_burst(&c.ff_stats));
+    c.ff_stats.start_us=clock_us=9000000;
+    assert(!myron_ff_burst(&c.ff_stats));
+    c.ff_stats.start_us=clock_us=33000000;
+    assert(myron_ff_burst(&c.ff_stats)==1);
+    c.ff_stats.start_us=clock_us=33200000;
+    assert(myron_ff_burst(&c.ff_stats)==2);
+    c.ff_stats.start_us=clock_us=33200001;
+    assert(!myron_ff_burst(&c.ff_stats));
+    c.ff_stats.start_us=clock_us=35200000;
+    assert(!myron_ff_burst(&c.ff_stats));
+    c.ff_stats.start_us=clock_us=38000000;
+    assert(myron_ff_burst(&c.ff_stats)==1);
+    myron_ff_loaded(&c,MYRON_FF_DIRECT,0,100,20000,1286);
+    myron_ff_stopping(&c,3);
+    assert(c.ff_stats.end==3 && !c.ff_stats.run_us);
     return 0;
 }
 '''
@@ -423,4 +478,4 @@ with tempfile.TemporaryDirectory() as tmp:
                     '-fsanitize=undefined','-fno-sanitize-recover=all','-x','c','-','-o',elf],
                    input=code,text=True,check=True)
     subprocess.run([elf],check=True)
-print('PASS bounded FF summaries, FIFO cancellation, distinct primitive and duration groups')
+print('PASS bounded FF summaries, quiet pairs, run and stop reasons, gain reset and FIFO cancellation')
