@@ -404,7 +404,7 @@ int main(void)
     assert(lines==10);
     assert(!strcmp(logline,"Myron FF summary mode=2 src=0 id=0 count=512 request=32767 us=39999 "
                     "target_mv=1286 programmed_mv=1250 samples=120 written=90 cancelled=1 "
-                    "play_rc=-5 erase_rc=-16 run_us=0 end=0 gain=0 gain_rc=0 burst=0\n"));
+                    "play_rc=-5 erase_rc=-16 run_us=0 end=0 gain=0 gain_rc=0 burst=0 fast_recheck=0\n"));
     myron_ff_loaded(&c,MYRON_FF_CUSTOM,0,32767,40000,1286);
     myron_ff_summary(&c,0);
     assert(lines==11 && strstr(logline,"count=1 "));
@@ -479,3 +479,188 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=code,text=True,check=True)
     subprocess.run([elf],check=True)
 print('PASS bounded FF summaries, quiet pairs, run and stop reasons, gain reset and FIFO cancellation')
+
+# Exercise IRQ -> erase with the real wait, play, stop and selection code.
+code=r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+typedef uint32_t u32;
+typedef uint8_t u8;
+typedef int atomic_t;
+#define atomic_read(p) (*(p))
+#define atomic_set(p,v) (*(p)=(v))
+static int atomic_cmpxchg(int *p,int old,int replacement) {
+    int seen=*p; if (old==seen) *p=replacement; return seen;
+}
+#define dev_dbg(...) ((void)0)
+#define dev_err(...) ((void)0)
+#define dev_warn(...) ((void)0)
+#define FIELD_PREP(mask,v) ((v)&(mask))
+#define schedule_delayed_work(...) assert(0)
+#define trace_qcom_haptics_play(...) ((void)0)
+#define kvfree(p) ((void)0)
+static int myron,hiz_error;
+#define IS_ENABLED(x) myron
+#define get_brake_play_length_us(b,t) 0U
+#define haptics_masked_write(c,b,r,m,v) ((void)(v),0)
+#define haptics_open_loop_drive_config(c,en) 0
+#define haptics_clear_fault(c) 0
+#define haptics_ignore_swr_play(c,en) ((void)0)
+#define haptics_fifo_empty_irq_config(c,en) ((c)->fifo_empty_irq_en=(en))
+#define CAL_RC_CLK_AUTO_VAL 1
+#define CAL_RC_CLK_SHIFT 2
+#define HPWR_INTF_STATUS_MASK 3
+#define DISCHARGE_VNDRV_LDO (1<<9)
+enum {HAP525_HV=4,HAP530_HV=5,TOGGLE_MODULE_EN=8,SW_CTRL_HBST=16,IGNORE_SWR_IN_SPMI_PLAY=32};
+enum {FIFO=0,PATTERN_MEM=3,F_24KHZ=10,T_LRA=0};
+enum {PLAY_EN_BIT=128,BRAKE_EN_BIT=64,PATX_MEM_SEL_MASK=0x0f};
+'''
+for k in ('HAP_CFG_HPWR_INTF_REG','HPWR_DISABLED','HPWR_READY','HAP_CFG_SPMI_PLAY_REG'):
+    code+=macro(k)
+for k in ('enum hap_fifo_sync','struct fifo_play_status'):
+    code+=section(k+' {','\n};')
+code+=r'''
+struct brake_cfg {bool disabled;};
+struct fifo_cfg {u32 period_per_s,num_s;void *samples;};
+struct haptics_effect {struct fifo_cfg *fifo; u32 pat_sel;};
+struct haptics_play_info {
+    struct haptics_effect *effect;
+    struct brake_cfg *brake;
+    struct fifo_play_status fifo_status;
+    int pattern_src;
+    bool in_calibration;
+};
+struct haptics_chip {
+    struct haptics_play_info play;
+    struct haptics_effect *custom_effect;
+    struct {u32 t_lra_us,cl_t_lra_us;} config;
+    struct {u32 fast_recheck;} ff_stats;
+    u32 cfg_addr_base,wa_flags;
+    int hw_type;
+    bool fifo_empty_irq_en;
+};
+static unsigned int sleeps,discharges,reads,stops,toggles,fail_write;
+static int seq[16],swr,replay_on_read,rate_error;
+static void usleep_range(u32 low,u32 high) {
+    assert(high==low+1);
+    if (low==500) discharges++;
+    else { assert(low==2941); sleeps++; }
+}
+static int haptics_read(struct haptics_chip *c,u32 base,u32 reg,u8 *out,int n) {
+    assert(!base && reg==HAP_CFG_HPWR_INTF_REG && n==1 && reads<15);
+    int v=seq[reads++];
+    if (replay_on_read && reads==(unsigned int)replay_on_read)
+        atomic_set(&c->play.fifo_status.stop_sync,HAP_SYNC_PLAYED);
+    if (v<0) return v;
+    *out=v;
+    return 0;
+}
+static int haptics_write(struct haptics_chip *c,u32 base,u32 reg,u8 *out,int n) {
+    assert(c && !base && reg==HAP_CFG_SPMI_PLAY_REG && n==1);
+    if (!(*out & PLAY_EN_BIT)) {
+        stops++;
+        if (fail_write==stops) return -EIO;
+    }
+    return 0;
+}
+#define is_swr_play_enabled(c) swr
+#define haptics_toggle_module_enable(c) (toggles++,0)
+#define haptics_set_fifo_playrate(c,r) rate_error
+'''
+for fn in ('bool haptics_short_fifo','int haptics_wait_brake_complete',
+           'int haptics_enable_play','int haptics_stop_fifo_play'):
+    code+=section('static '+fn+'(', '\n}')
+code+=r'''
+static int irq(struct haptics_chip *chip)
+{
+    struct fifo_play_status *status=&chip->play.fifo_status;
+    int rc;
+'''
+code+=section('if (haptics_short_fifo(chip) && atomic_read(', '\n\t\t}')
+code+=r'''
+unlock:
+    return rc;
+}
+static int erase(struct haptics_chip *chip)
+{
+    struct haptics_play_info *play=&chip->play;
+    int rc=hiz_error;
+'''
+code+=section('if (!rc && haptics_short_fifo(chip) && !chip->fifo_empty_irq_en)', 'HAP_SYNC_IDLE, HAP_SYNC_RECHECK);')
+code+=section('rc = haptics_enable_play(chip, false);\n\t\tatomic_set(&play->fifo_status.stop_sync,', 'HAP_SYNC_NONE);')
+code+=r'''
+    return rc;
+}
+int main(void)
+{
+    for (int shape=0; shape<2; shape++) for (int k=0; k<=24; k++) {
+        u32 n=shape ? 352 : 400;
+        struct fifo_cfg fifo={.period_per_s=F_24KHZ,.num_s=n};
+        struct haptics_effect custom={.fifo=&fifo};
+        struct brake_cfg brake={0};
+        struct haptics_chip c={
+            .custom_effect=&custom,.play={.effect=&custom,.pattern_src=FIFO,
+               .fifo_status={.samples_written=n,.is_busy=1,.written_done=1}},
+            .config={.t_lra_us=5882},.hw_type=HAP530_HV,.fifo_empty_irq_en=true,
+            .wa_flags=DISCHARGE_VNDRV_LDO|IGNORE_SWR_IN_SPMI_PLAY
+        };
+        sleeps=discharges=reads=stops=toggles=fail_write=0;
+        replay_on_read=rate_error=swr=0;
+        for (int i=0;i<16;i++) seq[i]=HPWR_DISABLED;
+        myron=1; hiz_error=0;
+        switch (k) {
+            case 1: fifo.num_s++; c.play.fifo_status.samples_written++; break;
+            case 2: fifo.period_per_s++; break;
+            case 3: c.play.in_calibration=true; break;
+            case 4: c.play.brake=&brake; break;
+            case 5: c.play.fifo_status.cancelled=1; break;
+            case 6: c.play.fifo_status.samples_written--; break;
+            case 7: c.hw_type=HAP525_HV; break;
+            case 8: c.play.fifo_status.written_done=0; break;
+            case 9: seq[0]=-EIO; break;
+            case 10: seq[0]=seq[1]=seq[2]=HPWR_READY; break;
+            case 11: seq[0]=seq[1]=seq[2]=HPWR_READY; swr=1; break;
+            case 12: seq[1]=-EIO; break;
+            case 13: seq[1]=HPWR_READY; break;
+            case 14: seq[1]=seq[2]=seq[3]=seq[4]=HPWR_READY; break;
+            case 15: replay_on_read=1; break;
+            case 16: replay_on_read=2; break;
+            case 17: fail_write=1; break;
+            case 18: rate_error=-EIO; break;
+            case 19: fail_write=2; break;
+            case 22: myron=0; break;
+            case 23: hiz_error=-EIO; break;
+        }
+        if (k!=20) assert(!haptics_enable_play(&c,true));
+        assert(irq(&c)==((k==17 || k==18)? -EIO:0));
+        if (k==17 || k==18) {
+            assert(c.play.fifo_status.stop_sync==HAP_SYNC_NONE);
+            continue;
+        }
+        assert(sleeps>=1 && stops==1 && !c.play.fifo_status.is_busy);
+        if (k==21) assert(!haptics_enable_play(&c,true));
+        if (k==24) c.fifo_empty_irq_en=true;
+        assert(erase(&c)==(k==19 ? -EIO:0));
+        assert(stops==2 && c.play.fifo_status.stop_sync==HAP_SYNC_NONE);
+        assert(c.ff_stats.fast_recheck==(k==0));
+        if (k==0) assert(sleeps==1 && discharges==2 && reads==2);
+        else if (k==9) assert(sleeps==2 && discharges==1 && reads==2);
+        else if (k==10 || k==11) assert(sleeps==4 && discharges==1 && reads==4 && toggles==!swr);
+        else if (k==12 || k==13 || k==16) assert(sleeps==2 && discharges==2 && reads==3);
+        else if (k==14) assert(sleeps==4 && discharges==1 && reads==5 && toggles==1);
+        else if (k==19) assert(sleeps==1 && discharges==1 && reads==1);
+        else assert(sleeps==2 && discharges==2 && reads==2);
+    }
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    elf=str(Path(tmp)/'test')
+    subprocess.run([os.getenv('HOSTCC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror',
+                    '-fsanitize=undefined','-fno-sanitize-recover=all','-x','c','-','-o',elf],
+                   input=code,text=True,check=True)
+    subprocess.run([elf],check=True)
+print('PASS HAP530 IRQ/erase recheck, full discharge, replays, timeouts, fallback and I/O errors')

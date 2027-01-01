@@ -769,9 +769,18 @@ struct haptics_mmap {
 	enum s_period		pat_play_rate;
 };
 
+enum hap_fifo_sync {
+	HAP_SYNC_NONE,
+	HAP_SYNC_PLAYED,
+	HAP_SYNC_IRQ,
+	HAP_SYNC_IDLE,
+	HAP_SYNC_RECHECK,
+};
+
 /**
  * struct fifo_play_status - Data used for recording the FIFO playing status
  *
+ * @stop_sync:		One-shot IRQ shutdown confirmation for a later erase.
  * @samples_written:	The number of the samples that has been written into
  *			FIFO memory.
  * @written_done:	The flag to indicate if all of the FIFO samples has
@@ -782,6 +791,7 @@ struct haptics_mmap {
  *			to a stopping command arrived in the middle of playing.
  */
 struct fifo_play_status {
+	atomic_t		stop_sync;
 	u32			samples_written;
 	atomic_t		written_done;
 	atomic_t		is_busy;
@@ -864,6 +874,7 @@ struct myron_ff_stats {
 	u64 last_erase_us;
 	u64 burst_us;
 	u64 prev_burst_us;
+	u32 fast_recheck;
 	u32 burst_count;
 	u32 run_us;
 	u32 end;
@@ -2259,10 +2270,30 @@ static int haptics_init_visense_adc(struct haptics_chip *chip)
 					HAP_PTN_CL_VDRIVE_CTL_REG, mask, val);
 }
 
+/* Only the two short, unbraked custom wave lengths used by this build. */
+static bool haptics_short_fifo(struct haptics_chip *chip)
+{
+	struct haptics_play_info *play = &chip->play;
+	struct fifo_cfg *fifo;
+
+	if (!IS_ENABLED(CONFIG_TARGET_PRODUCT_MYRON) || chip->hw_type != HAP530_HV ||
+	    !(chip->wa_flags & DISCHARGE_VNDRV_LDO) ||
+	    play->pattern_src != FIFO || play->in_calibration || play->brake ||
+	    !play->effect || play->effect != chip->custom_effect ||
+	    !atomic_read(&play->fifo_status.written_done) ||
+	    atomic_read(&play->fifo_status.cancelled))
+		return false;
+	fifo = play->effect->fifo;
+	return fifo && fifo->period_per_s == F_24KHZ &&
+		(fifo->num_s == 352 || fifo->num_s == 400) &&
+		play->fifo_status.samples_written == fifo->num_s;
+}
+
 static int haptics_wait_brake_complete(struct haptics_chip *chip)
 {
 	struct haptics_play_info *play = &chip->play;
 	u32 brake_length_us, t_lra_us, timeout, delay_us;
+	bool recheck;
 	int rc;
 	u8 val;
 
@@ -2284,10 +2315,24 @@ static int haptics_wait_brake_complete(struct haptics_chip *chip)
 	timeout = brake_length_us / delay_us + 1;
 	dev_dbg(chip->dev, "wait %d us for brake pattern to complete\n", brake_length_us);
 
-	/* poll HPWR_DISABLED to guarantee the brake pattern has been played completely */
+	/*
+	 * A fully drained, brakeless FIFO can reach erase after the IRQ has
+	 * already cleared PLAY_EN, waited and observed HPWR_DISABLED. Keep
+	 * the second stop and verify HPWR again, but check before sleeping.
+	 * On any doubt use the complete original polling budget.
+	 */
+	recheck = atomic_read(&play->fifo_status.stop_sync) == HAP_SYNC_RECHECK;
 	do {
-		usleep_range(delay_us, delay_us + 1);
+		if (!recheck)
+			usleep_range(delay_us, delay_us + 1);
 		rc = haptics_read(chip, chip->cfg_addr_base, HAP_CFG_HPWR_INTF_REG, &val, 1);
+		if (recheck && (rc || (val & HPWR_INTF_STATUS_MASK) != HPWR_DISABLED ||
+		    atomic_cmpxchg(&play->fifo_status.stop_sync,
+				   HAP_SYNC_RECHECK, HAP_SYNC_NONE) != HAP_SYNC_RECHECK)) {
+			recheck = false;
+			timeout++;
+			continue;
+		}
 		if (rc < 0) {
 			dev_err(chip->dev, "read HPWR_INTF failed, rc=%d\n", rc);
 			return rc;
@@ -2298,6 +2343,11 @@ static int haptics_wait_brake_complete(struct haptics_chip *chip)
 			if (chip->wa_flags & DISCHARGE_VNDRV_LDO)
 				usleep_range(500, 501);
 
+			if (recheck)
+				chip->ff_stats.fast_recheck = 1;
+			else
+				atomic_cmpxchg(&play->fifo_status.stop_sync,
+					       HAP_SYNC_IRQ, HAP_SYNC_IDLE);
 			dev_dbg(chip->dev, "stopped play completely");
 			break;
 		}
@@ -2332,6 +2382,8 @@ static int haptics_enable_play(struct haptics_chip *chip, bool en)
 	u8 val;
 
 	if (en) {
+		/* Playback can race the IRQ without taking play.lock. */
+		atomic_set(&play->fifo_status.stop_sync, HAP_SYNC_NONE);
 		rc = haptics_clear_fault(chip);
 		if (rc < 0)
 			goto restore;
@@ -2373,6 +2425,9 @@ static int haptics_enable_play(struct haptics_chip *chip, bool en)
 
 	trace_qcom_haptics_play(en);
 restore:
+	if (en || rc)
+		atomic_set(&play->fifo_status.stop_sync,
+			   en && !rc ? HAP_SYNC_PLAYED : HAP_SYNC_NONE);
 	/* Restore SWR play mode after SPMI play mode is done or any faults */
 	if ((!en || rc) && (chip->wa_flags & IGNORE_SWR_IN_SPMI_PLAY))
 		haptics_ignore_swr_play(chip, false);
@@ -2791,6 +2846,7 @@ static int haptics_set_fifo(struct haptics_chip *chip, struct fifo_cfg *fifo)
 		return -EBUSY;
 	}
 
+	atomic_set(&status->stop_sync, HAP_SYNC_NONE);
 	/* Configure FIFO play rate */
 	rc = haptics_set_fifo_playrate(chip, fifo->period_per_s);
 	if (rc < 0)
@@ -2922,6 +2978,7 @@ static void myron_ff_loaded(struct haptics_chip *chip, enum myron_ff_mode mode,
 	WRITE_ONCE(ff->start_us, 0);
 	ff->run_us = 0;
 	ff->end = 0;
+	ff->fast_recheck = 0;
 	ff->gain = 0;
 	ff->gain_rc = 0;
 	WRITE_ONCE(ff->play_rc, -ENODATA);
@@ -2995,11 +3052,11 @@ static void myron_ff_summary(struct haptics_chip *chip, int erase_rc)
 		dev_info(chip->dev, "Myron FF summary mode=%u src=%u id=%u count=%u "
 			 "request=%d us=%u target_mv=%u programmed_mv=%u samples=%u "
 			 "written=%u cancelled=%u play_rc=%d erase_rc=%d "
-			 "run_us=%u end=%u gain=%u gain_rc=%d burst=%u\n",
+			 "run_us=%u end=%u gain=%u gain_rc=%d burst=%u fast_recheck=%u\n",
 			 ff->mode, play->pattern_src, ff->id, count, ff->request,
 			 ff->duration_us, ff->target_mv, READ_ONCE(ff->programmed_mv),
 			 samples, written, cancelled, READ_ONCE(ff->play_rc), erase_rc,
-			 ff->run_us, ff->end, ff->gain, ff->gain_rc, burst);
+			 ff->run_us, ff->end, ff->gain, ff->gain_rc, burst, ff->fast_recheck);
 	}
 	ff->mode = 0;
 }
@@ -3869,14 +3926,18 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 			}
 
 			val = FIELD_PREP(PRE_HIZ_DLY_MASK, PRE_HIZ_DLY_VAL_120US);
-			rc = haptics_masked_write(chip, chip->cfg_addr_base,
+			rc = haptics_update_bits_checked(chip, chip->cfg_addr_base,
 						 HAP_CFG_RAMP_DN_CFG2_REG,
 						 PRE_HIZ_DLY_MASK, val);
 			if (rc < 0)
 				dev_err(chip->dev, "set PRE_HIZ_DLY failed, rc=%d\n", rc);
+			if (!rc && haptics_short_fifo(chip) && !chip->fifo_empty_irq_en)
+				atomic_cmpxchg(&play->fifo_status.stop_sync,
+					       HAP_SYNC_IDLE, HAP_SYNC_RECHECK);
 		}
 
 		rc = haptics_enable_play(chip, false);
+		atomic_set(&play->fifo_status.stop_sync, HAP_SYNC_NONE);
 		if (rc < 0) {
 			dev_err(chip->dev, "stop play failed, rc=%d\n", rc);
 			goto restore;
@@ -4768,9 +4829,14 @@ static irqreturn_t fifo_empty_irq_handler(int irq, void *data)
 		}
 
 		myron_ff_stopping(chip, 1); /* empty IRQ confirmed FIFO drained */
+		if (haptics_short_fifo(chip) && atomic_read(&status->is_busy))
+			atomic_cmpxchg(&status->stop_sync, HAP_SYNC_PLAYED, HAP_SYNC_IRQ);
 		rc = haptics_stop_fifo_play(chip);
-		if (rc < 0)
+		atomic_cmpxchg(&status->stop_sync, HAP_SYNC_IRQ, HAP_SYNC_NONE);
+		if (rc < 0) {
+			atomic_set(&status->stop_sync, HAP_SYNC_NONE);
 			goto unlock;
+		}
 
 		dev_dbg(chip->dev, "FIFO playing is done\n");
 	} else {
