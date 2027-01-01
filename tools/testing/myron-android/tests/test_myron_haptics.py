@@ -79,6 +79,7 @@ free_pbs:
 typedef int16_t s16;
 enum {FF_CONSTANT=0x52};
 static int load_rc, timer_ms;
+#define dev_info_once(...) ((void)0)
 #define get_direct_play_max_amplitude(c) 255U
 #define msecs_to_jiffies(ms) (ms)
 #define schedule_delayed_work(work,delay) (timer_ms=(delay))
@@ -109,6 +110,7 @@ static int play_rc, started, errors;
 struct input_dev {struct haptics_chip *chip;};
 #define input_get_drvdata(d) ((d)->chip)
 #define ktime_get_boottime() 42
+#undef dev_info_once
 #define dev_info_once(...) (started++)
 #define dev_err_once(...) (errors++)
 static int haptics_enable_play(struct haptics_chip *chip, bool en)
@@ -184,3 +186,154 @@ with tempfile.TemporaryDirectory() as tmp:
 print('PASS PMIH010x status names, FF registration contract, FIFO duration, sample rates, voltage caps, IRQ deferral, direct upload and playback errors')
 assert driver.count('IRQF_ONESHOT | IRQF_NO_AUTOEN, "fifo-empty"')==2
 assert driver.count('disable_irq_nosync(chip->fifo_empty_irq)')==1
+
+# Compile both real register wrappers and the complete HAP530 transaction.
+# A bus error can be reported even when a masked write reached the PMIC.
+code = r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <errno.h>
+#define BIT(x) (1U << (x))
+#define dev_err(...) ((void)0)
+#define dev_err_once(...) ((void)0)
+#define dev_dbg(...) ((void)0)
+#define mutex_lock(p) assert(++*(p) == 1)
+#define mutex_unlock(p) assert(--*(p) == 0)
+typedef uint32_t u32;
+typedef uint16_t u16;
+typedef uint8_t u8;
+enum { HAP525_HV=4, HAP530_HV=5 };
+struct haptics_chip {
+    u16 cfg_addr_base, ptn_addr_base;
+    u32 clamped_vmax_mv, max_vmax_mv;
+    int hw_type, vmax_lock;
+    bool is_hv_haptics, clamp_at_5v;
+    u8 regmap[512];
+};
+'''
+for k in ('MAX_VMAX_MV','MAX_HV_VMAX_MV','CLAMPED_VMAX_MV','VMAX_HV_STEP_MV',
+          'VMAX_MV_STEP_MV','HAP_CFG_VMAX_REG','HAP_CFG_ZX_SYNC_CFG',
+          'HAP_PTN_CL_VDRIVE_CTL_REG','EN_CL_VDRIVE_BIT','EN_PDN_ZX_TO_FAULT_BIT'):
+    code += macro(k)
+code += r'''
+enum { ZX=HAP_CFG_ZX_SYNC_CFG, CL=256+HAP_PTN_CL_VDRIVE_CTL_REG };
+enum { HDR=1, READ_ZX, SET_ZX, READ_CL, STOP_CL, CLEAR_FAULT, VMAX, HPWR,
+       RESTORE_ZX, RESTORE_CL };
+static int fail, secondary, writes, last;
+static int step(int op)
+{
+    assert(op > last);
+    last = op;
+    return op == fail ? -EIO : op == secondary ? -ENODEV : 0;
+}
+static int regmap_bulk_read(u8 *m, u16 addr, u8 *value, u32 n)
+{
+    assert(n == 1 && (addr == ZX || addr == CL));
+    *value = m[addr];
+    return step(addr == ZX ? READ_ZX : READ_CL);
+}
+static int regmap_update_bits(u8 *m, u16 addr, u8 mask, u8 value)
+{
+    int op;
+    if (addr == ZX) {
+        assert(mask == EN_PDN_ZX_TO_FAULT_BIT);
+        op = last < SET_ZX ? SET_ZX : RESTORE_ZX;
+    } else {
+        assert(addr == CL && mask == EN_CL_VDRIVE_BIT);
+        op = last < STOP_CL ? STOP_CL : RESTORE_CL;
+    }
+    m[addr] = (m[addr] & ~mask) | (value & mask);
+    return step(op);
+}
+static int regmap_bulk_write(u8 *m, u16 addr, u8 *value, u32 n)
+{
+    assert(addr == HAP_CFG_VMAX_REG && n == 1);
+    m[addr] = *value;
+    writes++;
+    return step(VMAX);
+}
+static int haptics_get_lra_nominal_impedance(struct haptics_chip *chip,u32 *ohm)
+{
+    assert(chip->vmax_lock);
+    *ohm = 16;
+    return 0;
+}
+static int haptics_set_vmax_headroom_mv(struct haptics_chip *chip,u32 mv)
+{
+    assert(chip->vmax_lock && (mv == 500 || mv == 1000));
+    return step(HDR);
+}
+static int haptics_clear_fault(struct haptics_chip *chip)
+{
+    assert(!(chip->regmap[CL] & EN_CL_VDRIVE_BIT));
+    assert(chip->regmap[ZX] & EN_PDN_ZX_TO_FAULT_BIT);
+    /* Unrelated state can change during the transaction. */
+    chip->regmap[CL] ^= 1;
+    chip->regmap[ZX] ^= 1;
+    return step(CLEAR_FAULT);
+}
+static int haptics_check_hpwr_status(struct haptics_chip *chip)
+{
+    assert(chip->vmax_lock);
+    return step(HPWR);
+}
+'''
+for fn in ('haptics_read','haptics_write','haptics_update_bits_checked','haptics_masked_write',
+           '__haptics_set_vmax_mv','haptics_set_vmax_mv'):
+    code += section('static int '+fn+'(', '\n}')
+code += r'''
+int main(void)
+{
+    struct haptics_chip c = {
+        .hw_type=HAP530_HV, .ptn_addr_base=256, .is_hv_haptics=true,
+        .max_vmax_mv=MAX_HV_VMAX_MV, .clamped_vmax_mv=MAX_HV_VMAX_MV,
+    };
+    for (int i=0; i<4; i++) {
+        u8 zx = 0x20 | ((i&1) ? EN_PDN_ZX_TO_FAULT_BIT : 0);
+        u8 cl = 0x20 | ((i&2) ? EN_CL_VDRIVE_BIT : 0);
+        for (fail=0; fail<=RESTORE_CL; fail++) {
+            int changed = !fail || fail >= CLEAR_FAULT;
+            c.regmap[ZX] = zx;
+            c.regmap[CL] = cl;
+            writes = last = 0;
+            assert(haptics_set_vmax_mv(&c,1286) == (fail ? -EIO : 0));
+            assert(!c.vmax_lock && c.regmap[ZX] == (zx ^ changed));
+            assert(c.regmap[CL] == (cl ^ changed));
+            if (!fail || fail >= STOP_CL)
+                assert(last == RESTORE_CL);
+            assert(writes == (!fail || fail >= VMAX));
+            if (writes)
+                assert(c.regmap[HAP_CFG_VMAX_REG] == 25);
+        }
+    }
+    /* A failed ancillary update still permits the legacy shutdown path. */
+    fail = SET_ZX;
+    last = 0;
+    assert(!haptics_masked_write(&c,0,ZX,EN_PDN_ZX_TO_FAULT_BIT,0));
+    assert(last == SET_ZX);
+    fail = HPWR;
+    secondary = RESTORE_ZX;
+    writes = last = 0;
+    assert(haptics_set_vmax_mv(&c,1286) == -EIO);
+    assert(!c.vmax_lock && last == RESTORE_CL && writes == 1);
+    fail = secondary = last = writes = 0;
+    c.clamp_at_5v = true;
+    assert(!haptics_set_vmax_mv(&c,9000));
+    assert(c.regmap[HAP_CFG_VMAX_REG] == 100 && writes == 1);
+    c.hw_type = HAP525_HV;
+    c.clamped_vmax_mv = 1200;
+    last = writes = 0;
+    assert(!haptics_set_vmax_mv(&c,9000));
+    assert(c.regmap[HAP_CFG_VMAX_REG] == 24 && writes == 1);
+    assert(last == HPWR && !c.vmax_lock);
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    elf=str(Path(tmp)/'test')
+    subprocess.run([os.getenv('HOSTCC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror',
+                    '-fsanitize=undefined','-fno-sanitize-recover=all','-x','c','-','-o',elf],
+                   input=code,text=True,check=True)
+    subprocess.run([elf],check=True)
+print('PASS HAP530 transient failures, first errno, CL + ZX state and VMAX limits')

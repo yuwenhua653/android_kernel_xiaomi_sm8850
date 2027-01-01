@@ -1003,17 +1003,29 @@ static int haptics_write(struct haptics_chip *chip,
 	return rc;
 }
 
-static int haptics_masked_write(struct haptics_chip *chip,
+static int haptics_update_bits_checked(struct haptics_chip *chip,
 		u16 base, u8 offset, u8 mask, u8 val)
 {
 	int rc = 0;
 	u16 addr = base + offset;
 
-	regmap_update_bits(chip->regmap, addr, mask, val);
+	rc = regmap_update_bits(chip->regmap, addr, mask, val);
 	if (rc < 0)
 		dev_err(chip->dev, "update addr %#x failed, rc=%d\n", addr, rc);
 
 	return rc;
+}
+
+/*
+ * Keep the legacy best-effort semantics outside the VMAX transaction.
+ * In particular, a failed VREG update must not skip the PLAY_EN clear
+ * or FIFO shutdown. The underlying helper still logs all I/O errors.
+ */
+static int haptics_masked_write(struct haptics_chip *chip,
+		u16 base, u8 offset, u8 mask, u8 val)
+{
+	haptics_update_bits_checked(chip, base, offset, mask, val);
+	return 0;
 }
 
 static void __dump_effects(struct haptics_chip *chip,
@@ -1734,9 +1746,10 @@ static int haptics_ignore_swr_play(struct haptics_chip *chip, bool enable)
 
 static int haptics_set_vmax_mv(struct haptics_chip *chip, u32 vmax_mv)
 {
-	int rc = 0;
+	int rc, ret;
 	u32 nominal_ohm, vmax_hdrm_mv;
-	u8 cl_vdrv_ctl;
+	u8 cl_vdrv_ctl = 0, zx_sync;
+	bool restore_cl = false;
 
 	mutex_lock(&chip->vmax_lock);
 	if (vmax_mv > chip->clamped_vmax_mv)
@@ -1766,54 +1779,55 @@ static int haptics_set_vmax_mv(struct haptics_chip *chip, u32 vmax_mv)
 		dev_dbg(chip->dev, "update VMAX_HDRM to %d mv\n", vmax_hdrm_mv);
 	}
 
-	if (chip->hw_type == HAP530_HV) {
-		rc = haptics_masked_write(chip, chip->cfg_addr_base,
-				HAP_CFG_ZX_SYNC_CFG,
-				EN_PDN_ZX_TO_FAULT_BIT,
-				EN_PDN_ZX_TO_FAULT_BIT);
-		if (rc < 0) {
-			dev_err(chip->dev, "enable PDM_ZX_TO_FAULT failed, rc=%d\n", rc);
-			goto unlock;
-		}
-
-		rc = haptics_read(chip, chip->ptn_addr_base,
-				HAP_PTN_CL_VDRIVE_CTL_REG, &cl_vdrv_ctl, 1);
-		if (rc < 0) {
-			dev_err(chip->dev, "Read CL_VDRIVE_CTL failed, rc=%d\n", rc);
-			goto unlock;
-		}
-
-		rc = haptics_masked_write(chip, chip->ptn_addr_base,
-				HAP_PTN_CL_VDRIVE_CTL_REG,
-				EN_CL_VDRIVE_BIT, 0);
-		if (rc < 0) {
-			dev_err(chip->dev, "disable CL_VDRIVE_CTL failed, rc=%d\n", rc);
-			goto unlock;
-		}
-
-		rc = haptics_clear_fault(chip);
-		if (rc < 0)
-			goto unlock;
+	if (chip->hw_type != HAP530_HV) {
+		rc = __haptics_set_vmax_mv(chip, vmax_mv);
+		goto unlock;
 	}
 
-	rc = __haptics_set_vmax_mv(chip, vmax_mv);
+	/*
+	 * These are temporary mode changes. A failed fault clear, VMAX
+	 * write or HPWR wait must not leave the next effect in open loop.
+	 * Preserve the first failure and never retry or raise VMAX here.
+	 */
+	rc = haptics_read(chip, chip->cfg_addr_base,
+			  HAP_CFG_ZX_SYNC_CFG, &zx_sync, 1);
 	if (rc < 0)
 		goto unlock;
 
-	if (chip->hw_type == HAP530_HV) {
-		rc = haptics_masked_write(chip, chip->cfg_addr_base,
-				HAP_CFG_ZX_SYNC_CFG,
-				EN_PDN_ZX_TO_FAULT_BIT, 0);
-		if (rc < 0) {
-			dev_err(chip->dev, "disable PDM_ZX_TO_FAULT failed, rc=%d\n", rc);
-			goto unlock;
-		}
+	rc = haptics_update_bits_checked(chip, chip->cfg_addr_base, HAP_CFG_ZX_SYNC_CFG,
+				  EN_PDN_ZX_TO_FAULT_BIT, EN_PDN_ZX_TO_FAULT_BIT);
+	if (rc < 0)
+		goto restore;
 
-		rc = haptics_write(chip, chip->ptn_addr_base,
-				HAP_PTN_CL_VDRIVE_CTL_REG, &cl_vdrv_ctl, 1);
-		if (rc < 0)
-			dev_err(chip->dev, "restore CL_VDRIVE_CTL failed, rc=%d\n", rc);
+	rc = haptics_read(chip, chip->ptn_addr_base,
+			  HAP_PTN_CL_VDRIVE_CTL_REG, &cl_vdrv_ctl, 1);
+	if (rc < 0)
+		goto restore;
+
+	restore_cl = true;
+	rc = haptics_update_bits_checked(chip, chip->ptn_addr_base,
+				  HAP_PTN_CL_VDRIVE_CTL_REG, EN_CL_VDRIVE_BIT, 0);
+	if (rc < 0)
+		goto restore;
+
+	rc = haptics_clear_fault(chip);
+	if (!rc)
+		rc = __haptics_set_vmax_mv(chip, vmax_mv);
+
+restore:
+	ret = haptics_update_bits_checked(chip, chip->cfg_addr_base, HAP_CFG_ZX_SYNC_CFG,
+				   EN_PDN_ZX_TO_FAULT_BIT, zx_sync);
+	if (!rc)
+		rc = ret;
+	if (restore_cl) {
+		ret = haptics_update_bits_checked(chip, chip->ptn_addr_base,
+					   HAP_PTN_CL_VDRIVE_CTL_REG,
+					   EN_CL_VDRIVE_BIT, cl_vdrv_ctl);
+		if (!rc)
+			rc = ret;
 	}
+	if (rc < 0)
+		dev_err_once(chip->dev, "Myron FF VMAX transaction failed rc=%d\n", rc);
 
 unlock:
 	mutex_unlock(&chip->vmax_lock);
@@ -2176,7 +2190,10 @@ static int haptics_visense_handshake_enable(struct haptics_chip *chip, bool enab
 
 	mask = EN_CL_VDRIVE_BIT;
 	val = enable ? mask : 0;
+	/* Serialize LPASS recovery with the temporary CL_VDRIVE override. */
+	mutex_lock(&chip->vmax_lock);
 	rc = haptics_masked_write(chip, chip->ptn_addr_base, HAP_PTN_CL_VDRIVE_CTL_REG, mask, val);
+	mutex_unlock(&chip->vmax_lock);
 	if (rc < 0)
 		return rc;
 
@@ -3212,6 +3229,9 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 	if (rc < 0)
 		goto cleanup;
 
+	dev_info_once(chip->dev, "Myron FF fifo magnitude=%d target_mv=%u\n",
+		      magnitude, play->vmax_mv);
+
 	mutex_unlock(&chip->play.lock);
 	return 0;
 cleanup:
@@ -3304,6 +3324,8 @@ static int haptics_load_periodic_effect(struct haptics_chip *chip,
 				effects[i].id, rc);
 		goto unlock;
 	}
+	dev_info_once(chip->dev, "Myron FF preset magnitude=%d target_mv=%u primitive=%u\n",
+		      magnitude, play->vmax_mv, primitive);
 	mutex_unlock(&chip->play.lock);
 
 	play->length_us = get_play_length_us(play);
@@ -3484,6 +3506,8 @@ static int haptics_upload_effect(struct input_dev *dev,
 					rc);
 			goto restore;
 		}
+		dev_info_once(chip->dev, "Myron FF direct level=%d amplitude=%u ms=%u\n",
+			      level, amplitude, length_ms);
 		/* Keep the upload watchdog, but never arm it for a failed load. */
 		schedule_delayed_work(&chip->stop_work, msecs_to_jiffies(length_ms));
 		break;
@@ -3762,6 +3786,7 @@ static void haptics_set_gain_work(struct work_struct *work)
 	struct haptics_play_info *play = &chip->play;
 	u32 vmax_mv, amplitude;
 	u16 gain;
+	int rc;
 
 	mutex_lock(&play->lock);
 	gain = atomic_read(&play->gain);
@@ -3777,9 +3802,8 @@ static void haptics_set_gain_work(struct work_struct *work)
 		amplitude /= 0x7fff;
 
 		dev_dbg(chip->dev, "Set amplitude: %#x\n", amplitude);
-		haptics_set_direct_play(chip, (u8)amplitude);
-		mutex_unlock(&play->lock);
-		return;
+		rc = haptics_set_direct_play(chip, (u8)amplitude);
+		goto report;
 	}
 
 	/* scale Vmax when playing in other modes */
@@ -3791,7 +3815,14 @@ static void haptics_set_gain_work(struct work_struct *work)
 		vmax_mv = CLAMPED_VMAX_MV;
 
 	play->vmax_mv = ((u32)(gain * vmax_mv)) / 0x7fff;
-	haptics_set_vmax_mv(chip, play->vmax_mv);
+	rc = haptics_set_vmax_mv(chip, play->vmax_mv);
+report:
+	if (rc < 0)
+		dev_err_once(chip->dev, "Myron FF gain failed src=%u value=%u rc=%d\n",
+			     play->pattern_src, gain, rc);
+	else
+		dev_info_once(chip->dev, "Myron FF gain src=%u value=%u rc=%d\n",
+			      play->pattern_src, gain, rc);
 	mutex_unlock(&play->lock);
 }
 
@@ -4197,6 +4228,8 @@ static int haptics_init_lra_period_config(struct haptics_chip *chip)
 	else
 		dev_warn(chip->dev, "get closeloop LRA period failed, rc=%d\n", rc);
 
+	dev_info_once(chip->dev, "Myron FF profile ol_us=%u selected_us=%u rc=%d\n",
+		      chip->config.t_lra_us, t_lra_us, rc);
 	/* Config T_LRA */
 	return haptics_config_openloop_lra_period(chip, t_lra_us);
 }
@@ -7089,9 +7122,9 @@ static int haptics_probe(struct platform_device *pdev)
 
 	haptics_runtime_autosuspend(chip);
 	phapchip = chip;
-	dev_info(chip->dev, "Myron FF ready type=%u effects=%u primitives=%u\n",
+	dev_info(chip->dev, "Myron FF ready type=%u effects=%u primitives=%u visense=%u\n",
 		 (unsigned int)chip->hw_type, (unsigned int)chip->effects_count,
-		 (unsigned int)chip->primitives_count);
+		 (unsigned int)chip->primitives_count, chip->visense_enabled);
 	return 0;
 remove_v_gain_error:
 	class_remove_file(&chip->hap_class, &class_attr_v_gain_error);
