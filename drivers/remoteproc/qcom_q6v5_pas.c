@@ -482,6 +482,7 @@ static int qcom_pas_start(struct rproc *rproc)
 {
 	struct qcom_pas *pas = rproc->priv;
 	const struct firmware *fw = pas->firmware;
+	bool canoe_cdsp = pas->canoe_rails && pas->pas_id == 18;
 	int ret;
 
 	pas->firmware = NULL;
@@ -559,10 +560,16 @@ static int qcom_pas_start(struct rproc *rproc)
 
 	pas->main_active = true;
 
-	if (pas->canoe_rails)
+	/* Keep the Canoe CDSP startup vote through the READY wait, as in
+	 * the vendor boot sequence. Drop it on timeout too, before unwind.
+	 * Preserve the ADSP and modem handover order.
+	 */
+	if (pas->canoe_rails && !canoe_cdsp)
 		icc_set_bw(pas->crypto, 0, 0);
 
 	ret = qcom_q6v5_wait_for_start(&pas->q6v5, msecs_to_jiffies(5000));
+	if (canoe_cdsp)
+		icc_set_bw(pas->crypto, 0, 0);
 	if (ret) {
 		dev_err(pas->dev, "waiting for firmware start failed: %d\n", ret);
 		goto power_down;
