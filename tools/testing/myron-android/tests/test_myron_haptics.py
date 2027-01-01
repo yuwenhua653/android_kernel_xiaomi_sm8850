@@ -30,7 +30,9 @@ code=r'''
 #define USEC_PER_SEC 1000000U
 typedef uint32_t u32;
 typedef uint8_t u8;
+#define WRITE_ONCE(field,value) ((field)=(value))
 struct haptics_chip {
+ struct {u32 programmed_mv; int play_rc;} ff_stats;
  struct {u32 t_lra_us; bool measure_lra_impedance;} config;
  bool visense_enabled;
  int pattern_start_time;
@@ -83,8 +85,9 @@ static int load_rc, timer_ms;
 #define get_direct_play_max_amplitude(c) 255U
 #define msecs_to_jiffies(ms) (ms)
 #define schedule_delayed_work(work,delay) (timer_ms=(delay))
-static int haptics_load_constant_effect(struct haptics_chip *c, u8 amplitude)
+static int haptics_load_constant_effect(struct haptics_chip *c, u8 amplitude, s16 level, u32 ms)
 {
+ assert(level==0x7fff && ms==25);
  assert(c && amplitude==255 && !timer_ms);
  return load_rc;
 }
@@ -138,8 +141,10 @@ static void test_ff(struct haptics_chip *chip)
  assert(!haptics_playback(&dev,0,0) && !started && !errors);
  play_rc=-EIO;
  assert(haptics_playback(&dev,0,1)==-EIO && !started && errors==1);
+ assert(chip->ff_stats.play_rc==-EIO);
  play_rc=0;
  assert(!haptics_playback(&dev,0,1) && started==1 && errors==1);
+ assert(!chip->ff_stats.play_rc);
 }
 '''
 code+=r'''
@@ -167,13 +172,13 @@ int main(void)
  assert(haptics_convert_sample_period(&c,48000)==F_48KHZ);
  assert(haptics_convert_sample_period(&c,7777)==-EINVAL);
  c.config.t_lra_us=0;assert(haptics_convert_sample_period(&c,170)==-EINVAL);
- assert(__haptics_set_vmax_mv(&c,0x506)==0 && programmed==25);
+ assert(__haptics_set_vmax_mv(&c,0x506)==0 && programmed==25 && c.ff_stats.programmed_mv==1250);
  assert(__haptics_set_vmax_mv(&c,UINT32_MAX)==0 && programmed==200);
  c.is_hv_haptics=false; c.max_vmax_mv=MAX_MV_VMAX_MV;
- assert(__haptics_set_vmax_mv(&c,UINT32_MAX)==0 && programmed==187);
- err1=-EIO; assert(__haptics_set_vmax_mv(&c,100)==-EIO && checks==3);
+ assert(__haptics_set_vmax_mv(&c,UINT32_MAX)==0 && programmed==187 && c.ff_stats.programmed_mv==5984);
+ err1=-EIO; assert(__haptics_set_vmax_mv(&c,100)==-EIO && checks==3 && c.ff_stats.programmed_mv==5984);
  err1=0; err2=-ENODEV;
- assert(__haptics_set_vmax_mv(&c,100)==-ENODEV && checks==4 && writes==5);
+ assert(__haptics_set_vmax_mv(&c,100)==-ENODEV && checks==4 && writes==5 && c.ff_stats.programmed_mv==96);
  return 0;
 }
 '''
@@ -204,7 +209,9 @@ typedef uint32_t u32;
 typedef uint16_t u16;
 typedef uint8_t u8;
 enum { HAP525_HV=4, HAP530_HV=5 };
+#define WRITE_ONCE(field,value) ((field)=(value))
 struct haptics_chip {
+ struct {u32 programmed_mv; int play_rc;} ff_stats;
     u16 cfg_addr_base, ptn_addr_base;
     u32 clamped_vmax_mv, max_vmax_mv;
     int hw_type, vmax_lock;
@@ -320,12 +327,12 @@ int main(void)
     fail = secondary = last = writes = 0;
     c.clamp_at_5v = true;
     assert(!haptics_set_vmax_mv(&c,9000));
-    assert(c.regmap[HAP_CFG_VMAX_REG] == 100 && writes == 1);
+    assert(c.regmap[HAP_CFG_VMAX_REG] == 100 && writes == 1 && c.ff_stats.programmed_mv == 5000);
     c.hw_type = HAP525_HV;
     c.clamped_vmax_mv = 1200;
     last = writes = 0;
     assert(!haptics_set_vmax_mv(&c,9000));
-    assert(c.regmap[HAP_CFG_VMAX_REG] == 24 && writes == 1);
+    assert(c.regmap[HAP_CFG_VMAX_REG] == 24 && writes == 1 && c.ff_stats.programmed_mv == 1200);
     assert(last == HPWR && !c.vmax_lock);
     return 0;
 }
@@ -337,3 +344,83 @@ with tempfile.TemporaryDirectory() as tmp:
                    input=code,text=True,check=True)
     subprocess.run([elf],check=True)
 print('PASS HAP530 transient failures, first errno, CL + ZX state and VMAX limits')
+
+# Compile the actual per-device, logarithmic summary policy. The FIFO buffer
+# itself may have been freed before erase and is deliberately not available.
+code = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint32_t u32;
+typedef int16_t s16;
+#define READ_ONCE(x) (x)
+#define WRITE_ONCE(x,v) ((x)=(v))
+#define atomic_read(p) (*(p))
+static int lines;
+static char logline[512];
+#define dev_info(dev,...) do { lines++; snprintf(logline,sizeof(logline),__VA_ARGS__); } while(0)
+'''
+for enum in ('pattern_src','myron_ff_mode'):
+    code+=section('enum '+enum+' {','\n};')
+code+=section('struct myron_ff_stats {','\n};')
+code+=r'''
+struct fifo {u32 num_s;};
+struct effect {struct fifo *fifo;};
+struct haptics_play_info {
+    enum pattern_src pattern_src;
+    struct effect *effect;
+    struct {u32 samples_written; int cancelled;} fifo_status;
+};
+struct haptics_chip {struct myron_ff_stats ff_stats; struct haptics_play_info play;};
+'''
+for fn in ('myron_ff_loaded','myron_ff_summary'):
+    code+=section('static void '+fn+'(', '\n}')
+code+=r'''
+int main(void)
+{
+    struct fifo fifo={.num_s=120};
+    struct effect effect={.fifo=&fifo};
+    struct haptics_chip c={.play={.pattern_src=FIFO,.effect=&effect,.fifo_status={90,1}}};
+    c.ff_stats.programmed_mv=1250;
+    myron_ff_summary(&c,0);
+    assert(!lines);
+    for (int i=0;i<1000;i++) {
+        myron_ff_loaded(&c,MYRON_FF_CUSTOM,0,32767,39999,1286);
+        assert(c.ff_stats.play_rc==-ENODATA);
+        c.ff_stats.play_rc=-EIO;
+        myron_ff_summary(&c,-EBUSY);
+        myron_ff_summary(&c,0);
+    }
+    assert(lines==10);
+    assert(!strcmp(logline,"Myron FF summary mode=2 src=0 id=0 count=512 request=32767 us=39999 "
+                    "target_mv=1286 programmed_mv=1250 samples=120 written=90 cancelled=1 "
+                    "play_rc=-5 erase_rc=-16\n"));
+    myron_ff_loaded(&c,MYRON_FF_CUSTOM,0,32767,40000,1286);
+    myron_ff_summary(&c,0);
+    assert(lines==11 && strstr(logline,"count=1 "));
+    c.play.pattern_src=PATTERN_MEM;
+    c.play.effect=NULL;
+    for (int id=1;id<=7;id+=3) {
+        myron_ff_loaded(&c,MYRON_FF_PRIMITIVE,id,32767,10000,3600);
+        myron_ff_summary(&c,0);
+        assert(strstr(logline,"count=1 ") && strstr(logline,"samples=0 written=0 cancelled=0 "));
+    }
+    assert(lines==14);
+    myron_ff_loaded(&c,MYRON_FF_PRESET,1,32767,10000,3600);
+    myron_ff_summary(&c,0);
+    c.play.pattern_src=DIRECT_PLAY;
+    myron_ff_loaded(&c,MYRON_FF_DIRECT,0,12000,25000,1286);
+    myron_ff_summary(&c,0);
+    assert(lines==16 && strstr(logline,"mode=1 src=1 id=0 count=1 request=12000 us=25000 "));
+    return 0;
+}
+'''
+with tempfile.TemporaryDirectory() as tmp:
+    elf=str(Path(tmp)/'test')
+    subprocess.run([os.getenv('HOSTCC','cc'),'-std=gnu11','-Wall','-Wextra','-Werror',
+                    '-fsanitize=undefined','-fno-sanitize-recover=all','-x','c','-','-o',elf],
+                   input=code,text=True,check=True)
+    subprocess.run([elf],check=True)
+print('PASS bounded FF summaries, FIFO cancellation, distinct primitive and duration groups')

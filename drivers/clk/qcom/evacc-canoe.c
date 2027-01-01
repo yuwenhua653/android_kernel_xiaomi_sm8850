@@ -488,6 +488,15 @@ static const struct canoe_supplies canoe_supplies = {
 	.nvotes = ARRAY_SIZE(eva_votes),
 };
 
+/* MMRM needs the corner from this controller's own Fmax table. */
+int qcom_canoe_eva_clk_get_voltage(struct clk_hw *hw, unsigned long rate)
+{
+	const struct canoe_vdd_clock *vote = canoe_clock_vote(hw);
+
+	return vote ? canoe_rate_level(vote, rate) : -EOPNOTSUPP;
+}
+EXPORT_SYMBOL_GPL(qcom_canoe_eva_clk_get_voltage);
+
 static struct qcom_cc_desc eva_cc_canoe_desc = {
 	.config = &eva_cc_canoe_regmap_config,
 	.clks = eva_cc_canoe_clocks,

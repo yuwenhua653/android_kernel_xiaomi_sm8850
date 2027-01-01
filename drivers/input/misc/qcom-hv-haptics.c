@@ -851,6 +851,25 @@ struct fifo_hw_info {
 	u8	fifo_empty_threshold_mask;
 };
 
+/* The FF summaries do not contain samples or identify the caller. */
+enum myron_ff_mode {
+	MYRON_FF_DIRECT = 1,
+	MYRON_FF_CUSTOM,
+	MYRON_FF_PRESET,
+	MYRON_FF_PRIMITIVE,
+};
+
+struct myron_ff_stats {
+	u32 count[8];
+	u32 mode;
+	u32 id;
+	u32 duration_us;
+	u32 target_mv;
+	u32 programmed_mv;
+	s16 request;
+	int play_rc;
+};
+
 struct haptics_chip {
 	struct device			*dev;
 	struct regmap			*regmap;
@@ -904,6 +923,7 @@ struct haptics_chip {
 	bool				swr_play;
 	ktime_t				pattern_start_time;
 	void				*lpass_ssr_handle;
+	struct myron_ff_stats		ff_stats;
 };
 
 struct haptics_reg_info {
@@ -1723,6 +1743,8 @@ static int __haptics_set_vmax_mv(struct haptics_chip *chip, u32 vmax_mv)
 		return rc;
 	}
 
+	/* Code accepted by the bus, not a measurement of actuator voltage. */
+	WRITE_ONCE(chip->ff_stats.programmed_mv, (u32)val * vmax_step);
 	dev_dbg(chip->dev, "Set Vmax to %u mV\n", vmax_mv);
 	rc = haptics_check_hpwr_status(chip);
 	if (rc < 0)
@@ -2877,7 +2899,57 @@ static int haptics_autores_config(struct haptics_chip *chip, bool autores_en)
 	return rc;
 }
 
-static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
+/* The load and erase paths hold play.lock. Playback also runs from evdev. */
+static void myron_ff_loaded(struct haptics_chip *chip, enum myron_ff_mode mode,
+			    u32 id, s16 request, u32 duration_us, u32 target_mv)
+{
+	struct myron_ff_stats *ff = &chip->ff_stats;
+
+	ff->mode = mode;
+	ff->id = id;
+	ff->request = request;
+	ff->duration_us = duration_us;
+	ff->target_mv = target_mv;
+	WRITE_ONCE(ff->play_rc, -ENODATA);
+}
+
+static void myron_ff_summary(struct haptics_chip *chip, int erase_rc)
+{
+	struct myron_ff_stats *ff = &chip->ff_stats;
+	struct haptics_play_info *play = &chip->play;
+	u32 bucket = ff->mode, count, samples = 0, written = 0, cancelled = 0;
+
+	if (!bucket || bucket > MYRON_FF_PRIMITIVE)
+		return;
+
+	/* Separate CLICK, TICK and longer custom waves from short UI feedback. */
+	if (ff->mode == MYRON_FF_PRIMITIVE && ff->id == 1)
+		bucket = 5;
+	else if (ff->mode == MYRON_FF_PRIMITIVE && ff->id == 7)
+		bucket = 6;
+	else if (ff->mode == MYRON_FF_CUSTOM && ff->duration_us >= 40000)
+		bucket = 7;
+
+	/* At most 32 reports per bucket, no logging from the FIFO IRQ. */
+	count = ++ff->count[bucket];
+	if (count && !(count & (count - 1))) {
+		if (play->pattern_src == FIFO && play->effect && play->effect->fifo) {
+			samples = play->effect->fifo->num_s;
+			written = play->fifo_status.samples_written;
+			cancelled = atomic_read(&play->fifo_status.cancelled);
+		}
+		dev_info(chip->dev, "Myron FF summary mode=%u src=%u id=%u count=%u "
+			 "request=%d us=%u target_mv=%u programmed_mv=%u samples=%u "
+			 "written=%u cancelled=%u play_rc=%d erase_rc=%d\n",
+			 ff->mode, play->pattern_src, ff->id, count, ff->request,
+			 ff->duration_us, ff->target_mv, READ_ONCE(ff->programmed_mv),
+			 samples, written, cancelled, READ_ONCE(ff->play_rc), erase_rc);
+	}
+	ff->mode = 0;
+}
+
+static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude,
+					s16 level, u32 length_ms)
 {
 	struct haptics_play_info *play = &chip->play;
 	u32 hdrm_mv, vmax_clamp_mv, vmax_mv = chip->config.vmax_mv;
@@ -2949,6 +3021,7 @@ static int haptics_load_constant_effect(struct haptics_chip *chip, u8 amplitude)
 		goto unlock;
 
 	play->pattern_src = DIRECT_PLAY;
+	myron_ff_loaded(chip, MYRON_FF_DIRECT, 0, level, length_ms * USEC_PER_MSEC, vmax_mv);
 unlock:
 	mutex_unlock(&chip->play.lock);
 	return rc;
@@ -3229,6 +3302,8 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 	if (rc < 0)
 		goto cleanup;
 
+	myron_ff_loaded(chip, MYRON_FF_CUSTOM, 0, magnitude, fifo->play_length_us,
+			play->vmax_mv);
 	dev_info_once(chip->dev, "Myron FF fifo magnitude=%d target_mv=%u\n",
 		      magnitude, play->vmax_mv);
 
@@ -3324,6 +3399,8 @@ static int haptics_load_periodic_effect(struct haptics_chip *chip,
 				effects[i].id, rc);
 		goto unlock;
 	}
+	myron_ff_loaded(chip, primitive ? MYRON_FF_PRIMITIVE : MYRON_FF_PRESET,
+			effects[i].id, magnitude, get_play_length_us(play), play->vmax_mv);
 	dev_info_once(chip->dev, "Myron FF preset magnitude=%d target_mv=%u primitive=%u\n",
 		      magnitude, play->vmax_mv, primitive);
 	mutex_unlock(&chip->play.lock);
@@ -3500,7 +3577,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 		amplitude = tmp / 0x7fff;
 		dev_dbg(chip->dev, "upload constant effect, length = %dms, amplitude = %#x\n",
 				length_ms, amplitude);
-		rc = haptics_load_constant_effect(chip, amplitude);
+		rc = haptics_load_constant_effect(chip, amplitude, level, length_ms);
 		if (rc < 0) {
 			dev_err(chip->dev, "set direct play failed, rc=%d\n",
 					rc);
@@ -3601,6 +3678,7 @@ static int haptics_playback(struct input_dev *dev, int effect_id, int val)
 			chip->pattern_start_time = ktime_get_boottime();
 
 		rc = haptics_enable_play(chip, true);
+		WRITE_ONCE(chip->ff_stats.play_rc, rc);
 		/* input_ff_event() does not pass the result back to evdev. */
 		if (rc < 0)
 			dev_err_once(chip->dev, "Myron FF PLAY_EN failed, rc=%d\n", rc);
@@ -3765,6 +3843,7 @@ static int haptics_erase(struct input_dev *dev, int effect_id)
 	}
 
 restore:
+	myron_ff_summary(chip, rc);
 	play->pattern_src = SRC_INVALID;
 	mutex_unlock(&play->lock);
 	/* Restore vmax clamp to default off */

@@ -3026,9 +3026,15 @@ int qcom_clk_get_voltage(struct clk *clk, unsigned long rate)
 		return -EINVAL;
 	for (hw = __clk_get_hw(clk); hw; hw = clk_hw_get_parent(hw)) {
 		struct canoe_vdd_clock *vote = canoe_clock_vote(hw);
+		int level;
 
 		if (vote)
 			return canoe_rate_level(vote, rate);
+
+		/* CVP uses the same MMRM API but its clocks belong to EVACC. */
+		level = qcom_canoe_eva_clk_get_voltage(hw, rate);
+		if (level != -EOPNOTSUPP)
+			return level;
 	}
 	return -EOPNOTSUPP;
 }

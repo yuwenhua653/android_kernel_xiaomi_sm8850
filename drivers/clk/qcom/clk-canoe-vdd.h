@@ -10,6 +10,15 @@
 #include <linux/units.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator-levels.h>
 
+#if IS_REACHABLE(CONFIG_SM_EVACC_CANOE)
+int qcom_canoe_eva_clk_get_voltage(struct clk_hw *hw, unsigned long rate);
+#else
+static inline int qcom_canoe_eva_clk_get_voltage(struct clk_hw *hw, unsigned long rate)
+{
+	return -EOPNOTSUPP;
+}
+#endif
+
 enum canoe_rail_id {
 	CANOE_CX,
 	CANOE_MX,
