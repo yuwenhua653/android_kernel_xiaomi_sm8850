@@ -3213,6 +3213,51 @@ static void cam_cc_runtime_cleanup(void *data)
 		dev_err(dev, "failed to release access voltage\n");
 }
 
+/*
+ * CESTA owns the TFE clocks. The CRM PLLs have no software enable op to
+ * turn on their outputs after probe. Match the Canoe handoff for these
+ * three Taycan PLLs only: keep a live or preloaded PLL intact, including
+ * its reset state. Supply both calibration fields on a cold start.
+ */
+static int cam_crm_pll_configure(struct regmap *map, const struct clk_alpha_pll *pll,
+				 const struct alpha_pll_config *cfg)
+{
+	const u32 outputs = GENMASK(2, 0);
+	const u32 base = pll->offset;
+	const u8 *regs = pll->regs;
+	const struct reg_sequence init[] = {
+		{ base + regs[PLL_OFF_L_VAL], cfg->l | ((cfg->cal_l ?: 0x44U) << 16) |
+					      (0x44U << 24) },
+		{ base + regs[PLL_OFF_ALPHA_VAL], cfg->alpha },
+		{ base + regs[PLL_OFF_CONFIG_CTL], cfg->config_ctl_val },
+		{ base + regs[PLL_OFF_CONFIG_CTL_U], cfg->config_ctl_hi_val },
+		{ base + regs[PLL_OFF_CONFIG_CTL_U1], cfg->config_ctl_hi1_val },
+		{ base + regs[PLL_OFF_USER_CTL], cfg->user_ctl_val | outputs },
+		{ base + regs[PLL_OFF_USER_CTL_U], cfg->user_ctl_hi_val },
+	};
+	u32 l, mode, op;
+	int ret;
+
+	ret = regmap_update_bits(map, base + regs[PLL_OFF_USER_CTL], outputs, outputs);
+	if (ret)
+		return ret;
+	ret = regmap_read(map, base + regs[PLL_OFF_L_VAL], &l);
+	if (ret || (l & GENMASK(15, 0)))
+		return ret;
+	ret = regmap_read(map, base, &mode);
+	if (ret)
+		return ret;
+	ret = regmap_read(map, base + regs[PLL_OFF_OPMODE], &op);
+	if (ret || (op & mode & BIT(0)))
+		return ret;
+
+	ret = regmap_multi_reg_write(map, init, ARRAY_SIZE(init));
+	if (ret)
+		return ret;
+	/* Leave OPMODE and RESET_N to the hardware sequencer. */
+	return regmap_update_bits(map, base, BIT(0), 0);
+}
+
 static int cam_cc_canoe_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -3262,9 +3307,15 @@ static int cam_cc_canoe_probe(struct platform_device *pdev)
 	clk_taycan_eko_t_pll_configure(&cam_cc_pll0, regmap, &cam_cc_pll0_config);
 	clk_taycan_eko_t_pll_configure(&cam_cc_pll1, regmap, &cam_cc_pll1_config);
 	clk_taycan_eko_t_pll_configure(&cam_cc_pll2, regmap, &cam_cc_pll2_config);
-	clk_taycan_eko_t_pll_configure(&cam_cc_pll3, regmap, &cam_cc_pll3_config);
-	clk_taycan_eko_t_pll_configure(&cam_cc_pll4, regmap, &cam_cc_pll4_config);
-	clk_taycan_eko_t_pll_configure(&cam_cc_pll5, regmap, &cam_cc_pll5_config);
+	ret = cam_crm_pll_configure(regmap, &cam_cc_pll3, &cam_cc_pll3_config);
+	if (ret)
+		goto err;
+	ret = cam_crm_pll_configure(regmap, &cam_cc_pll4, &cam_cc_pll4_config);
+	if (ret)
+		goto err;
+	ret = cam_crm_pll_configure(regmap, &cam_cc_pll5, &cam_cc_pll5_config);
+	if (ret)
+		goto err;
 	clk_taycan_eko_t_pll_configure(&cam_cc_pll6, regmap, &cam_cc_pll6_config);
 	clk_taycan_eko_t_pll_configure(&cam_cc_pll7, regmap, &cam_cc_pll7_config);
 

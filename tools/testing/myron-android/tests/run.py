@@ -290,7 +290,7 @@ if __name__ == "__main__":
     check("pcie_wake", a.kernel / "drivers/pci/controller/pci-msm.c",
           ["msm_pcie_cesta_enable_drv", "msm_pcie_cesta_disable_drv"])
     check("crm_channel", a.kernel / "drivers/soc/qcom/crm-v2.c",
-          ["crm_channel_switch_complete", "crm_write_pwr_states"])
+          ["crm_channel_switch_complete", "crm_cam_switch_diag", "crm_write_pwr_states"])
     check("pcie_vote", a.kernel / "drivers/pci/controller/pci-msm.c", ["msm_pcie_icc_vote"])
     fp = a.kernel / "drivers/input/fingerprint/mi_fp"
     check("fingerprint_power", fp / "fp_platform.c", ["fp_power_on", "fp_power_off"])
@@ -303,6 +303,7 @@ if __name__ == "__main__":
     check("camcc_runtime", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_cc_runtime_resume", "cam_cc_runtime_suspend", "cam_cc_runtime_cleanup"])
     check("canoe_access", a.kernel / "drivers/clk/qcom/clk-canoe-vdd.h", ["canoe_apply_votes", "canoe_set_access_level"])
     check("camcc_crm", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_crm_level", "cam_sw_vote", "qcom_clk_crm_set_rate", "cam_prepare", "cam_determine"])
+    check("camcc_handoff", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_crm_pll_configure"])
     check("camera_pll", a.kernel / "drivers/clk/qcom/camcc-canoe.c", ["cam_pll_prepare"])
     check("pll_reset_latch", a.kernel / "drivers/clk/qcom/clk-alpha-pll.c",
           ["__alpha_pll_trion_set_rate", "alpha_pll_trion_set_rate", "alpha_pll_lucid_5lpe_set_rate"])

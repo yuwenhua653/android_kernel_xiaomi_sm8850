@@ -874,6 +874,30 @@ static void crm_flush_cache(struct crm_drv *drv, struct crm_vcd *vcd, u32 ch, u3
 		}
 	}
 }
+/* Capture the failed TFE transition before a retry replaces the votes. */
+static void crm_cam_switch_diag(const struct device *dev, const struct crm_drv_top *crm,
+				const struct crm_drv *drv, u32 ch)
+{
+	const struct crm_vcd *vcd = &drv->vcd[PERF_OL_VCD];
+	const struct crm_mgr *mgr = &crm->crmc_mgr;
+	u32 id = drv->drv_id, offset, aggr, perf, seq, first, last;
+
+	/* On Canoe the three IFE clients map one-to-one to TFE VCDs 0..2. */
+	if (strcmp(crm->name, "cam_crm") || id >= 3 || id >= mgr->num_resources ||
+	    id >= vcd->num_resources || !vcd->num_pwr_states)
+		return;
+
+	first = vcd->cache[id][0];
+	last = vcd->cache[id][vcd->num_pwr_states - 1];
+	aggr = read_crmc_mgr_reg(mgr, &offset, AGGR_PERF_OL, id);
+	perf = read_crmc_mgr_reg(mgr, &offset, CURR_PERF_OL, id);
+	seq = read_crmc_mgr_reg(mgr, &offset, SEQ_STATUS, id);
+	dev_err_ratelimited(dev, "TFE switch id=%u ch=%u update=%#x busy=%#x behave=%#x first=%u last=%u aggr=%#x perf=%#x seq=%#x\n",
+			    id, ch, read_crm_channel(drv, CHN_UPDATE),
+			    read_crm_channel(drv, CHN_BUSY), read_crm_channel(drv, CHN_BEHAVE),
+			    first, last, aggr, perf, seq);
+}
+
 /**
  * crm_write_pwr_states() - Flush the power state votes for HW DRVs.
  * @dev:      The CRM device
@@ -917,6 +941,8 @@ int crm_write_pwr_states(const struct device *dev, u32 drv_id)
 	}
 
 	ret = crm_switch_channel(drv, ch);
+	if (ret)
+		crm_cam_switch_diag(dev, crm, drv, ch);
 
 exit:
 	spin_unlock(&drv->cache_lock);
