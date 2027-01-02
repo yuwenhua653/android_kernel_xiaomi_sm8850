@@ -454,6 +454,17 @@ void _start(void)
 		say("MYRON_EVACC_DRIVER_OK\n");
 		say("MYRON_EVA_DRIVER_OK\n");
 	}
+	fd = op("/sys/module/msm_video", 0);
+	if (fd >= 0) {
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/msm_vidc_v4l2", 0);
+		require(fd, "VIDC platform driver registration");
+		closefd(fd);
+		fd = op("/sys/bus/platform/drivers/videocc-canoe", 0);
+		require(fd, "VIDEOCC platform driver registration");
+		closefd(fd);
+		say("MYRON_VIDC_DRIVERS_OK\n");
+	}
 	fd = op("/sys/module/btpower", 0);
 	if (fd >= 0) {
 		closefd(fd);

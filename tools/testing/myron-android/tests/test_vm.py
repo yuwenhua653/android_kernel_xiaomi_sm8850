@@ -312,6 +312,10 @@ def main():
             if "MYRON_EVA_DRIVER_OK" not in output or "MYRON_EVACC_DRIVER_OK" not in output:
                 raise RuntimeError("EVA/EVACC platform registration or unbind lifetime gate missing")
             print("PASS signed EVA module load, platform registration and unbind lifetime gate")
+        if "msm_video" in ordered:
+            if "MYRON_VIDC_DRIVERS_OK" not in output:
+                raise RuntimeError("VIDC/VIDEOCC platform registration missing")
+            print("PASS signed VIDC and VIDEOCC platform registration")
         if a.fixtures and "bt_fm_swr" in ordered:
             if "MYRON_VM_WCN_CARD_OK" not in output:
                 raise RuntimeError("WCN SoundWire codec and ASoC card did not bind twice")

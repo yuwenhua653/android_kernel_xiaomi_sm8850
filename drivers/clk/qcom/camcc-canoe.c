@@ -3035,6 +3035,11 @@ int qcom_clk_get_voltage(struct clk *clk, unsigned long rate)
 		level = qcom_canoe_eva_clk_get_voltage(hw, rate);
 		if (level != -EOPNOTSUPP)
 			return level;
+#if IS_REACHABLE(CONFIG_SM_VIDEOCC_CANOE)
+		level = qcom_canoe_video_clk_get_voltage(hw, rate);
+		if (level != -EOPNOTSUPP)
+			return level;
+#endif
 	}
 	return -EOPNOTSUPP;
 }

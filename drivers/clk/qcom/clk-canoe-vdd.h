@@ -19,6 +19,10 @@ static inline int qcom_canoe_eva_clk_get_voltage(struct clk_hw *hw, unsigned lon
 }
 #endif
 
+#if IS_REACHABLE(CONFIG_SM_VIDEOCC_CANOE)
+int qcom_canoe_video_clk_get_voltage(struct clk_hw *hw, unsigned long rate);
+#endif
+
 enum canoe_rail_id {
 	CANOE_CX,
 	CANOE_MX,

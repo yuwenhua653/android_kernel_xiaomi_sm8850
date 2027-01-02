@@ -196,3 +196,4 @@ obj-$(CONFIG_KPSS_XCC) += kpss-xcc.o
 obj-$(CONFIG_QCOM_HFPLL) += hfpll.o
 obj-$(CONFIG_KRAITCC) += krait-cc.o
 obj-$(CONFIG_SM_EVACC_CANOE) += evacc-canoe.o
+obj-$(CONFIG_SM_VIDEOCC_CANOE) += videocc-canoe.o
