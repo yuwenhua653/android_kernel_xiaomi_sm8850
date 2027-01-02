@@ -59,5 +59,5 @@ common=(k/'drivers/clk/qcom/common.c').read_text()
 assert 'reset->rcdev.dev = dev;' in common
 assert 'desc->reset_ops ?: &qcom_reset_ops' in common
 users=[p.name for p in (k/'drivers/clk/qcom').glob('*.c') if '.reset_ops = &qcom_reset_runtime_ops' in p.read_text()]
-assert users==['evacc-canoe.c'],users
-print('PASS runtime reset is opt-in only for Canoe EVACC')
+assert sorted(users)==['evacc-canoe.c', 'videocc-canoe.c'],users
+print('PASS runtime reset is opt-in only for Canoe EVACC and VIDEOCC')
